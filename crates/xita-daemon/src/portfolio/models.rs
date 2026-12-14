@@ -1,0 +1,521 @@
+//! 섹션별 모델 — 자가 관리의 각 일(코드 리뷰·경쟁 앱 조사·새 제품 발굴 …)에 쓸 모델과 웹 조사용 Aside.
+//!
+//! /* 섹션별 모델 (새)
+//!  * 변경 전 정책: 자가 관리의 모든 AI 일(할 일 정리·리뷰·코드 리뷰·경쟁 앱·새 제품)과 기획 위저드가 분석 모델 하나
+//!  *   (`[portfolio] advice_provider/model`)를 썼다. 웹 조사는 Play 페이지·GitHub·HN 을 직접 읽는 것뿐이었다.
+//!  * 변경 후 정책: `[portfolio.models]` 에 섹션마다 `provider/model` 을 정할 수 있다. 정한 섹션은 그 모델 → 분석 모델 → 모델 대체 순서,
+//!  *   안 정한 섹션은 분석 모델 → 대체 순서. 웹 조사(경쟁 앱·새 제품)는 `[portfolio.aside]` 가 켜져 있고 `aside` CLI 가 있으면
+//!  *   Aside 브라우저 에이전트에게 맡긴다 (모델·생각 깊이 지정 가능, 기본은 설치돼 있으면 켬).
+//!  * 변경 이유: 코드 리뷰·검색·제안은 맞는 모델이 다르다 (소유자 요청 2026-11-03).
+//!  * 영향 범위: 자가 관리와 기획 위저드가 고르는 모델. 정하지 않으면 지금과 같다. */
+
+use std::path::{Path, PathBuf};
+
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use xita_harness::config;
+use xita_harness::settings;
+
+use super::{ask_effort, fail, layers};
+use crate::Shared;
+
+/// (id, 이름, 설명)
+pub const SECTIONS: &[(&str, &str, &str)] = &[
+    ("judge", "할 일 정리", "열린 할 일이 이미 끝났거나 필요 없어졌는지 커밋·스토어 기록으로 판정"),
+    ("reviews", "리뷰 → 할 일", "낮은 별점 리뷰를 개선 할 일로"),
+    ("code_review", "코드 리뷰", "새 커밋 변경분에서 결함 찾기 — 코드를 잘 읽는 모델"),
+    (
+        "issues",
+        "이슈 정리",
+        "GitHub·Linear 의 열린 이슈에서 중복·오래된 것·우선순위를 정리하고 중요한 것을 할 일로 (이슈는 읽기만)",
+    ),
+    ("research", "경쟁 앱 조사", "제품 문서로 성격을 파악하고, 찾은 경쟁 제품과 비교해 할 일 제안"),
+    ("discover", "새 제품 발굴", "트렌드·스토어·경쟁 조사에서 새 제품 아이디어"),
+    ("planning", "기획 위저드", "새 제품 기획 대화"),
+    ("triage", "정리 담당", "조사원들의 제안을 모아 겹치는 것을 합치고, 이미 있는 할 일과 겹치면 뺀다"),
+];
+
+/* 섹션별 추천 모델 (새)
+ * 변경 전 정책: 섹션별 모델 칸은 고르지 않으면 '분석 모델 따라가기'만 보였고, 어떤 모델이 맞는지 알려 주지 않았다.
+ * 변경 후 정책: 섹션마다 선호 순서(모델 이름)와 이유를 둔다. 연결된 provider 중 처음 맞는 모델을 추천으로 보여 주고,
+ *   메뉴 맨 위에서 바로 고를 수 있다. 맞는 모델이 없으면 이유만 보인다. 추천은 보여 주기만 하고 저절로 정하지는 않는다.
+ * 변경 이유: 소유자 요청 (2026-11-03) — 섹션 성격에 맞는 모델을 바로 알 수 있게.
+ * 영향 범위: `GET /v1/portfolio/models` 응답의 `recommended`·`why`. 저장되는 값과 모델 선택 순서는 그대로. */
+/// (섹션 id, 선호 모델 이름 순서, 이유)
+const RECOMMEND: &[(&str, &[&str], &str)] = &[
+    (
+        "judge",
+        &["claude-haiku-5-5", "claude-sonnet-5-5", "glm-5.3", "qwen3.8-flash"],
+        "끝남·불필요 판정만 해서 빠르고 싼 모델로 충분",
+    ),
+    (
+        "reviews",
+        &["claude-sonnet-5-5", "glm-5.3", "qwen3.7-plus", "claude-haiku-5-5"],
+        "리뷰를 읽고 할 일로 옮기는 중간 난도",
+    ),
+    (
+        "code_review",
+        // Fable 은 지금 모델(5.2, 2026-11-09)로 — Claude 구독도 이제 Fable 을 목록에 둔다 (model_limits::claude_models)
+        &["claude-opus-5-5", "claude-fable-5-2", "deepseek-v4-pro", "claude-sonnet-5-5", "glm-5.3"],
+        "변경분을 깊게 읽어 결함을 찾아야 해서 최상위급",
+    ),
+    (
+        "issues",
+        &["claude-sonnet-5-5", "glm-5.3", "qwen3.7-plus", "claude-opus-5-5"],
+        "이슈가 많아도 묶고 순위 매기는 일이라 중간급이면 충분",
+    ),
+    (
+        "research",
+        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
+        "문서로 제품 성격을 파악하고 후보를 가려야 해서 상위급",
+    ),
+    (
+        "discover",
+        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
+        "아이디어 품질이 모델 따라 크게 갈려서 상위급",
+    ),
+    (
+        "planning",
+        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
+        "기획 대화는 긴 맥락을 다뤄서 상위급",
+    ),
+    (
+        "triage",
+        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
+        "한 바퀴에 한 번, 합치기·빼기 판단이 결과를 좌우해서 상위급",
+    ),
+];
+
+/* Aside 모델 목록 (새)
+ * 변경 전 정책: Aside 모델은 글자로 직접 적어야 했다.
+ * 변경 후 정책: Aside 가 주는 모델(`aside/<id>`, 2026-11-03 이 계정에서 확인) 중에서 고른다. 목록에 없는 값이 저장돼 있으면 그 값도 보인다.
+ * 변경 이유: 소유자 요청 — Aside 모델도 고를 수 있게. aside CLI 에는 모델 목록 명령이 없어 데몬이 목록을 든다.
+ * 영향 범위: 설정 화면의 Aside 모델 칸. `aside exec --model` 에 넘기는 값의 형식은 그대로. */
+pub const ASIDE_MODELS: &[&str] = &[
+    "aside/claude-sonnet-5",
+    "aside/claude-opus-5-5",
+    "aside/claude-fable-5-1",
+    "aside/claude-haiku-5-5",
+    "aside/gpt-6.1-sol",
+    "aside/gpt-6-luna",
+    "aside/gemini-4-argon",
+    "aside/gemini-3.8-flash",
+    "aside/grok-4.7",
+    "aside/glm-5.3",
+    "aside/kimi-k2.7-code",
+];
+/// 웹 조사 추천 — 페이지를 여러 번 오가는 긴 조사라 속도와 품질의 균형
+pub const ASIDE_RECOMMENDED: &str = "aside/claude-sonnet-5";
+
+/// 직접 입력 안내 (예시는 `aside exec --help` 의 공식 예시 형식)
+pub const ASIDE_MODEL_HINT: &str =
+    "Aside 에 연결한 provider 이름/모델 id 로 적습니다. 예: openai/gpt-5.6-sol · aside/claude-sonnet-5 (공백 없이)";
+
+/* Aside 모델 직접 입력 검사 (새, 2026-12-09)
+ * 변경 전 정책: Aside 모델 값은 검사 없이 저장했다 — 잘못 적으면 저장은 되고, 나중에 웹 조사가 돌 때 aside 가 실패했다.
+ * 변경 후 정책: 빈 값(Aside 기본) · `모델 id` · `provider/모델 id` 만 받는다. 각 부분은 영문·숫자·`.`·`_`·`-`·`:`·`@`·`+` 이고
+ *   공백·빈 부분(`openai/`·`/gpt`·`a//b`)은 거절하며, 거절 메시지에 올바른 예시를 싣는다.
+ * 변경 이유: 고정 목록 밖의 모델(Aside 에 연결한 다른 provider)을 앱·웹에서 직접 입력하게 하면서 (사용자 2026-12-09).
+ * 영향 범위: PUT /v1/portfolio/models 의 aside.model. 목록의 기존 값·빈 값은 그대로 통과한다. */
+pub fn aside_model_ok(m: &str) -> bool {
+    if m.is_empty() {
+        return true;
+    }
+    let part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:@+".contains(c));
+    // 모델 id 안에 / 가 들어가는 provider(openrouter/anthropic/…)가 있어 개수는 막지 않는다
+    m.split('/').all(part)
+}
+
+/// 섹션 추천 (연결된 provider 중 처음 맞는 provider/model, 이유)
+fn recommend(cfg: Option<&config::Config>, section: &str) -> (Option<String>, &'static str) {
+    let Some((_, prefs, why)) = RECOMMEND.iter().find(|(id, ..)| *id == section) else {
+        return (None, "");
+    };
+    let pick = cfg.and_then(|cfg| {
+        prefs.iter().find_map(|m| {
+            cfg.providers.iter().find(|p| p.models.iter().any(|x| x == m)).map(|p| format!("{}/{m}", p.id))
+        })
+    });
+    (pick, why)
+}
+
+/* 섹션 켜기·끄기, 자동 조사 전체 끄기 (새)
+ * 변경 전 정책: 자가 관리의 섹션은 모두 늘 돌았다. 전체를 끄려면 config.toml `[portfolio] autopilot = false` 를 직접 고쳐야 했고,
+ *   그러면 스토어 기준 출시·버전 맞추기까지 멈췄다.
+ * 변경 후 정책: settings.toml `[portfolio] sections_off` 에 든 섹션은 돌지 않는다 (정리 담당을 끄면 AI 합치기 없이 같은 열쇠·출처별 상한만).
+ *   `auto_research = false` 면 섹션 전부(크래시·조언 제안 포함)를 건너뛰고 출시·버전 맞추기만 한다. 기획 위저드는 직접 여는 것이라 끄는 대상이 아니다.
+ * 변경 이유: 소유자 요청 (2026-11-03) — 안 쓰는 섹션을 끄고, 자동 조사를 아예 끌 수 있게.
+ * 영향 범위: 자가 관리 한 바퀴가 돌리는 섹션. 기본(값 없음)은 모두 켬이라 지금과 같다. */
+/// 끄고 켤 수 없는 섹션 (직접 여는 것)
+const ALWAYS_ON: &[&str] = &["planning"];
+
+/// 이 섹션을 이번 바퀴에 돌리나 (자동 조사 전체 + 섹션 스위치)
+pub fn section_on(s: &settings::PortfolioSettings, section: &str) -> bool {
+    ALWAYS_ON.contains(&section) || (s.auto_research != Some(false) && !s.sections_off.iter().any(|x| x == section))
+}
+
+pub const EFFORTS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultrabrowse"];
+
+pub fn routes() -> Router<Shared> {
+    Router::new().route("/v1/portfolio/models", get(models_get).put(models_put))
+}
+
+fn split(v: &str) -> Option<(String, String)> {
+    let (p, m) = v.trim().split_once('/')?;
+    (!p.is_empty() && !m.is_empty()).then(|| (p.to_string(), m.to_string()))
+}
+
+/// 섹션에 정한 모델 (없으면 None — 분석 모델을 따른다)
+pub fn section_model(home: &Path, section: &str) -> Option<(String, String)> {
+    settings::load(home).portfolio.models.get(section).and_then(|v| split(v))
+}
+
+/// 섹션 모델 → 분석 모델(기본) → 모델 대체 순서. 같은 모델은 한 번만 묻는다
+pub async fn ask_section(home: &Path, section: &str, system: &str, user: String) -> Result<String, String> {
+    ask_section_with(home, section, system, user, "", "", "").await
+}
+
+/* 고른 모델·effort 로 묻기 (새, 2026-11-19)
+ * 변경 전 정책: 섹션 모델 → 분석 모델 → 대체 순서만 있고, 호출자가 모델·effort 를 정할 수 없었다.
+ * 변경 후 정책: provider·model 을 주면 그것만 쓴다(실패하면 다른 모델로 몰래 바꾸지 않고 오류를 돌려준다).
+ *   effort 는 주면 그대로, 비면 xita 기본값(마지막에 쓴 값 → provider 기본). 안 주면 전과 같은 체인.
+ * 변경 이유: 할 일 자동정리에서 모델·effort 를 골라 시킬 수 있게 (사용자 처리메모 1, 2026-11-19).
+ * 영향 범위: 값을 넘기는 호출만. ask_section 은 빈 값이라 전과 같다. */
+pub async fn ask_section_with(
+    home: &Path,
+    section: &str,
+    system: &str,
+    user: String,
+    provider: &str,
+    model: &str,
+    effort: &str,
+) -> Result<String, String> {
+    let e = xita_llm::Effort::parse(effort.trim());
+    let picked = (!provider.trim().is_empty() || !model.trim().is_empty())
+        .then(|| (provider.trim().to_string(), model.trim().to_string()));
+    if let Some((p, m)) = picked {
+        return ask_effort(home, Some(p), Some(m), e, system, user).await;
+    }
+    let cfg = config::load(&layers(home)).map_err(|e| e.to_string())?;
+    let mut targets: Vec<Option<(String, String)>> = Vec::new();
+    if let Some(m) = section_model(home, section) {
+        targets.push(Some(m));
+    }
+    targets.push(None);
+    targets.extend(settings::fallback_chain(&cfg, home).into_iter().map(Some));
+    let mut tried: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for t in targets {
+        let (p, m) = t.clone().unzip();
+        let key = t.as_ref().map_or_else(|| "기본".to_string(), |(p, m)| format!("{p}/{m}"));
+        if tried.contains(&key) {
+            continue;
+        }
+        tried.push(key.clone());
+        match ask_effort(home, p, m, e, system, user.clone()).await {
+            Ok(r) => return Ok(r),
+            Err(err) => errors.push(format!("{key}: {err}")),
+        }
+    }
+    Err(errors.join(" · "))
+}
+
+// ---- Aside ----------------------------------------------------------------------
+
+/// `aside` CLI 위치 (데몬 PATH 에 ~/.local/bin 이 없을 수 있다)
+pub fn aside_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("XITA_ASIDE_BIN").map(PathBuf::from) {
+        return p.is_file().then_some(p);
+    }
+    let mut dirs: Vec<PathBuf> =
+        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(h.join(".local/bin"));
+    }
+    dirs.push("/opt/homebrew/bin".into());
+    dirs.push("/usr/local/bin".into());
+    dirs.into_iter().map(|d| d.join("aside")).find(|p| p.is_file())
+}
+
+/// 웹 조사에 Aside 를 쓰는가 (켜져 있고 설치돼 있으면)
+pub fn aside_enabled(home: &Path) -> bool {
+    settings::load(home).portfolio.aside.enabled != Some(false) && aside_bin().is_some()
+}
+
+/// 터미널 색 코드 지우기
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for d in it.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Aside 답의 마지막 JSON (```json 블록이 있으면 그것, 없으면 맨 끝의 {…})
+pub fn last_json(text: &str) -> Option<Value> {
+    if let Some(i) = text.rfind("```json") {
+        let body = &text[i + 7..];
+        let body = body.split("```").next().unwrap_or(body);
+        if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+            return Some(v);
+        }
+    }
+    let end = text.rfind('}')?;
+    let mut start = end;
+    // 끝에서부터 여는 괄호를 거슬러 가며 처음으로 통째 읽히는 덩어리
+    while let Some(i) = text[..start].rfind('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(&text[i..=end]) {
+            return Some(v);
+        }
+        start = i;
+    }
+    None
+}
+
+/// Aside 에 읽기 전용 조사를 맡기고 마지막 JSON 을 받는다. (답, 세션 id)
+pub async fn browse(home: &Path, task: &str, timeout_secs: u64) -> Result<(Value, String), String> {
+    let bin = aside_bin().ok_or("aside 가 설치돼 있지 않습니다")?;
+    let a = settings::load(home).portfolio.aside;
+    let prompt = format!(
+        "{task}\n\nRules: research only. Do not sign in, buy, download, post, message or change anything. \
+         Use several sources and open the actual pages (store listings, product sites, reviews) instead of guessing. \
+         Finish with exactly one ```json fenced block that matches the requested shape."
+    );
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("exec");
+    if !a.model.trim().is_empty() {
+        cmd.args(["--model", a.model.trim()]);
+    }
+    if EFFORTS.contains(&a.effort.trim()) {
+        cmd.args(["--effort", a.effort.trim()]);
+    }
+    cmd.arg(prompt).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("Aside 조사가 {}분 안에 끝나지 않았습니다", timeout_secs / 60))?
+        .map_err(|e| format!("aside 실행 실패: {e}"))?;
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let session = stderr
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("created new session:").map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    if !out.status.success() {
+        let tail: String = stderr.trim().chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
+        return Err(format!("aside 가 실패했습니다: {tail}"));
+    }
+    last_json(&stdout).map(|v| (v, session)).ok_or_else(|| "Aside 답에서 JSON 을 찾지 못했습니다".into())
+}
+
+// ---- 화면 ------------------------------------------------------------------------
+
+fn models_json(home: &Path) -> Value {
+    let s = settings::load(home).portfolio;
+    let base = (!s.advice_provider.is_empty() && !s.advice_model.is_empty())
+        .then(|| format!("{}/{}", s.advice_provider, s.advice_model));
+    let cfg = config::load(&layers(home)).ok();
+    let sections: Vec<Value> = SECTIONS
+        .iter()
+        .map(|(id, label, hint)| {
+            let (recommended, why) = recommend(cfg.as_ref(), id);
+            json!({"id": id, "label": label, "hint": hint, "value": s.models.get(*id).cloned().unwrap_or_default(),
+                   "recommended": recommended, "why": why, "toggle": !ALWAYS_ON.contains(id),
+                   "enabled": !s.sections_off.iter().any(|x| x == id)})
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "base": base,
+        "auto_research": s.auto_research != Some(false),
+        "sections": sections,
+        "aside": {"installed": aside_bin().is_some(), "enabled": s.aside.enabled != Some(false),
+                  "model": s.aside.model, "effort": s.aside.effort, "efforts": EFFORTS,
+                  "models": ASIDE_MODELS, "recommended": ASIDE_RECOMMENDED, "model_hint": ASIDE_MODEL_HINT},
+    })
+}
+
+async fn models_get(State(st): State<Shared>) -> Json<Value> {
+    Json(models_json(&st.home))
+}
+
+/// `{section, value}` (빈 값은 분석 모델 따름), `{section, enabled}`, `{auto_research}` 또는 `{aside: {enabled?, model?, effort?}}`
+pub fn apply(home: &Path, body: &Value) -> Result<(), String> {
+    if let Some(on) = body["auto_research"].as_bool() {
+        return settings::update(home, |s| s.portfolio.auto_research = (!on).then_some(false)).map(|_| ());
+    }
+    if let Some(section) = body["section"].as_str() {
+        if !SECTIONS.iter().any(|(id, ..)| *id == section) {
+            return Err(format!("unknown section: {section}"));
+        }
+        if let Some(on) = body["enabled"].as_bool() {
+            if ALWAYS_ON.contains(&section) {
+                return Err(format!("{section} 는 끌 수 없습니다"));
+            }
+            return settings::update(home, |s| {
+                let off = &mut s.portfolio.sections_off;
+                off.retain(|x| x != section);
+                if !on {
+                    off.push(section.to_string());
+                }
+            })
+            .map(|_| ());
+        }
+        let value = body["value"].as_str().ok_or("value 는 문자열이어야 합니다")?.trim().to_string();
+        if !value.is_empty() {
+            let (p, m) = split(&value).ok_or("value 는 provider/model 형식이어야 합니다")?;
+            let cfg = config::load(&layers(home)).map_err(|e| e.to_string())?;
+            let ps = xita_harness::provider_section(&cfg, &p).map_err(|e| e.to_string())?;
+            if !ps.models.iter().any(|x| x == &m) {
+                return Err(format!("{p} has no model {m}"));
+            }
+        }
+        return settings::update(home, |s| {
+            if value.is_empty() {
+                s.portfolio.models.remove(section);
+            } else {
+                s.portfolio.models.insert(section.to_string(), value.clone());
+            }
+        })
+        .map(|_| ());
+    }
+    let a = body["aside"].as_object().ok_or("section 또는 aside 가 필요합니다")?;
+    if let Some(m) = a.get("model").and_then(Value::as_str)
+        && !aside_model_ok(m.trim())
+    {
+        return Err(format!("Aside 모델 형식이 맞지 않습니다: '{}' — {ASIDE_MODEL_HINT}", m.trim()));
+    }
+    if let Some(e) = a.get("effort").and_then(Value::as_str)
+        && !e.is_empty()
+        && !EFFORTS.contains(&e)
+    {
+        return Err(format!("unknown effort: {e}"));
+    }
+    settings::update(home, |s| {
+        let t = &mut s.portfolio.aside;
+        if let Some(b) = a.get("enabled").and_then(Value::as_bool) {
+            t.enabled = (!b).then_some(false);
+        }
+        if let Some(m) = a.get("model").and_then(Value::as_str) {
+            t.model = m.trim().to_string();
+        }
+        if let Some(e) = a.get("effort").and_then(Value::as_str) {
+            t.effort = e.trim().to_string();
+        }
+    })
+    .map(|_| ())
+}
+
+async fn models_put(State(st): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
+    match apply(&st.home, &body) {
+        Ok(()) => Json(models_json(&st.home)),
+        Err(e) => fail("SETTINGS", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aside_output_json() {
+        let out = "\u{1b}[2mThinking: x\u{1b}[0m\n- link \"a\" {ref}\n```json\n{\"competitors\":[{\"name\":\"A\"}]}\n```\u{1b}[0m";
+        let v = last_json(&strip_ansi(out)).unwrap();
+        assert_eq!(v["competitors"][0]["name"], "A");
+        let bare = "text {not json} then {\"a\": {\"b\": 1}} end";
+        assert_eq!(last_json(bare).unwrap()["a"]["b"], 1);
+        assert!(last_json("nothing here").is_none());
+    }
+
+    #[test]
+    fn sections_and_aside_settings() {
+        let home = std::env::temp_dir().join(format!("xita-pf-models-{}", xita_domain::store::uniq_suffix()));
+        assert!(apply(&home, &json!({"section": "nope", "value": ""})).is_err());
+        assert!(apply(&home, &json!({"section": "code_review", "value": "no-such/x"})).is_err());
+        assert!(apply(&home, &json!({"section": "code_review", "value": "bad"})).is_err());
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[[providers]]\nid = \"mine\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"a\", \"b\"]\ntimeout_secs = 5\n",
+        )
+        .unwrap();
+        let (p, m) = ("mine".to_string(), "b".to_string());
+        assert!(apply(&home, &json!({"section": "code_review", "value": "mine/zz"})).is_err(), "없는 모델");
+        apply(&home, &json!({"section": "code_review", "value": format!("{p}/{m}")})).unwrap();
+        assert_eq!(section_model(&home, "code_review"), Some((p.clone(), m.clone())));
+        assert_eq!(section_model(&home, "research"), None, "안 정한 섹션은 분석 모델");
+        apply(&home, &json!({"section": "code_review", "value": ""})).unwrap();
+        assert_eq!(section_model(&home, "code_review"), None);
+        assert!(apply(&home, &json!({"aside": {"effort": "turbo"}})).is_err());
+        // 직접 입력: 모델 id · provider/모델 id 만, 틀리면 예시와 함께 거절 (2026-12-09)
+        for ok in [
+            "",
+            "gpt-6-luna",
+            "openai/gpt-5.6-sol",
+            "aside/claude-sonnet-5",
+            "my-llm/qwen3:32b",
+            "openrouter/anthropic/claude-sonnet-5",
+        ] {
+            assert!(aside_model_ok(ok), "{ok}");
+        }
+        for bad in ["openai/", "/gpt", "a//b", "openai gpt", "openai/gpt 5", "모델"] {
+            assert!(!aside_model_ok(bad), "{bad}");
+        }
+        let e = apply(&home, &json!({"aside": {"model": "openai gpt"}})).unwrap_err();
+        assert!(e.contains("예: openai/gpt-5.6-sol"), "{e}");
+        apply(&home, &json!({"aside": {"enabled": false, "model": "openai/gpt-5.6-sol", "effort": "high"}})).unwrap();
+        let a = settings::load(&home).portfolio.aside;
+        assert_eq!((a.enabled, a.model.as_str(), a.effort.as_str()), (Some(false), "openai/gpt-5.6-sol", "high"));
+        assert!(!aside_enabled(&home), "끄면 쓰지 않는다");
+        apply(&home, &json!({"aside": {"enabled": true}})).unwrap();
+        assert_eq!(settings::load(&home).portfolio.aside.enabled, None, "켬은 기본값으로");
+        let v = models_json(&home);
+        assert_eq!(v["sections"].as_array().unwrap().len(), SECTIONS.len());
+        // 섹션 켜기·끄기와 자동 조사 전체
+        apply(&home, &json!({"section": "issues", "enabled": false})).unwrap();
+        apply(&home, &json!({"section": "issues", "enabled": false})).unwrap();
+        assert!(apply(&home, &json!({"section": "planning", "enabled": false})).is_err(), "기획 위저드는 끄지 않는다");
+        let ps = settings::load(&home).portfolio;
+        assert_eq!(ps.sections_off, vec!["issues".to_string()], "두 번 꺼도 한 번");
+        assert!(!section_on(&ps, "issues") && section_on(&ps, "code_review") && section_on(&ps, "planning"));
+        apply(&home, &json!({"auto_research": false})).unwrap();
+        let ps = settings::load(&home).portfolio;
+        assert!(!section_on(&ps, "code_review") && section_on(&ps, "planning"), "전체를 끄면 섹션 모두 쉼");
+        assert_eq!(models_json(&home)["auto_research"], false);
+        apply(&home, &json!({"auto_research": true, "section": "x"})).unwrap();
+        apply(&home, &json!({"section": "issues", "enabled": true})).unwrap();
+        let ps = settings::load(&home).portfolio;
+        assert!(ps.auto_research.is_none() && ps.sections_off.is_empty(), "켜면 기본값으로");
+        assert!(SECTIONS.iter().all(|(id, ..)| RECOMMEND.iter().any(|(r, ..)| r == id)), "모든 섹션에 추천");
+        assert!(
+            v["sections"].as_array().unwrap().iter().all(|s| s["recommended"].is_null()),
+            "맞는 모델이 없으면 추천 없음"
+        );
+        std::fs::write(
+            home.join("config.toml"),
+            "[[providers]]\nid = \"mine\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"claude-haiku-5-5\", \"claude-opus-5-5\"]\ntimeout_secs = 5\n",
+        )
+        .unwrap();
+        let v = models_json(&home);
+        let rec =
+            |id: &str| v["sections"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()["recommended"].clone();
+        assert_eq!(rec("code_review"), "mine/claude-opus-5-5");
+        assert_eq!(rec("judge"), "mine/claude-haiku-5-5");
+        assert_eq!(v["aside"]["recommended"], ASIDE_RECOMMENDED);
+        assert!(ASIDE_MODELS.contains(&ASIDE_RECOMMENDED));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

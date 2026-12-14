@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+xita-llm = { path = "crates/xita-llm" }
+xita-session = { path = "crates/xita-session" }
+xita-tools = { path = "crates/xita-tools" }
+xita-loop = { path = "crates/xita-loop" }
+xita-harness = { path = "crates/xita-harness" }
+xita-domain = { path = "crates/xita-domain" }
+xita-ws = { path = "crates/xita-ws" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-std", "io-util", "signal", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+thiserror = "2"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+ratatui = { version = "0.30", features = ["scrolling-regions"] }
+unicode-width = "0.2"
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,33 @@
+[package]
+name = "xita-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xitad"
+path = "src/main.rs"
+
+[dependencies]
+xita-llm.workspace = true
+xita-session.workspace = true
+xita-loop.workspace = true
+xita-harness.workspace = true
+xita-domain.workspace = true
+xita-ws.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+axum = "0.8"
+reqwest.workspace = true
+base64.workspace = true
+# Play 서비스 계정 JWT(RS256) 서명. rustls 가 이미 쓰는 0.17 이라 새로 받는 crate 가 없다
+ring = "0.17"
+serde_yaml_ng = "0.10"
+# xita 웹 터미널 PTY (openpty·setsid). 이미 lock 에 있는 0.2 라 새로 받는 crate 가 없다
+libc = "0.2"
+# 다이어그램 자산(mermaid 5.3MB)을 gzip 으로 보낸다. rust 백엔드라 C 의존성이 없고, 1.1.10 은 2026-08-28 릴리스(한 달 이상 지남)
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }

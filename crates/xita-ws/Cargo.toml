@@ -1,0 +1,10 @@
+[package]
+name = "xita-ws"
+version.workspace = true
+# 이전 workspace 코어(xita-core)를 그대로 옮겨 왔다. 문법을 바꾸지 않으려고 2021 을 유지한다
+edition = "2021"
+license.workspace = true
+publish.workspace = true
+description = "XITA 관리 workspace 코어 — 옛 macOS 앱이 FFI 로 부르던 연산을 xitad HTTP 로 연다"
+
+[dependencies]

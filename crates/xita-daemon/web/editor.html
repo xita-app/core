@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>xita 편집기</title>
+<link rel="stylesheet" href="vendor/cm.css">
+<link rel="stylesheet" href="editor.css">
+</head>
+<body>
+<!-- 탐색기 코드 에디터 (새, 2026-11-17) — 웹 탐색기는 iframe, 앱 탐색기는 WKWebView 로 이 페이지를 쓴다.
+     주소 프래그먼트: #token=…&path=…&theme=light|dark&line=N -->
+<div class="ed-bar">
+  <strong class="ed-name" title=""></strong>
+  <span class="ed-status"></span>
+  <span class="ed-spacer"></span>
+  <button type="button" class="ed-btn" id="ed-reload" title="디스크에서 다시 읽기">다시 읽기</button>
+  <button type="button" class="ed-btn primary" id="ed-save" title="저장 (⌘S)" disabled>저장</button>
+</div>
+<div class="ed-guard" id="ed-guard" hidden>
+  <span>저장하지 않은 변경이 있습니다.</span>
+  <button type="button" class="ed-btn primary" id="guard-save">저장 후 열기</button>
+  <button type="button" class="ed-btn" id="guard-drop">버리고 열기</button>
+  <button type="button" class="ed-btn" id="guard-cancel">취소</button>
+</div>
+<div class="ed-body">
+  <div id="ed-host"></div>
+  <div class="ed-note" id="ed-note" hidden></div>
+</div>
+<script src="vendor/cm.js"></script>
+<script src="vendor/cm-modes.js"></script>
+<script src="vendor/cm-addons.js"></script>
+<script src="editor.js"></script>
+</body>
+</html>

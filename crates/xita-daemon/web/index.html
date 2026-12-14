@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Xita</title>
+  <meta name="apple-mobile-web-app-title" content="Xita">
+  <link rel="icon" href="/app/icon">
+  <link rel="apple-touch-icon" href="/app/icon.png">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <button class="btn menu-btn" id="menu-btn" aria-label="메뉴">메뉴</button>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand"><img class="brand-mark" id="brand-mark" src="/app/icon" alt=""><span class="brand-name ellipsis" id="brand-name">Xita</span></div>
+      <nav id="nav"></nav>
+      <div class="sidebar-foot">
+        <div class="segmented" id="theme-switch" aria-label="화면 테마">
+          <button data-theme-set="system">시스템</button>
+          <button data-theme-set="light">라이트</button>
+          <button data-theme-set="dark">다크</button>
+        </div>
+      </div>
+    </aside>
+    <main id="main"><div class="loading">불러오는 중…</div></main>
+  </div>
+  <div id="toasts"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

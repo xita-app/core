@@ -1,0 +1,14 @@
+[package]
+name = "xita-loop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xita-llm.workspace = true
+xita-session.workspace = true
+xita-tools.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde_json.workspace = true

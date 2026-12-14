@@ -1,0 +1,78 @@
+/* xita 탐색기 코드 에디터 모양 (새, 2026-11-17) — 앱 팔레트와 같은 색. theme=light|dark 프래그먼트로 고른다. */
+:root {
+  --bg: #ffffff; --surface-2: #f2f2f5; --border: rgba(0, 0, 0, 0.08); --border-strong: rgba(0, 0, 0, 0.14);
+  --text: #1d1d1f; --text-2: #6e6e73; --text-3: #a1a1a6;
+  --accent: #007aff; --accent-soft: rgba(0, 122, 255, 0.1); --green: #28a745; --orange: #e67e00; --red: #e5372c;
+  --sel: rgba(0, 122, 255, 0.18); --active-line: rgba(0, 0, 0, 0.03);
+  --c-keyword: #8e44d6; --c-string: #1e7e34; --c-number: #b25e00; --c-comment: #a1a1a6;
+  --c-def: #007aff; --c-variable: #1d1d1f; --c-variable-2: #0b6e4f; --c-property: #1d1d1f;
+  --c-atom: #b25e00; --c-builtin: #0b7285; --c-tag: #c2255c; --c-attribute: #b25e00; --c-meta: #6e6e73;
+}
+:root[data-theme="dark"] {
+  --bg: #1c1c1e; --surface-2: #2a2a2d; --border: rgba(255, 255, 255, 0.08); --border-strong: rgba(255, 255, 255, 0.16);
+  --text: #f5f5f7; --text-2: #a1a1a6; --text-3: #6e6e73;
+  --accent: #0a84ff; --accent-soft: rgba(10, 132, 255, 0.18); --green: #32d74b; --orange: #ff9f0a; --red: #ff453a;
+  --sel: rgba(10, 132, 255, 0.3); --active-line: rgba(255, 255, 255, 0.04);
+  --c-keyword: #bf7af0; --c-string: #32d74b; --c-number: #ffd60a; --c-comment: #6e6e73;
+  --c-def: #64b5ff; --c-variable: #f5f5f7; --c-variable-2: #7ee0b8; --c-property: #f5f5f7;
+  --c-atom: #ffd60a; --c-builtin: #6fd3e0; --c-tag: #ff7ab2; --c-attribute: #ffd60a; --c-meta: #a1a1a6;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; }
+.ed-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; min-height: 38px; border-bottom: 1px solid var(--border); background: var(--surface-2); flex: none; }
+.ed-name { font-size: 12px; font-weight: 600; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ed-status { font-size: 11px; color: var(--text-2); white-space: nowrap; }
+.ed-status.ok { color: var(--green); }
+.ed-status.err { color: var(--red); }
+.ed-spacer { flex: 1; }
+.ed-btn { border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); height: 26px; padding: 0 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+.ed-btn:hover { background: var(--accent-soft); }
+.ed-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.ed-btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
+.ed-btn:disabled { opacity: .45; cursor: default; }
+.ed-guard { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12px; flex: none;
+  background: color-mix(in srgb, var(--orange) 12%, var(--bg)); border-bottom: 1px solid var(--border); }
+.ed-guard[hidden] { display: none; }
+.ed-guard span { flex: 1; color: var(--orange); font-weight: 600; }
+.ed-body { flex: 1; min-height: 0; position: relative; }
+#ed-host { position: absolute; inset: 0; }
+.ed-note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 24px; color: var(--text-2); font-size: 13px; }
+.ed-note[hidden] { display: none; }
+
+/* CodeMirror — 앱 팔레트 위에 얹는다 */
+.CodeMirror { height: 100%; font: 12px/1.55 "SF Mono", Menlo, Monaco, monospace; background: var(--bg); color: var(--text); }
+.CodeMirror-gutters { background: var(--bg); border-right: 1px solid var(--border); }
+.CodeMirror-linenumber { color: var(--text-3); font-size: 11px; }
+.CodeMirror-cursor { border-left: 1.5px solid var(--text); }
+.CodeMirror-selected { background: var(--sel) !important; }
+.CodeMirror-focused .CodeMirror-selected { background: var(--sel) !important; }
+.CodeMirror-activeline-background { background: var(--active-line); }
+.CodeMirror-matchingbracket { color: var(--accent) !important; font-weight: 700; background: var(--accent-soft); }
+.ed-line-on { background: var(--accent-soft); }
+.cm-s-default .cm-keyword { color: var(--c-keyword); }
+.cm-s-default .cm-string, .cm-s-default .cm-string-2 { color: var(--c-string); }
+.cm-s-default .cm-number { color: var(--c-number); }
+.cm-s-default .cm-comment { color: var(--c-comment); font-style: italic; }
+.cm-s-default .cm-def { color: var(--c-def); }
+.cm-s-default .cm-variable { color: var(--c-variable); }
+.cm-s-default .cm-variable-2 { color: var(--c-variable-2); }
+.cm-s-default .cm-variable-3, .cm-s-default .cm-type { color: var(--c-builtin); }
+.cm-s-default .cm-property { color: var(--c-property); }
+.cm-s-default .cm-atom { color: var(--c-atom); }
+.cm-s-default .cm-builtin { color: var(--c-builtin); }
+.cm-s-default .cm-tag { color: var(--c-tag); }
+.cm-s-default .cm-attribute { color: var(--c-attribute); }
+.cm-s-default .cm-qualifier { color: var(--c-attribute); }
+.cm-s-default .cm-meta { color: var(--c-meta); }
+.cm-s-default .cm-operator { color: var(--text-2); }
+.cm-s-default .cm-header { color: var(--c-def); font-weight: 700; }
+.cm-s-default .cm-link { color: var(--accent); }
+.cm-s-default .cm-quote { color: var(--c-string); }
+.cm-s-default .cm-hr { color: var(--text-3); }
+/* 찾기 대화상자 (애드온) */
+.CodeMirror-dialog { background: var(--surface-2); color: var(--text); border-bottom: 1px solid var(--border); padding: 6px 10px; font-size: 12px; }
+.CodeMirror-dialog input { border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); border-radius: 5px; padding: 3px 6px; font: inherit; outline: none; min-width: 160px; }
+.CodeMirror-dialog input:focus { border-color: var(--accent); }
+.CodeMirror-dialog button { border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); border-radius: 5px; font-size: 11px; padding: 2px 8px; cursor: pointer; }
+.CodeMirror-search-count { color: var(--text-2); font-size: 11px; }

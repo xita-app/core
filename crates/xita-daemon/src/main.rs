@@ -248,6 +248,7 @@ async fn main() {
     let code = match cli.cmd.unwrap_or(Cmd::Serve { listen: "127.0.0.1:4317".parse().expect("addr") }) {
         Cmd::Serve { listen } => {
             bundled_agent_setup(&home);
+            ensure_common_path();
             match serve(home, listen).await {
                 Ok(()) => 0,
                 Err(e) => {
@@ -2030,6 +2031,26 @@ fn bundled_agent_setup(home: &Path) {
         unsafe { std::env::set_var("PATH", p) };
     });
     redirect_stdio(home);
+}
+
+/*
+ * 데몬 시작 시 공용 CLI 경로 보강 (새, 2026-12-14)
+ * 변경 전 정책: XITA_BUNDLED_AGENT=1 일 때만 login_path() 로 PATH 를 덮어썼고,
+ *   login_path() 가 5초 타임아웃으로 실패하거나 번들 외 경로로 뜬 데몬은 좁은 기본 PATH 를 그대로 썼다.
+ * 변경 후 정책: 데몬이 serve 를 시작하기 전에 현재 PATH 뒤에 ~/.local/bin·/opt/homebrew/bin·/usr/local/bin 중
+ *   빠진 경로를 항상 덧붙인다(기존 PATH 우선순위는 유지).
+ * 변경 이유: agy·claude·aside 등 공식 설치 경로(~/.local/bin)가 데몬 기본 PATH 에 없어
+ *   `cannot run `agy`: No such file or directory` 오류가 발생했다.
+ * 영향 범위: xitad 와 그 자식 프로세스(turn-worker·CLI provider·도구 실행)의 기본 PATH.
+ */
+fn ensure_common_path() {
+    let current = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let next = xita_llm::augment_path(current.as_deref(), home.as_deref());
+    if current.as_deref() != Some(next.as_os_str()) {
+        // SAFETY: serve 가 시작되기 전에 한 번만 부른다 (bundled_agent_setup 과 같은 시점).
+        unsafe { std::env::set_var("PATH", next) };
+    }
 }
 
 /// `login_path()` 로 얻은 PATH 를 `set_var` 로 적용한다 (얻지 못하면 그대로). 바꿨으면 true

@@ -1212,6 +1212,44 @@ impl Runner {
         compact::compact(self.agent.provider.as_ref(), &self.sel.model, &mut self.session, p).await.map_err(Error::from)
     }
 
+    /*
+     * overflow 압축 복구 공용 헬퍼 (정책 확장, 2026-12-14)
+     * 변경 전 정책: 기본 모델 턴에서만 ContextOverflow 시 압축·재시도를 했고, 폴백 루프(fall_back) 안에서는
+     *   ContextOverflow 가 나면 압축 없이 다음 폴백 모델로 바로 넘어갔다.
+     * 변경 후 정책: 폴백으로 전환한 모델이 ContextOverflow 를 돌려줘도(예: 긴 세션에서 agy -p 150KB 한도 초과)
+     *   기본 턴과 같은 규칙으로 1회 압축 후 같은 폴백 모델로 재시도한다. 압축할 내용이 없거나 재시도에서도
+     *   넘치면 그때 다음 폴백 후보로 넘어간다.
+     *   provider 가 예산("usable conversation ≈ N" — agy)을 보내면 일회성 압축 상한으로만 쓰고 learned-windows 에
+     *   저장하지 않으며(2026-12-08 정책 유지), 예산 표시가 없으면 거절 시점 크기에서 실효 창을 학습한다.
+     * 변경 이유: 긴 세션에서 claude-sub → gemini-sub(agy)로 폴백 전환할 때 전체 대화록이 150KB 를 넘어
+     *   압축 기회 없이 다음 모델로 연쇄 폴백되는 문제 (소유자 요청 2026-12-14).
+     * 영향 범위: Runner::turn 의 기본 턴 및 fall_back() 의 ContextOverflow 복구 흐름.
+     */
+    async fn compact_for_overflow(&mut self, f: &xita_llm::LlmFailure, emit: Emit<'_>) -> Option<compact::Report> {
+        let report = match compact::usable_log_tokens(f) {
+            Some(budget) => self.compact_now_capped(true, Some(budget)).await.ok().flatten(),
+            None => {
+                compact::learn_window(
+                    &self.home,
+                    &self.sel.provider,
+                    &self.sel.model,
+                    compact::current_size(&self.session),
+                );
+                self.compact_now(true).await.ok().flatten()
+            }
+        };
+        if report.is_some() {
+            // 자동 복구를 오류 줄 대신 조용한 안내로 (loop 에서 ContextOverflow 오류 줄은 이미 막혀 있다)
+            emit(AgentEvent::Notice {
+                text: crate::tr!(
+                    "컨텍스트를 정리하고 이어갔어요 — 같은 세션에서 계속합니다",
+                    "Compacted the conversation and continuing in this session"
+                ),
+            });
+        }
+        report
+    }
+
     /* 자동 세션 handoff (새, 2026-11-20)
      * 변경 전 정책: 압축으로도 넘치면 턴이 오류로 끝났고, 막힌 세션은 사람이 /new 를 해야 탈출할 수 있었다.
      * 변경 후 정책: 새 세션을 만들어 handoff 요약(대화 다이제스트 + 이 세션에 연결된 work item + 활성 결정 + git 상태)을
@@ -1358,6 +1396,7 @@ impl Runner {
         first: xita_llm::LlmFailure,
         emit: Emit<'_>,
         cancel: &Cancel,
+        compacted: &mut Option<compact::Report>,
     ) -> Result<xita_loop::TurnResult, LoopError> {
         let primary = self.sel.clone();
         let mut failure = first;
@@ -1450,8 +1489,19 @@ impl Runner {
             let to = format!("{p}/{m}");
             emit(xita_loop::AgentEvent::Fallback { from: from.clone(), to: to.clone(), reason: failure.to_string() });
             result = self.agent.run_turn(&mut self.session, None, emit, cancel).await;
+            if let Err(LoopError::Llm(ref f)) = result
+                && f.code == FailureCode::ContextOverflow
+                && !cancel.is_cancelled()
+            {
+                let f = f.clone();
+                if let Some(report) = self.compact_for_overflow(&f, emit).await {
+                    *compacted = Some(report);
+                    self.agent.steer = Some(self.steer.clone());
+                    result = self.agent.run_turn(&mut self.session, None, emit, cancel).await;
+                }
+            }
             match &result {
-                // 넘긴 모델의 창이 더 작아 넘쳤으면 그다음 모델로
+                // 압축 뒤에도 넘치거나 다른 폴백 대상 오류면 그다음 모델로
                 Err(LoopError::Llm(f)) if can_fall_back(f) || f.code == FailureCode::ContextOverflow => {
                     if f.code == FailureCode::Auth {
                         dead.push(p.clone());
@@ -1644,39 +1694,9 @@ impl Runner {
          * (압축이 못 줄이면 아래 handoff 가 받는다). 전에는 compact_now 오류가 턴을 즉시 끝냈다. */
         let result = match self.agent.run_turn_with(&mut self.session, Some(input), images, emit, cancel).await {
             Err(LoopError::Llm(f)) if f.code == FailureCode::ContextOverflow => {
-                /* 일회성 압축 목표 (변경, 2026-12-08)
-                 * 변경 전 정책: 거절 시점 크기(또는 provider 예산)를 항상 실효 창으로 영구 저장했다 — agy 는
-                 *   예산 = `-p` 인자 한도(150KB) − system 크기라, system+도구가 무거운 세션의 거절 하나로 모델 창이
-                 *   실제 크기의 조각으로 고정됐다 (실측 gemini-4-neon 14,456 — 모델은 1M) 다시 올라올 수 없었다.
-                 * 변경 후 정책: provider 가 예산("usable conversation ≈ N" — agy 뿐)을 보내면 그 압축의 창 상한으로만
-                 *   쓰고 저장하지 않는다. 예산 표시가 없는 provider(HTTP — 거절 = 모델의 실제 컨텍스트 한도)는 전처럼
-                 *   거절 시점 크기에서 학습한다.
-                 * 변경 이유: agy 의 전달(인자) 한도를 모델 컨텍스트 창으로 오인하는 것을 막는다 (소유자 제보 2026-12-08: "14k로 나오던데").
-                 * 영향 범위: agy-cli 거절의 압축 목표와 learned-windows.json 항목. 복구 흐름(압축 → 재시도 → 넘치면 handoff)은
-                 *   그대로다. 표시·자동 압축 기준은 설정 창 유지 — 변함없다. */
-                match compact::usable_log_tokens(&f) {
-                    Some(budget) => compacted = self.compact_now_capped(true, Some(budget)).await.ok().flatten(),
-                    None => {
-                        compact::learn_window(
-                            &self.home,
-                            &self.sel.provider,
-                            &self.sel.model,
-                            compact::current_size(&self.session),
-                        );
-                        compacted = self.compact_now(true).await.ok().flatten();
-                    }
-                }
+                compacted = self.compact_for_overflow(&f, emit).await;
                 match compacted {
-                    Some(_) => {
-                        // 자동 복구를 오류 줄 대신 조용한 안내로 (loop 에서 ContextOverflow 오류 줄은 이미 막혀 있다)
-                        emit(AgentEvent::Notice {
-                            text: crate::tr!(
-                                "컨텍스트를 정리하고 이어갔어요 — 같은 세션에서 계속합니다",
-                                "Compacted the conversation and continuing in this session"
-                            ),
-                        });
-                        self.agent.run_turn(&mut self.session, None, emit, cancel).await
-                    }
+                    Some(_) => self.agent.run_turn(&mut self.session, None, emit, cancel).await,
                     None => Err(LoopError::Llm(f)),
                 }
             }
@@ -1686,7 +1706,7 @@ impl Runner {
             Err(LoopError::Llm(f))
                 if can_fall_back(&f) && !settings::fallback_chain(&self.cfg, &self.home).is_empty() =>
             {
-                self.fall_back(f, emit, cancel).await
+                self.fall_back(f, emit, cancel, &mut compacted).await
             }
             other => other,
         };
@@ -2250,6 +2270,59 @@ mod resume_tests {
         let saved = std::fs::read_to_string(home.join("sessions").join(&r.session.id).join("selection.toml")).unwrap();
         assert!(saved.contains("dead1"), "선택은 dead1 그대로여야 한다: {saved}");
         assert!(!saved.contains("dead2"), "폴백 모델이 선택으로 저장되면 안 된다: {saved}");
+    }
+
+    #[tokio::test]
+    async fn fallback_overflow_compacts_and_retries_the_same_fallback_model() {
+        let home = config::test_home("fallback-overflow-compact");
+        let (fb_url, server) = mock_provider_msg(
+            Arc::new(|body, idx| idx == 0 && !body.contains("<conversation>")),
+            "prompt is too long for agy -p: 1500000 bytes (limit 150000); usable conversation ≈ 14000 tokens",
+        )
+        .await;
+        let extra = format!(
+            "[[providers]]\nid = \"dead1\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"m\"]\ntimeout_secs = 5\n\n\
+             [[providers]]\nid = \"fb\"\nbase_url = \"{fb_url}\"\nmodels = [\"m\"]\ntimeout_secs = 5\n\n\
+             [[providers]]\nid = \"dead2\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"m\"]\ntimeout_secs = 5\n\n\
+             [retry]\nattempts = 1\nbase_ms = 1\nmax_ms = 1\n\n\
+             [fallback]\nchain = [\"fb/m\", \"dead2/m\"]\n"
+        );
+        let cfg_file = home.join("config.toml");
+        let base = std::fs::read_to_string(&cfg_file).unwrap();
+        std::fs::write(&cfg_file, format!("{base}{extra}")).unwrap();
+        let load = || config::load(&config::Layers { home: home.clone(), profile: None, patches: vec![] }).unwrap();
+        let sel = select(&load(), Some("dead1"), Some("m"), None).unwrap();
+        let mut r = Runner::open(load(), home.clone(), sel, None, home.clone()).unwrap();
+        for q in ["first", "second"] {
+            r.session.append(Event::User { text: q.into(), images: vec![] }).unwrap();
+            r.session
+                .append(Event::Assistant {
+                    text: "a".repeat(400),
+                    tool_calls: vec![],
+                    usage: xita_llm::Usage::default(),
+                    reasoning: None,
+                    effort: None,
+                })
+                .unwrap();
+        }
+        let fallbacks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notices = Arc::new(std::sync::Mutex::new(0usize));
+        let emit: xita_loop::SharedEmit = {
+            let fallbacks = fallbacks.clone();
+            let notices = notices.clone();
+            Arc::new(move |e: xita_loop::AgentEvent| match e {
+                xita_loop::AgentEvent::Fallback { to, .. } => fallbacks.lock().unwrap().push(to),
+                xita_loop::AgentEvent::Notice { .. } => *notices.lock().unwrap() += 1,
+                _ => {}
+            })
+        };
+        let out = r.turn("third", vec![], emit, &Cancel::default()).await.unwrap();
+        server.abort();
+        assert_eq!(out.result.text, "ok");
+        assert!(out.compacted.is_some(), "폴백 중 넘침을 압축으로 복구해야 한다");
+        assert!(r.session.records().iter().any(|rec| matches!(rec.event, Event::Compaction { .. })));
+        assert_eq!(*fallbacks.lock().unwrap(), vec!["fb/m".to_string()], "압축 뒤 같은 폴백 모델에서 끝나야 한다");
+        assert_eq!(*notices.lock().unwrap(), 1);
     }
 
     #[tokio::test]

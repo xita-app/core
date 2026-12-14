@@ -26,7 +26,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
 
 use crate::claude_cli::{
     FNV_SEED, Filter, SessionMap, classify_cli_error, extend_hash, extract_tool_calls, fnv, images_of,
@@ -238,7 +237,7 @@ impl AgyCli {
             ));
         }
         let dir = self.prepare(system)?;
-        let mut child = Command::new(&self.compat.command)
+        let mut child = crate::cli_command(&self.compat.command)
             .args(self.args(req, prompt, resume))
             .current_dir(&dir)
             .stdin(Stdio::null())
@@ -448,7 +447,7 @@ fn known_context(family: &str) -> Option<u64> {
  * 영향 범위: remote_models 의 agy-cli 목록 갱신. 호출 결과는 캐시에만 남는다. */
 pub async fn list_models(command: &str) -> Result<Vec<(String, Option<u64>)>, String> {
     use std::process::Stdio;
-    let out = tokio::process::Command::new(command)
+    let out = crate::cli_command(command)
         .arg("models")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

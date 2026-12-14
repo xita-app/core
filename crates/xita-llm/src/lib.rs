@@ -386,3 +386,136 @@ impl Endpoint {
 pub(crate) fn own_reasoning<'a>(m: &'a Message, source: &str) -> Option<&'a Reasoning> {
     m.reasoning.as_ref().filter(|r| r.source == source)
 }
+
+/*
+ * CLI 실행 경로·PATH 보강 (새, 2026-12-14)
+ * 변경 전 정책: agy·claude·opencode 실행 시 프로세스의 현재 PATH 만 사용해 `Command::new(command)` 를 불렀다.
+ * 변경 후 정책: 기존 PATH 우선순위를 유지하면서 뒤에 `$HOME/.local/bin`·`/opt/homebrew/bin`·`/usr/local/bin` 중
+ *   빠진 경로를 덧붙이고, 경로 구분자가 없는 명령 이름은 보강된 PATH 에서 실행 파일을 직접 찾아 넘긴다.
+ * 변경 이유: launchd·데몬·비대화형 환경의 좁은 PATH 에는 `~/.local/bin`(agy 공식 설치 위치)이 없어
+ *   `cannot run `agy`: No such file or directory` 오류가 발생했다.
+ * 영향 범위: `xita-llm` CLI provider(`agy-cli`·`claude-cli`·`opencode-cli`)와 `xitad` 데몬 시작 시 PATH.
+ */
+pub fn augment_path(current: Option<&std::ffi::OsStr>, home: Option<&std::path::Path>) -> std::ffi::OsString {
+    let mut dirs: Vec<std::path::PathBuf> =
+        current.map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
+    let mut push_unique = |dir: std::path::PathBuf| {
+        if !dirs.iter().any(|d| d == &dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(h) = home {
+        push_unique(h.join(".local").join("bin"));
+    }
+    push_unique(std::path::PathBuf::from("/opt/homebrew/bin"));
+    push_unique(std::path::PathBuf::from("/usr/local/bin"));
+    std::env::join_paths(&dirs).unwrap_or_else(|_| current.unwrap_or_default().to_os_string())
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_cli_in(program: &str, path: &std::ffi::OsStr) -> std::path::PathBuf {
+    if program.contains('/') || program.contains(std::path::MAIN_SEPARATOR) {
+        return std::path::PathBuf::from(program);
+    }
+    for dir in std::env::split_paths(path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(program);
+        if is_executable_file(&cand) {
+            return cand;
+        }
+    }
+    std::path::PathBuf::from(program)
+}
+
+/// CLI provider 실행용 Command. PATH 에 `~/.local/bin` 등 공용 경로를 보강하고 명령 경로를 찾는다.
+pub(crate) fn cli_command(program: &str) -> tokio::process::Command {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let path = augment_path(std::env::var_os("PATH").as_deref(), home.as_deref());
+    let resolved = resolve_cli_in(program, &path);
+    let mut cmd = tokio::process::Command::new(resolved);
+    cmd.env("PATH", path);
+    cmd
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn augment_path_appends_missing_dirs_without_reordering_existing() {
+        let out = augment_path(Some(OsStr::new("/usr/bin:/bin")), Some(Path::new("/Users/tester")));
+        let dirs: Vec<_> = std::env::split_paths(&out).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                std::path::PathBuf::from("/usr/bin"),
+                std::path::PathBuf::from("/bin"),
+                std::path::PathBuf::from("/Users/tester/.local/bin"),
+                std::path::PathBuf::from("/opt/homebrew/bin"),
+                std::path::PathBuf::from("/usr/local/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn augment_path_does_not_duplicate_existing_entries() {
+        let out = augment_path(
+            Some(OsStr::new("/Users/tester/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin")),
+            Some(Path::new("/Users/tester")),
+        );
+        let dirs: Vec<_> = std::env::split_paths(&out).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                std::path::PathBuf::from("/Users/tester/.local/bin"),
+                std::path::PathBuf::from("/opt/homebrew/bin"),
+                std::path::PathBuf::from("/usr/local/bin"),
+                std::path::PathBuf::from("/usr/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_cli_in_finds_executable_in_augmented_local_bin() {
+        let root = std::env::temp_dir().join(format!("xita-llm-resolve-{}", std::process::id()));
+        let local_bin = root.join(".local/bin");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let bin = local_bin.join("fake-agy");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path = augment_path(Some(OsStr::new("/usr/bin:/bin")), Some(&root));
+        assert_eq!(resolve_cli_in("fake-agy", &path), bin);
+        assert_eq!(resolve_cli_in("/explicit/path/agy", &path), std::path::PathBuf::from("/explicit/path/agy"));
+        assert_eq!(
+            resolve_cli_in("definitely-missing-cli-bin", &path),
+            std::path::PathBuf::from("definitely-missing-cli-bin")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

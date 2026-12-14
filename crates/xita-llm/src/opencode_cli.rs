@@ -139,7 +139,7 @@ it still runs, and its output arrives in the next message as <tool_result id=\".
     /// 격리된 opencode 실행 (빈 설정 폴더·xita agent·전용 세션 DB)
     fn command(&self, system: &str) -> Command {
         let dir = &self.compat.state_dir;
-        let mut c = Command::new(&self.compat.command);
+        let mut c = crate::cli_command(&self.compat.command);
         c.current_dir(dir.join("work"))
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("OPENCODE_CONFIG_CONTENT", Self::config(system))

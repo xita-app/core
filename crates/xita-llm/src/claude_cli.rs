@@ -28,7 +28,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 use crate::anthropic::Accumulator;
 use crate::{
@@ -163,7 +162,7 @@ impl ClaudeCli {
         };
         std::fs::create_dir_all(&cwd)
             .map_err(|e| LlmFailure::new(FailureCode::Transport, format!("{}: {e}", cwd.display())))?;
-        let mut child = Command::new(&self.compat.command)
+        let mut child = crate::cli_command(&self.compat.command)
             .args(args)
             .current_dir(&cwd)
             // 구독 로그인을 쓰게 한다 (키가 있으면 Claude Code 가 API 키로 과금한다)
@@ -778,7 +777,12 @@ mod tests {
     async fn cli_timeout_counts_silence_not_total_time() {
         use tokio::io::AsyncBufReadExt;
         let spawn = |script: &str| {
-            Command::new("sh").args(["-c", script]).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap()
+            tokio::process::Command::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
         };
         // 0.3초마다 한 줄씩 1.2초: idle 0.5초를 넘지 않으니 끝까지 읽는다 (전체 시간은 idle 보다 길다)
         let mut c = spawn("for i in 1 2 3 4; do echo x; sleep 0.3; done");

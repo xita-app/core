@@ -34,6 +34,8 @@ impl Stamp {
 pub struct Workbench {
     /// 이 세션에서 read_file 로 읽었거나 직접 쓴 파일
     reads: Mutex<HashMap<PathBuf, Stamp>>,
+    /// 이 세션에서 read_file 로 읽은 파일별 SHA-256 해시 이력 (로컬 프루닝 버전 비교용)
+    read_hashes: Mutex<HashMap<PathBuf, Vec<String>>>,
     pub checkpoints: Checkpoints,
     pub jobs: crate::jobs::Jobs,
     /// 백그라운드 서브에이전트 과제 (agent 도구 background 옵션)
@@ -47,6 +49,8 @@ pub struct Workbench {
     granted_file: PathBuf,
     /// 이번 턴에 사용자가 보낸 말 (배포 직접 지시 확인: `xita_deploy` 의 `owner_quote`)
     pub owner_said: std::sync::Arc<Mutex<String>>,
+    /// 지문+영수증 기반 완료 게이트의 턴 단위 공유 상태 (`verify::VerificationHook`)
+    pub verify_state: std::sync::Arc<Mutex<crate::verify::GateState>>,
 }
 
 impl Workbench {
@@ -60,6 +64,7 @@ impl Workbench {
         let (tasks, interrupted) = crate::subagent::Tasks::open(session_dir);
         let bench = Self {
             reads: Mutex::new(HashMap::new()),
+            read_hashes: Mutex::new(HashMap::new()),
             checkpoints: Checkpoints::new(session_dir.join("checkpoints")),
             jobs: crate::jobs::Jobs::open(session_dir),
             tasks,
@@ -79,11 +84,26 @@ impl Workbench {
             )),
             granted_file: session_dir.join("granted.json"),
             owner_said: Default::default(),
+            verify_state: Default::default(),
         };
         for note in interrupted {
             bench.note(note);
         }
         bench
+    }
+
+    /// 이 세션에서 `read_file` 로 읽은 파일의 SHA-256 해시를 순서대로 기록한다 (로컬 프루닝 버전 판정용)
+    pub fn record_read_hash(&self, path: &Path, hash: String) {
+        self.read_hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(path.to_path_buf())
+            .or_default()
+            .push(hash);
+    }
+
+    pub fn read_hashes_snapshot(&self) -> HashMap<PathBuf, Vec<String>> {
+        self.read_hashes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// 사용자가 적은 경로를 이 세션의 허용 경로에 더한다 (새로 더한 것만 돌려준다)

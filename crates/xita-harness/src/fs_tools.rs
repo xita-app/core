@@ -310,6 +310,7 @@ impl ReadFile {
             return Err(format!("{} looks binary ({} bytes); not shown", path.display(), bytes.len()));
         }
         self.bench.remember(&path);
+        self.bench.record_read_hash(&path, crate::sha256::digest_hex(&bytes));
         let text = String::from_utf8_lossy(&bytes);
         let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let limit = args["limit"].as_u64().map_or(READ_LINES, |n| n as usize).clamp(1, READ_LINES);

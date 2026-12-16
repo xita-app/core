@@ -379,12 +379,20 @@ pub struct ContextCompactor {
     pub provider: Arc<dyn Provider>,
     pub model: String,
     pub policy: Policy,
+    pub prune: crate::prune::PrunePolicy,
+    pub bench: Option<Arc<crate::workbench::Workbench>>,
 }
 
 impl xita_loop::ContextGuard for ContextCompactor {
     fn before_request<'a>(&'a self, session: &'a mut Session) -> xita_llm::BoxFuture<'a, ()> {
         Box::pin(async move {
             if current_size(session) >= self.policy.threshold() {
+                let hashes = self.bench.as_ref().map(|b| b.read_hashes_snapshot());
+                if crate::prune::try_local_prune(session, self.policy.threshold(), self.prune, hashes.as_ref())
+                    .is_some()
+                {
+                    return;
+                }
                 let _ = compact(self.provider.as_ref(), &self.model, session, self.policy).await;
             }
         })
@@ -406,7 +414,7 @@ pub fn current_size(session: &Session) -> u64 {
     let mut base: Option<(usize, u64)> = None;
     for (i, r) in records.iter().enumerate().rev() {
         match &r.event {
-            Event::Compaction { .. } => break,
+            Event::Compaction { .. } | Event::Prune { .. } => break,
             Event::Assistant { usage, .. } if usage.input_tokens > 0 => {
                 base = Some((i, usage.input_tokens));
                 break;
@@ -442,7 +450,7 @@ pub fn cli_trimmed(session: &Session) -> bool {
     });
     let Some((i_new, u_new)) = usages.next_back() else { return false };
     let Some((i_old, u_old)) = usages.next_back() else { return false };
-    if recs[i_old + 1..i_new].iter().any(|r| matches!(r.event, Event::Compaction { .. })) {
+    if recs[i_old + 1..i_new].iter().any(|r| matches!(r.event, Event::Compaction { .. } | Event::Prune { .. })) {
         return false;
     }
     let header_at = |i: usize| -> Option<(&str, &str)> {
@@ -798,6 +806,8 @@ mod tests {
             provider: Arc::new(Capped { cap: 100_000, seen: Mutex::new(vec![]) }),
             model: "m".into(),
             policy: p,
+            prune: crate::prune::PrunePolicy { enabled: false, ..Default::default() },
+            bench: None,
         };
         xita_loop::ContextGuard::before_request(&g, &mut s).await;
         assert!(s.records().iter().any(|rec| matches!(rec.event, Event::Compaction { .. })), "한 턴도 압축했다");
@@ -866,6 +876,8 @@ mod tests {
             provider: Arc::new(Capped { cap: 100_000, seen: Mutex::new(vec![]) }),
             model: "m".into(),
             policy: p,
+            prune: crate::prune::PrunePolicy { enabled: false, ..Default::default() },
+            bench: None,
         };
         xita_loop::ContextGuard::before_request(&g, &mut s).await;
         assert!(s.records().iter().any(|rec| matches!(rec.event, Event::Compaction { .. })), "턴 중간에 압축했다");

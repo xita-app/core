@@ -34,6 +34,7 @@ pub mod model_speed;
 pub mod opencode_free;
 pub mod permissions;
 pub mod pricing;
+pub mod prune;
 pub mod questions;
 pub mod ratelimits;
 pub mod remote_models;
@@ -41,10 +42,12 @@ pub mod review;
 pub mod search;
 pub mod secrets;
 pub mod settings;
+pub mod sha256;
 pub mod subagent;
 pub mod suggest;
 pub mod todo;
 pub mod tools;
+pub mod verify;
 pub mod web;
 pub mod work_tools;
 pub mod workbench;
@@ -658,6 +661,16 @@ pub fn build_agent(
     if cfg.work.continue_guard {
         hooks.push(Arc::new(work_tools::WorkContinueHook::new(session.id.clone(), tools::workspace_root())));
     }
+    // 지문+영수증 기반 완료 게이트: [verification] 이 켜진 프로젝트에서 미검증 완료를 차단한다 (verify.rs 주석)
+    let eff_verify = verify::resolve_effective(&cfg.verification, cwd);
+    if eff_verify.is_active() {
+        hooks.push(Arc::new(verify::VerificationHook::new(
+            cwd.to_path_buf(),
+            session.dir().to_path_buf(),
+            eff_verify,
+            bench.clone(),
+        )));
+    }
     let ctx = work_tools::Context {
         product: linked_product(cfg, cwd).map(|p| p.id().to_string()),
         session: Some(session.id.clone()),
@@ -737,6 +750,8 @@ pub fn build_agent(
             provider: provider.clone(),
             model: sel.model.clone(),
             policy: policy_for(cfg, sel, home),
+            prune: cfg.context.prune_policy(),
+            bench: Some(bench.clone()),
         }))
     } else {
         None
@@ -1147,7 +1162,7 @@ impl Runner {
         let p = self.policy();
         // 압축 이후엔 이전 usage 가 의미 없으므로 추정치를 쓴다
         let compacted_after_usage = self.session.records().iter().rev().find_map(|r| match &r.event {
-            Event::Compaction { .. } => Some(true),
+            Event::Compaction { .. } | Event::Prune { .. } => Some(true),
             Event::Assistant { usage, .. } if usage.input_tokens > 0 => Some(false),
             _ => None,
         });
@@ -1647,6 +1662,8 @@ impl Runner {
         self.kit.fire("prompt", &dir, &self.cwd, serde_json::json!({"prompt": input}), &terminal).await;
         // 이 턴에 고친 파일의 처음 모습은 이 턴 번호로 남는다 (/rewind)
         self.bench.checkpoints.set_turn(self.session.turns() + 1);
+        // 지문+영수증 완료 게이트의 턴 시작 지문을 기록한다 ([verification] 이 꺼져 있으면 무동작)
+        verify::begin_turn_state(&self.bench.verify_state, &self.cfg.verification, &self.cwd);
         /*
          * 변경 전 정책: 훅 알림은 turn_end 뿐이라 도구 승인을 기다리는 동안 사람에게 알릴 방법이 없었다.
          * 변경 후 정책: 승인 요청이 나오면 `notification` 훅(permission_prompt)을, 턴이 끝나면(idle_prompt) 보낸다.

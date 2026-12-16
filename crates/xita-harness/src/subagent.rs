@@ -729,6 +729,8 @@ impl SubAgent {
                 provider: self.provider.clone(),
                 model: config.model.clone(),
                 policy,
+                prune: crate::prune::PrunePolicy::default(),
+                bench: None,
             }))
         } else {
             None

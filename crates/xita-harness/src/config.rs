@@ -7,6 +7,7 @@
 //!
 //! 잘못된 설정은 조용히 넘기지 않고 바로 실패한다 (unknown key 거부, 참조 검사).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -68,6 +69,12 @@ retain_ratio = 0.16
 reserve_output = 8192
 # 자동 압축 임계치 비율 (창 대비). 실제 임계값은 min(비율×창, 창−출력예약−65536), 바닥은 창/2
 threshold_ratio = 0.8
+# 자동 압축 직전 LLM 요약 없이 로컬 2단계 프루닝(중복 읽기 제거 + 오래된 대형 출력 아카이브)을 먼저 시도
+local_prune = true
+prune_keep_recent_calls = 12
+prune_offload_min_bytes = 4096
+prune_min_savings_ratio = 0.30
+prune_target_ratio = 0.85
 
 [language]
 # 응답 언어 일관성 가드. 사용자 프롬프트 언어와 다른 언어로 새는 답을 막고 그 언어로 다시 쓰게 한다
@@ -93,6 +100,14 @@ guard = true
 # 작업 완주 가드. 이 세션에 연결된 할 일이 아직 BUILD 인데 작업 턴이 중간에 끝나려 하면 한 번 막고 끝까지 진행하게 한다
 # (ask_user 질문 대기·도구 없는 순수 질답은 막지 않음). 끄려면 false
 continue_guard = true
+
+[verification]
+# 지문+영수증 기반 완료 게이트. gate = "off" | "changed" | "required" (기본 off)
+# 저장소별로 다르게 적용하려면 [[verification.projects]] 에 id·path·gate·checks 를 적는다
+gate = "off"
+checks = {}
+ignore_paths = ["*.md", "docs/**", ".agents/**", "LICENSE"]
+projects = []
 
 [subagent]
 # explore 자식(agent 도구의 읽기·검색만 하는 종류)의 추론 강도를 낮은 단계로 시작했다가 도구 실패·같은 호출 반복·
@@ -354,6 +369,9 @@ pub struct Config {
     /// 작업 완주 가드 (없으면 기본 켬)
     #[serde(default)]
     pub work: WorkSection,
+    /// 지문+영수증 기반 완료 게이트 (없으면 기본 끔)
+    #[serde(default)]
+    pub verification: VerificationSection,
     /// 턴 실행 방식 (없으면 기본: 데몬 내부 하네스)
     #[serde(default)]
     pub turn: TurnSection,
@@ -414,10 +432,54 @@ pub struct ContextSection {
     /// 자동 압축 임계치 비율 (창 대비, 기본 0.8)
     #[serde(default = "default_threshold_ratio")]
     pub threshold_ratio: f64,
+    /// 자동 압축 전 무비용 로컬 2단계 프루닝 활성화 (기본 true)
+    #[serde(default = "yes")]
+    pub local_prune: bool,
+    /// 오프로드에서 보호할 최근 도구 호출 수 (기본 12)
+    #[serde(default = "default_prune_keep_recent_calls")]
+    pub prune_keep_recent_calls: usize,
+    /// 오프로드 대상 최소 바이트 크기 (기본 4096)
+    #[serde(default = "default_prune_offload_min_bytes")]
+    pub prune_offload_min_bytes: usize,
+    /// 로컬 프루닝 채택 최소 절감 비율 (기본 0.30)
+    #[serde(default = "default_prune_min_savings_ratio")]
+    pub prune_min_savings_ratio: f64,
+    /// 로컬 프루닝 후 임계치 대비 목표 상한 비율 (기본 0.85)
+    #[serde(default = "default_prune_target_ratio")]
+    pub prune_target_ratio: f64,
+}
+
+impl ContextSection {
+    pub fn prune_policy(&self) -> crate::prune::PrunePolicy {
+        crate::prune::PrunePolicy {
+            enabled: self.local_prune,
+            keep_recent_calls: self.prune_keep_recent_calls,
+            offload_min_bytes: self.prune_offload_min_bytes,
+            min_savings_ratio: self.prune_min_savings_ratio,
+            target_threshold_ratio: self.prune_target_ratio,
+            ..crate::prune::PrunePolicy::default()
+        }
+    }
 }
 
 fn default_threshold_ratio() -> f64 {
     0.8
+}
+
+fn default_prune_keep_recent_calls() -> usize {
+    12
+}
+
+fn default_prune_offload_min_bytes() -> usize {
+    4096
+}
+
+fn default_prune_min_savings_ratio() -> f64 {
+    0.30
+}
+
+fn default_prune_target_ratio() -> f64 {
+    0.85
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -594,6 +656,100 @@ impl Default for WorkSection {
     fn default() -> Self {
         Self { continue_guard: true }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerificationGate {
+    #[default]
+    Off,
+    Changed,
+    Required,
+}
+
+/// 저장소 경로별 검증 게이트 설정 (`[[verification.projects]]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationProject {
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub gate: Option<VerificationGate>,
+    #[serde(default)]
+    pub checks: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ignore_paths: Option<Vec<String>>,
+}
+
+/// 지문+영수증 기반 완료 게이트 설정 (`[verification]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationSection {
+    #[serde(default)]
+    pub gate: VerificationGate,
+    #[serde(default)]
+    pub checks: BTreeMap<String, String>,
+    #[serde(default = "default_verification_ignore_paths")]
+    pub ignore_paths: Vec<String>,
+    #[serde(default)]
+    pub projects: Vec<VerificationProject>,
+}
+
+impl Default for VerificationSection {
+    fn default() -> Self {
+        Self {
+            gate: VerificationGate::Off,
+            checks: BTreeMap::new(),
+            ignore_paths: default_verification_ignore_paths(),
+            projects: Vec::new(),
+        }
+    }
+}
+
+fn default_verification_ignore_paths() -> Vec<String> {
+    vec!["*.md".into(), "docs/**".into(), ".agents/**".into(), "LICENSE".into()]
+}
+
+fn validate_verification(v: &VerificationSection) -> Result<(), ConfigError> {
+    validate_checks("verification.checks", v.gate, &v.checks)?;
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for p in &v.projects {
+        if p.id.trim().is_empty() {
+            return Err(ConfigError::Invalid("verification.projects entry id must not be empty".into()));
+        }
+        if !seen_ids.insert(&p.id) {
+            return Err(ConfigError::Invalid(format!("duplicate verification.projects id: {}", p.id)));
+        }
+        if p.path.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!("verification.projects {} path must not be empty", p.id)));
+        }
+        validate_checks(&format!("verification.projects.{}.checks", p.id), p.gate.unwrap_or(v.gate), &p.checks)?;
+    }
+    Ok(())
+}
+
+fn validate_checks(scope: &str, gate: VerificationGate, checks: &BTreeMap<String, String>) -> Result<(), ConfigError> {
+    if gate == VerificationGate::Required && checks.is_empty() {
+        return Err(ConfigError::Invalid(format!("{scope}: gate=required requires at least one check")));
+    }
+    let mut seen_cmds = std::collections::BTreeSet::new();
+    for (name, cmd) in checks {
+        let valid_name = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if !valid_name {
+            return Err(ConfigError::Invalid(format!(
+                "{scope}: invalid check name '{name}' (lowercase letters, digits, '-' or '_')"
+            )));
+        }
+        let norm = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+        if norm.is_empty() {
+            return Err(ConfigError::Invalid(format!("{scope}.{name}: command must not be empty")));
+        }
+        if !seen_cmds.insert(norm) {
+            return Err(ConfigError::Invalid(format!("{scope}.{name}: duplicate check command")));
+        }
+    }
+    Ok(())
 }
 
 /// 턴 실행 방식 (`turn-cli-worker` 계획). worker=true 면 채팅 턴을 별도 CLI 워커 프로세스로 돌린다
@@ -819,6 +975,7 @@ fn validate(cfg: &Config) -> Result<(), ConfigError> {
     if cfg.approval.expire_hours == 0 {
         return Err(ConfigError::Invalid("approval.expire_hours must be at least 1".into()));
     }
+    validate_verification(&cfg.verification)?;
     if xita_llm::Effort::parse(&cfg.subagent.effort_floor).is_none() {
         return Err(ConfigError::Invalid("subagent.effort_floor must be none|low|medium|high|xhigh|max|ultra".into()));
     }

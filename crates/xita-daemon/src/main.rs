@@ -995,6 +995,9 @@ async fn get_session(
             }
             SessionEvent::ToolResult { name, outcome, .. } => json!({"role": "tool", "name": name, "outcome": outcome}),
             SessionEvent::Compaction { .. } => json!({"role": "notice", "text": "earlier messages were summarized"}),
+            SessionEvent::Prune { replacements, .. } => {
+                json!({"role": "notice", "text": format!("pruned {} old tool result(s)", replacements.len())})
+            }
             _ => continue,
         };
         items.push(v);

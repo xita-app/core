@@ -285,6 +285,12 @@ pub const COMMANDS: &[Spec] = &[
     },
     Spec { name: "/compact", args: "", about: "Compact the conversation now", ko: "지금 대화를 압축" },
     Spec {
+        name: "/checks",
+        args: "",
+        about: "Show verification checks and receipt freshness",
+        ko: "검증 체크 목록과 영수증 신선도 보기",
+    },
+    Spec {
         name: "/rewind",
         args: "[turn]",
         about: "Undo file edits made by the agent (latest turn, or back to a turn)",
@@ -629,6 +635,30 @@ pub async fn run_command(runner: &mut Runner, line: &str) -> CommandResult {
             Ok(None) => CommandResult::say([crate::tr!("압축할 앞부분이 없습니다", "nothing to compact yet")]),
             Err(e) => CommandResult::say([crate::tr!("! 압축 실패: {e}", "! compaction failed: {e}")]),
         },
+        "/checks" => {
+            let eff = crate::verify::resolve_effective(&runner.cfg.verification, &runner.cwd);
+            if eff.checks.is_empty() {
+                CommandResult::say([crate::tr!(
+                    "설정된 검증 체크가 없습니다 ([verification] checks / projects 참고)",
+                    "no verification checks configured (see [verification] checks / projects)"
+                )])
+            } else {
+                let unsettled = runner.bench.jobs.list().iter().any(|(_, _, status, _)| status == "running")
+                    || runner.bench.tasks.any_running();
+                let rows = crate::verify::evaluate_checks(&runner.cwd, runner.session.dir(), &eff, unsettled);
+                let mut lines = vec![format!("gate: {:?}", eff.gate).to_lowercase()];
+                for r in rows {
+                    let st = match r.state {
+                        crate::verify::CheckState::Passed => "passed".to_string(),
+                        crate::verify::CheckState::NotRun => "not_run".to_string(),
+                        crate::verify::CheckState::Failed(msg) => format!("failed ({msg})"),
+                        crate::verify::CheckState::Stale(msg) => format!("stale ({msg})"),
+                    };
+                    lines.push(format!("  {:<16} {:<12} {}", r.name, st, r.command));
+                }
+                CommandResult::say(lines)
+            }
+        }
         "/new" => match runner.new_session() {
             Ok(()) => CommandResult {
                 lines: vec![crate::tr!("새 세션 {}", "new session {}", runner.session.id)],
@@ -1835,6 +1865,11 @@ pub fn transcript(r: &Runner) -> Vec<Line> {
                 crate::tr!("(앞부분은 요약으로 압축됨)", "(earlier part compacted into a summary)"),
                 rec.ts_ms,
             )),
+            Event::Prune { replacements, .. } => out.push(line(
+                "notice",
+                crate::tr!("(오래된 도구 결과 {}건 정리됨)", "(pruned {} old tool result(s))", replacements.len()),
+                rec.ts_ms,
+            )),
             _ => {}
         }
     }
@@ -2030,6 +2065,9 @@ pub fn agent_transcript(dir: &Path) -> Option<Vec<Line>> {
                 crate::tr!("(앞부분은 요약으로 압축됨)", "(earlier part compacted into a summary)"),
                 at,
             )),
+            Some("context/prune") => {
+                out.push(line("notice", crate::tr!("(오래된 도구 결과 정리됨)", "(pruned old tool results)"), at))
+            }
             _ => {}
         }
     }

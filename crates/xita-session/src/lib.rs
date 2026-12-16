@@ -10,11 +10,12 @@
 //! ## Model Experience
 //! - What the model sees: [`Session::messages`] — system, user, assistant(+tool_calls, 추론), tool 결과뿐.
 //!   turn/step/header/attempt 이벤트는 모델에 보이지 않는다. `context/compaction` 이 있으면 그 앞부분은
-//!   system 메시지 + 요약 1개로 바뀐다.
-//! - Token effect: 압축 이벤트가 없으면 없음. 압축은 하네스가 기록할 때만 일어난다.
-//! - KV Cache effect: 메시지는 append 만 되므로 직전 요청이 다음 요청의 prefix 가 된다. 압축 직후 한 번
+//!   system 메시지 + 요약 1개로 바뀌고, `context/prune` 이 있으면 지정된 오래된 tool 결과만 짧은 안내로 치환된다.
+//! - Token effect: 압축·프루닝 이벤트가 없으면 없음. 압축·프루닝은 하네스가 기록할 때만 일어난다.
+//! - KV Cache effect: 메시지는 append 만 되므로 직전 요청이 다음 요청의 prefix 가 된다. 압축·프루닝 직후 한 번
 //!   prefix 가 바뀐다.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,12 @@ pub enum Outcome {
     AbortedBeforeDispatch,
     /// 이전 단계 실패로 시작하지 못함
     ToolNotStarted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReplacement {
+    pub seq: u64,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +84,14 @@ pub enum Event {
     /// 앞부분 대화를 요약으로 바꾼다. `retained_from_seq` 이후 기록은 그대로 남는다.
     #[serde(rename = "context/compaction")]
     Compaction { summary: String, retained_from_seq: u64 },
+    /// 앞부분의 오래된 도구 결과만 선별 치환한다 (LLM 요약 없이 로컬 프루닝).
+    /// 구버전 세션 리더가 안전하게 건너뛸 수 있도록 항상 `ignorable: true` 로 기록한다.
+    #[serde(rename = "context/prune")]
+    Prune {
+        replacements: Vec<PruneReplacement>,
+        #[serde(default = "always_true")]
+        ignorable: bool,
+    },
     #[serde(rename = "tool/result")]
     ToolResult { call_id: String, name: String, content: String, outcome: Outcome },
     #[serde(rename = "assistant/attempt")]
@@ -89,6 +104,18 @@ pub enum Event {
     StepStart { turn: u64, step: u64 },
     #[serde(rename = "step/end")]
     StepEnd { turn: u64, step: u64 },
+}
+
+fn always_true() -> bool {
+    true
+}
+
+impl Event {
+    /// 로컬 프루닝 이벤트를 생성한다 (`ignorable: true` 고정).
+    pub fn prune(replacements: BTreeMap<u64, String>) -> Self {
+        let replacements = replacements.into_iter().map(|(seq, content)| PruneReplacement { seq, content }).collect();
+        Self::Prune { replacements, ignorable: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -339,6 +366,29 @@ impl Session {
                 }
                 self.messages = messages;
                 self.message_seqs = seqs;
+            }
+            /*
+             * 변경 전 정책: 컨텍스트 축소는 앞부분 전체를 요약문으로 바꾸는 `context/compaction` 만 지원했다.
+             * 변경 후 정책: `context/prune` 이벤트로 지정된 seq 의 오래된 Tool 결과만 치환하고, 변경 지점 이후
+             *   메시지의 추론 블록(`reasoning`)을 제거해 preserved thinking 검증 충돌을 막는다.
+             * 변경 이유: 자동 압축 임계치에서 LLM 요약 호출 없이 로컬 프루닝만으로 컨텍스트를 안전하게 줄이고,
+             *   세션 로그만으로 모델 입력을 바이트 단위 재현하기 위함.
+             * 영향 범위: `context/prune` 이 기록된 세션의 메시지 복원. 구버전 리더는 `ignorable: true` 로 건너뛴다.
+             */
+            Event::Prune { replacements, .. } => {
+                let map: BTreeMap<u64, &str> = replacements.iter().map(|r| (r.seq, r.content.as_str())).collect();
+                let mut changed = false;
+                for (m, &seq) in self.messages.iter_mut().zip(&self.message_seqs) {
+                    if m.role == xita_llm::Role::Tool
+                        && let Some(&text) = map.get(&seq)
+                    {
+                        m.content = text.to_string();
+                        changed = true;
+                    }
+                    if changed && m.reasoning.is_some() {
+                        m.reasoning = None;
+                    }
+                }
             }
             Event::Header { provider, model, tools, params } => {
                 self.header = Some((provider.clone(), model.clone(), tools.clone(), params.clone()))
@@ -635,6 +685,62 @@ mod tests {
         assert_eq!(roles[2].1, "new question");
         let reopened = Session::open(s.dir()).unwrap();
         assert_eq!(reopened.messages(), s.messages(), "압축도 로그만으로 재구성된다");
+    }
+
+    #[test]
+    fn prune_replaces_tool_results_clears_subsequent_reasoning_and_survives_reopen() {
+        let mut s = Session::create(&tmp()).unwrap();
+        s.append(Event::System { text: "sys".into() }).unwrap();
+        s.append(Event::User { text: "inspect".into(), images: vec![] }).unwrap();
+        let call1 = ToolCall { id: "c1".into(), name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() };
+        s.append(Event::Assistant {
+            text: String::new(),
+            tool_calls: vec![call1],
+            usage: Usage::default(),
+            reasoning: Some(Reasoning { text: "before".into(), opaque: None, source: "test".into() }),
+            effort: None,
+        })
+        .unwrap();
+        let r1 = s
+            .append(Event::ToolResult {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                content: "very long file content".into(),
+                outcome: Outcome::Ok,
+            })
+            .unwrap()
+            .seq;
+        let call2 = ToolCall { id: "c2".into(), name: "read_file".into(), arguments: r#"{"path":"b.rs"}"#.into() };
+        s.append(Event::Assistant {
+            text: String::new(),
+            tool_calls: vec![call2],
+            usage: Usage::default(),
+            reasoning: Some(Reasoning { text: "after".into(), opaque: None, source: "test".into() }),
+            effort: None,
+        })
+        .unwrap();
+        s.append(Event::ToolResult {
+            call_id: "c2".into(),
+            name: "read_file".into(),
+            content: "keep me".into(),
+            outcome: Outcome::Ok,
+        })
+        .unwrap();
+
+        let mut repl = BTreeMap::new();
+        repl.insert(r1, "[archived]".into());
+        s.append(Event::prune(repl)).unwrap();
+
+        let raw = fs::read_to_string(s.dir().join(file_name(FORMAT_VERSION))).unwrap();
+        assert!(raw.contains(r#""type":"context/prune""#));
+        assert!(raw.contains(r#""ignorable":true"#), "구버전 하위 호환을 위해 ignorable:true 가 기록돼야 한다");
+        assert_eq!(s.messages()[3].content, "[archived]");
+        assert_eq!(s.messages()[5].content, "keep me");
+        assert!(s.messages()[2].reasoning.is_some(), "변경 이전 추론은 유지");
+        assert!(s.messages()[4].reasoning.is_none(), "변경 이후 추론은 제거");
+
+        let reopened = Session::open(s.dir()).unwrap();
+        assert_eq!(reopened.messages(), s.messages(), "프루닝도 로그만으로 바이트 단위 재구성된다");
     }
 
     #[cfg(unix)]

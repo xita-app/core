@@ -37,6 +37,7 @@ pub struct EffectiveVerification {
     pub gate: VerificationGate,
     pub checks: BTreeMap<String, String>,
     pub ignore_paths: Vec<String>,
+    pub auto_detected: bool,
 }
 
 impl EffectiveVerification {
@@ -90,32 +91,176 @@ pub struct CheckSummary {
     pub state: CheckState,
 }
 
+/*
+ * 변경 전 정책: `[verification]` 에 프로젝트별·전역 `checks` 를 직접 적지 않으면 완료 게이트가 항상 빈 목록이었다.
+ * 변경 후 정책: 명시된 `checks`(프로젝트별 우선 → 전역)가 비어 있고 `auto_detect = true`(기본)이면 Git 루트(없으면 cwd)의
+ *   표준 프로젝트 마커(Rust·Swift·Gradle/Android·Maven·Node/Bun/pnpm/Yarn·Go·Python·Zig·Elixir·Ruby·Flutter/Dart·.NET)로
+ *   표준 검증 명령을 자동 감지한다. 명시된 `checks` 가 있으면 자동 감지를 덮어쓴다.
+ * 변경 이유: 프로젝트마다 `config.toml` 에 검증 명령을 일일이 적지 않아도 잘 알려진 생태계는 바로 동작하게 하기 위함.
+ * 영향 범위: `[verification]` 해석(`resolve_effective`) 및 `/checks` 표시. `gate = "off"`(기본)에서는 게이트 차단이 일어나지 않는다.
+ */
 /// 현재 작업 폴더에 적용되는 `[verification]` 설정을 결정한다.
-/// `[[verification.projects]]` 중 작업 폴더(또는 Git 루트)와 일치하는 가장 긴 경로가 우선한다.
+/// `[[verification.projects]]` 중 작업 폴더(또는 Git 루트)와 일치하는 가장 긴 경로가 우선하며,
+/// 명시된 `checks` 가 없고 `auto_detect = true` 이면 잘 알려진 프로젝트 유형에서 자동 감지한다.
 pub fn resolve_effective(sec: &VerificationSection, cwd: &Path) -> EffectiveVerification {
     let target = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let target = canonical_or_self(&target);
+    let target_canon = canonical_or_self(&target);
 
     let mut best: Option<(usize, &crate::config::VerificationProject)> = None;
     for proj in &sec.projects {
         let expanded = expand_tilde(&proj.path);
         let proj_path = canonical_or_self(&expanded);
-        if target == proj_path || target.starts_with(&proj_path) {
+        if target_canon == proj_path || target_canon.starts_with(&proj_path) {
             let score = proj_path.as_os_str().len();
             if best.is_none_or(|(b, _)| score > b) {
                 best = Some((score, proj));
             }
         }
     }
-    if let Some((_, proj)) = best {
-        EffectiveVerification {
-            gate: proj.gate.unwrap_or(sec.gate),
-            checks: proj.checks.clone(),
-            ignore_paths: proj.ignore_paths.clone().unwrap_or_else(|| sec.ignore_paths.clone()),
-        }
+    let (gate, mut checks, ignore_paths) = if let Some((_, proj)) = best {
+        (
+            proj.gate.unwrap_or(sec.gate),
+            proj.checks.clone(),
+            proj.ignore_paths.clone().unwrap_or_else(|| sec.ignore_paths.clone()),
+        )
     } else {
-        EffectiveVerification { gate: sec.gate, checks: sec.checks.clone(), ignore_paths: sec.ignore_paths.clone() }
+        (sec.gate, sec.checks.clone(), sec.ignore_paths.clone())
+    };
+
+    let mut auto_detected = false;
+    if checks.is_empty() && sec.auto_detect {
+        checks = detect_checks(&target);
+        auto_detected = !checks.is_empty();
     }
+    EffectiveVerification { gate, checks, ignore_paths, auto_detected }
+}
+
+/// 잘 알려진 프로젝트 유형의 루트 마커로 표준 검증 명령을 자동 감지한다.
+/// 오탐 방지를 위해 우선순위가 가장 높은 주 생태계의 표준 테스트 명령 1개만 반환한다.
+pub fn detect_checks(root: &Path) -> BTreeMap<String, String> {
+    let mut checks = BTreeMap::new();
+    if let Some(cmd) = detect_primary_test_command(root) {
+        checks.insert("test".into(), cmd);
+    }
+    checks
+}
+
+fn detect_primary_test_command(root: &Path) -> Option<String> {
+    // 1. Rust
+    let cargo = root.join("Cargo.toml");
+    if cargo.is_file() {
+        let is_ws = fs::read_to_string(&cargo).is_ok_and(|s| s.contains("[workspace]"));
+        return Some(if is_ws { "cargo test --workspace" } else { "cargo test" }.into());
+    }
+    // 2. Swift
+    if root.join("Package.swift").is_file() {
+        return Some("swift test".into());
+    }
+    // 3. Gradle / Android
+    if root.join("gradlew").is_file() {
+        let is_android = root.join("app/build.gradle.kts").is_file() || root.join("app/build.gradle").is_file();
+        return Some(if is_android { "./gradlew testDebugUnitTest" } else { "./gradlew test" }.into());
+    }
+    // 4. Maven
+    if root.join("mvnw").is_file() {
+        return Some("./mvnw test".into());
+    }
+    if root.join("pom.xml").is_file() {
+        return Some("mvn test".into());
+    }
+    // 5. Flutter / Dart
+    let pubspec = root.join("pubspec.yaml");
+    if pubspec.is_file() {
+        let is_flutter = fs::read_to_string(&pubspec).is_ok_and(|s| s.contains("flutter:"));
+        return Some(if is_flutter { "flutter test" } else { "dart test" }.into());
+    }
+    // 6. Go
+    if root.join("go.mod").is_file() {
+        return Some("go test ./...".into());
+    }
+    // 7. PHP (Laravel / Composer / Pest / PHPUnit — package.json 공존 프로젝트 우선)
+    let composer = root.join("composer.json");
+    if composer.is_file() {
+        let raw = fs::read_to_string(&composer).ok();
+        let parsed = raw.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        if root.join("artisan").is_file() {
+            return Some("php artisan test".into());
+        }
+        if let Some(v) = &parsed
+            && v.get("scripts").and_then(|s| s.get("test")).is_some()
+        {
+            return Some("composer test".into());
+        }
+        if root.join("vendor/bin/pest").is_file() || raw.as_deref().is_some_and(|s| s.contains("pestphp/pest")) {
+            return Some("./vendor/bin/pest".into());
+        }
+        if root.join("phpunit.xml").is_file() || root.join("phpunit.xml.dist").is_file() {
+            return Some("./vendor/bin/phpunit".into());
+        }
+    }
+    // 8. Node / TypeScript / Bun / pnpm / Yarn
+    let pkg = root.join("package.json");
+    if pkg.is_file()
+        && let Ok(raw) = fs::read_to_string(&pkg)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(script) = v.get("scripts").and_then(|s| s.get("test")).and_then(|s| s.as_str())
+    {
+        let trimmed = script.trim();
+        if !trimmed.is_empty() && !trimmed.contains("no test specified") {
+            if root.join("bun.lock").is_file() || root.join("bun.lockb").is_file() {
+                return Some("bun run test".into());
+            }
+            if root.join("pnpm-lock.yaml").is_file() {
+                return Some("pnpm test".into());
+            }
+            if root.join("yarn.lock").is_file() {
+                return Some("yarn test".into());
+            }
+            return Some("npm test".into());
+        }
+    }
+    // 8. Python (pytest)
+    let pyproject = root.join("pyproject.toml");
+    let has_pytest = root.join("pytest.ini").is_file()
+        || (pyproject.is_file()
+            && (fs::read_to_string(&pyproject).is_ok_and(|s| s.contains("[tool.pytest"))
+                || root.join("tests").is_dir()));
+    if has_pytest {
+        if root.join("uv.lock").is_file() {
+            return Some("uv run pytest".into());
+        }
+        if root.join("poetry.lock").is_file() {
+            return Some("poetry run pytest".into());
+        }
+        return Some("pytest".into());
+    }
+    // 9. Zig
+    if root.join("build.zig").is_file() {
+        return Some("zig build test".into());
+    }
+    // 10. Elixir
+    if root.join("mix.exs").is_file() {
+        return Some("mix test".into());
+    }
+    // 11. Ruby
+    if root.join("Gemfile").is_file() {
+        if root.join("spec").is_dir() {
+            return Some("bundle exec rspec".into());
+        }
+        if root.join("test").is_dir() {
+            return Some("bundle exec rake test".into());
+        }
+    }
+    // 12. .NET / C#
+    if let Ok(entries) = fs::read_dir(root) {
+        let is_dotnet = entries
+            .filter_map(|e| e.ok())
+            .any(|e| e.path().extension().and_then(|x| x.to_str()).is_some_and(|ext| ext == "sln" || ext == "csproj"));
+        if is_dotnet {
+            return Some("dotnet test".into());
+        }
+    }
+    None
 }
 
 /// 고속 Git 워크스페이스 SHA-256 지문.
@@ -713,6 +858,7 @@ mod tests {
             gate: VerificationGate::Changed,
             checks,
             ignore_paths: vec!["*.md".into(), ".sess-tmp/**".into()],
+            auto_detected: false,
         };
         let hook = VerificationHook::new(repo.clone(), sess_dir.clone(), eff.clone(), bench);
 
@@ -741,6 +887,112 @@ mod tests {
         let stale_block = hook.on_stop(false, "done").await.expect("재수정 후 stale 차단");
         assert!(stale_block.contains("stale"));
 
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn auto_detects_well_known_ecosystems_and_respects_explicit_override() {
+        let make_dir = |name: &str| {
+            let d = std::env::temp_dir().join(format!("xita-detect-{name}-{}-{}", std::process::id(), now_ms()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            d
+        };
+
+        let rust_ws = make_dir("rust-ws");
+        fs::write(rust_ws.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        assert_eq!(detect_checks(&rust_ws).get("test").map(String::as_str), Some("cargo test --workspace"));
+        let _ = fs::remove_dir_all(&rust_ws);
+
+        let rust_single = make_dir("rust-single");
+        fs::write(rust_single.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        assert_eq!(detect_checks(&rust_single).get("test").map(String::as_str), Some("cargo test"));
+        let _ = fs::remove_dir_all(&rust_single);
+
+        let swift = make_dir("swift");
+        fs::write(swift.join("Package.swift"), "// swift-tools-version: 5.9").unwrap();
+        assert_eq!(detect_checks(&swift).get("test").map(String::as_str), Some("swift test"));
+        let _ = fs::remove_dir_all(&swift);
+
+        let android = make_dir("android");
+        fs::write(android.join("gradlew"), "#!/bin/sh").unwrap();
+        fs::create_dir_all(android.join("app")).unwrap();
+        fs::write(android.join("app/build.gradle.kts"), "plugins {}").unwrap();
+        assert_eq!(detect_checks(&android).get("test").map(String::as_str), Some("./gradlew testDebugUnitTest"));
+        let _ = fs::remove_dir_all(&android);
+
+        let node = make_dir("node");
+        fs::write(node.join("package.json"), r#"{"scripts":{"test":"vitest run"}}"#).unwrap();
+        fs::write(node.join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(detect_checks(&node).get("test").map(String::as_str), Some("pnpm test"));
+        let _ = fs::remove_dir_all(&node);
+
+        let node_empty = make_dir("node-empty");
+        fs::write(
+            node_empty.join("package.json"),
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        )
+        .unwrap();
+        assert!(detect_checks(&node_empty).is_empty(), "npm 기본 placeholder 는 감지하지 않는다");
+        let _ = fs::remove_dir_all(&node_empty);
+
+        let go_dir = make_dir("go");
+        fs::write(go_dir.join("go.mod"), "module example.com/a\n").unwrap();
+        assert_eq!(detect_checks(&go_dir).get("test").map(String::as_str), Some("go test ./..."));
+        let _ = fs::remove_dir_all(&go_dir);
+
+        let py_dir = make_dir("py");
+        fs::write(py_dir.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
+        fs::write(py_dir.join("uv.lock"), "").unwrap();
+        assert_eq!(detect_checks(&py_dir).get("test").map(String::as_str), Some("uv run pytest"));
+        let _ = fs::remove_dir_all(&py_dir);
+
+        let flutter_dir = make_dir("flutter");
+        fs::write(flutter_dir.join("pubspec.yaml"), "name: app\nflutter:\n  uses-material-design: true\n").unwrap();
+        assert_eq!(detect_checks(&flutter_dir).get("test").map(String::as_str), Some("flutter test"));
+        let _ = fs::remove_dir_all(&flutter_dir);
+
+        // PHP: Laravel(package.json 공존) / Composer script / PHPUnit
+        let laravel_dir = make_dir("laravel");
+        fs::write(laravel_dir.join("composer.json"), r#"{"require":{"laravel/framework":"^11.0"}}"#).unwrap();
+        fs::write(laravel_dir.join("artisan"), "#!/usr/bin/env php").unwrap();
+        fs::write(laravel_dir.join("package.json"), r#"{"scripts":{"test":"vitest"}}"#).unwrap();
+        assert_eq!(detect_checks(&laravel_dir).get("test").map(String::as_str), Some("php artisan test"));
+        let _ = fs::remove_dir_all(&laravel_dir);
+
+        let composer_dir = make_dir("composer");
+        fs::write(composer_dir.join("composer.json"), r#"{"scripts":{"test":"phpunit"}}"#).unwrap();
+        assert_eq!(detect_checks(&composer_dir).get("test").map(String::as_str), Some("composer test"));
+        let _ = fs::remove_dir_all(&composer_dir);
+
+        let phpunit_dir = make_dir("phpunit");
+        fs::write(phpunit_dir.join("composer.json"), "{}").unwrap();
+        fs::write(phpunit_dir.join("phpunit.xml"), "<phpunit/>").unwrap();
+        assert_eq!(detect_checks(&phpunit_dir).get("test").map(String::as_str), Some("./vendor/bin/phpunit"));
+        let _ = fs::remove_dir_all(&phpunit_dir);
+
+        let repo = make_dir("override");
+        fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let sec_auto = VerificationSection { gate: VerificationGate::Changed, auto_detect: true, ..Default::default() };
+        let eff_auto = resolve_effective(&sec_auto, &repo);
+        assert!(eff_auto.auto_detected);
+        assert_eq!(eff_auto.checks.get("test").map(String::as_str), Some("cargo test --workspace"));
+
+        let sec_off = VerificationSection { gate: VerificationGate::Changed, auto_detect: false, ..Default::default() };
+        let eff_off = resolve_effective(&sec_off, &repo);
+        assert!(!eff_off.auto_detected && eff_off.checks.is_empty());
+
+        let mut explicit = BTreeMap::new();
+        explicit.insert("lint".into(), "cargo clippy".into());
+        let sec_exp = VerificationSection {
+            gate: VerificationGate::Changed,
+            auto_detect: true,
+            checks: explicit,
+            ..Default::default()
+        };
+        let eff_exp = resolve_effective(&sec_exp, &repo);
+        assert!(!eff_exp.auto_detected);
+        assert_eq!(eff_exp.checks.get("lint").map(String::as_str), Some("cargo clippy"));
         let _ = fs::remove_dir_all(&repo);
     }
 }

@@ -646,7 +646,8 @@ pub async fn run_command(runner: &mut Runner, line: &str) -> CommandResult {
                 let unsettled = runner.bench.jobs.list().iter().any(|(_, _, status, _)| status == "running")
                     || runner.bench.tasks.any_running();
                 let rows = crate::verify::evaluate_checks(&runner.cwd, runner.session.dir(), &eff, unsettled);
-                let mut lines = vec![format!("gate: {:?}", eff.gate).to_lowercase()];
+                let source = if eff.auto_detected { " (auto-detected)" } else { "" };
+                let mut lines = vec![format!("gate: {:?}{source}", eff.gate).to_lowercase()];
                 for r in rows {
                     let st = match r.state {
                         crate::verify::CheckState::Passed => "passed".to_string(),

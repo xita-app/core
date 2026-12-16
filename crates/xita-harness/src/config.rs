@@ -103,8 +103,10 @@ continue_guard = true
 
 [verification]
 # 지문+영수증 기반 완료 게이트. gate = "off" | "changed" | "required" (기본 off)
-# 저장소별로 다르게 적용하려면 [[verification.projects]] 에 id·path·gate·checks 를 적는다
+# checks 가 비어 있으면 auto_detect = true 일 때 저장소 유형(Rust·Swift·Gradle·Node·Go·Python 등)에서 표준 검증 명령을 자동 감지한다
+# 저장소별로 다르게 지정하려면 [[verification.projects]] 에 id·path·gate·checks 를 적는다
 gate = "off"
+auto_detect = true
 checks = {}
 ignore_paths = ["*.md", "docs/**", ".agents/**", "LICENSE"]
 projects = []
@@ -687,6 +689,9 @@ pub struct VerificationProject {
 pub struct VerificationSection {
     #[serde(default)]
     pub gate: VerificationGate,
+    /// checks 가 비어 있을 때 저장소 유형에서 표준 검증 명령을 자동 감지 (기본 true)
+    #[serde(default = "yes")]
+    pub auto_detect: bool,
     #[serde(default)]
     pub checks: BTreeMap<String, String>,
     #[serde(default = "default_verification_ignore_paths")]
@@ -699,6 +704,7 @@ impl Default for VerificationSection {
     fn default() -> Self {
         Self {
             gate: VerificationGate::Off,
+            auto_detect: true,
             checks: BTreeMap::new(),
             ignore_paths: default_verification_ignore_paths(),
             projects: Vec::new(),

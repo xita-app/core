@@ -8,6 +8,15 @@ XITA는 여러 제품을 혼자 또는 작은 팀으로 운영하는 사람을 �
 
 설계 원칙과 작업 규칙은 [AGENTS.md](AGENTS.md)에 있습니다.
 
+## 미리보기
+
+### xita cli (터미널 TUI)
+![xita cli TUI](docs/images/xita-cli-tui.png)
+
+### xita 웹 — 현황 대시보드 · 제품 채팅 워크스페이스
+![xita web 현황](docs/images/xita-web-home.png)
+![xita web 제품 채팅](docs/images/xita-web-chat.png)
+
 ## 설치
 
 ### macOS (Apple Silicon) — 앱 + CLI

@@ -8,6 +8,15 @@ XITA is a **product progress and release management tool** for solo builders and
 
 Design principles and contributor rules are in [AGENTS.md](AGENTS.md).
 
+## Preview
+
+### xita cli (TUI)
+![xita cli TUI](docs/images/xita-cli-tui.png)
+
+### xita web — Portfolio Overview & Product Chat
+![xita web overview](docs/images/xita-web-home.png)
+![xita web product chat](docs/images/xita-web-chat.png)
+
 ## Install
 
 ### macOS (Apple Silicon) — App + CLI

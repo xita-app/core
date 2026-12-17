@@ -93,12 +93,13 @@ pub enum AgentEvent {
         kind: String,
         description: String,
     },
-    /// 서브에이전트 자식의 진행 요약 (스텝 수·도구 호출 수·마지막 도구 이름).
+    /// 서브에이전트 자식의 진행 요약 (스텝 수·도구 호출 수·마지막 도구 이름·짧은 작업 대상 요약).
     SubagentProgress {
         session: String,
         steps: u64,
         tool_calls: u64,
         last_tool: String,
+        detail: String,
     },
     /// 컨텍스트 한도로 새 세션으로 이어간다 (handoff). `from`·`to` = 세션 id.
     /// 화면은 이 이벤트로 지금 세션을 `to` 로 바꾼다. 루프는 내지 않는다 — 하네스 Runner가 압축으로도
@@ -150,12 +151,13 @@ impl AgentEvent {
             Self::SubagentStart { session, kind, description } => {
                 json!({"type": "subagent/start", "session": session, "kind": kind, "description": description})
             }
-            Self::SubagentProgress { session, steps, tool_calls, last_tool } => json!({
+            Self::SubagentProgress { session, steps, tool_calls, last_tool, detail } => json!({
                 "type": "subagent/progress",
                 "session": session,
                 "steps": steps,
                 "tool_calls": tool_calls,
-                "last_tool": last_tool
+                "last_tool": last_tool,
+                "detail": detail
             }),
             Self::SessionHandoff { from, to } => json!({"type": "session/handoff", "from": from, "to": to}),
             Self::StepEnd { turn, step, usage } => {
@@ -206,6 +208,7 @@ impl AgentEvent {
                 steps: u("steps")?,
                 tool_calls: u("tool_calls")?,
                 last_tool: s("last_tool").unwrap_or_default(),
+                detail: s("detail").unwrap_or_default(),
             },
             "session/handoff" => Self::SessionHandoff { from: s("from")?, to: s("to")? },
             "step/end" => {

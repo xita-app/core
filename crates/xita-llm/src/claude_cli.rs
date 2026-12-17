@@ -663,15 +663,21 @@ fn result_usage(result: &Value) -> Option<Usage> {
 }
 
 /* CLI 오류 분류 (변경)
- * 변경 전 정책: 인증·컨텍스트·과부하 외 모든 CLI 오류를 BadRequest 로 봤다. 메시지에 effort/thinking
- *   단어만 있으면 effort 협상이 "강도 거부"로 캐시에 영구 기록해, 일시 오류가 미지원으로 고착됐다.
- * 변경 후 정책: 잘못된 요청 문구(invalid·unsupported·not permitted 등)가 있을 때만 BadRequest,
- *   그 밖의 정체불명 CLI 오류는 Transport(일시 오류)로 본다.
- * 변경 이유: 실제 세션에서 지원되는 effort 가 미지원으로 오기록돼 매 턴 다운그레이드 안내가 떴다.
- * 영향 범위: claude-cli·opencode-cli 오류 코드. 재시도 대상이 넓어지지만 영구 오기록은 사라진다. */
+ * 변경 전 정책: rate limit·usage limit·limit reached 문구만 RateLimit 으로 분류해, 실제 CLI 가 내는
+ *   "You've hit your 5-hour limit" 같은 구독 한도 문구가 Transport(일시 오류)로 오분류되어 3회 재시도 후 실패했다.
+ * 변경 후 정책: "hit your ... limit"·"5-hour limit"·"weekly limit" 도 RateLimit 으로 분류한다.
+ *   그 밖의 인증·컨텍스트·과부하·BadRequest·Transport 분류는 유지한다.
+ * 변경 이유: 구독 한도 초과 시 불필요한 재시도를 막고 한도 오류로 정확히 처리하기 위함.
+ * 영향 범위: claude-cli·opencode-cli 오류 분류 및 재시도·대체 모델 동작. */
 pub(crate) fn classify_cli_error(msg: &str) -> LlmFailure {
     let lower = msg.to_ascii_lowercase();
-    let code = if lower.contains("rate limit") || lower.contains("usage limit") || lower.contains("limit reached") {
+    let code = if lower.contains("rate limit")
+        || lower.contains("usage limit")
+        || lower.contains("limit reached")
+        || (lower.contains("hit your") && lower.contains("limit"))
+        || lower.contains("5-hour limit")
+        || lower.contains("weekly limit")
+    {
         FailureCode::RateLimit
     } else if lower.contains("login") || lower.contains("auth") || lower.contains("401") {
         FailureCode::Auth
@@ -873,6 +879,11 @@ mod tests {
         assert_eq!(classify_cli_error("Invalid effort level for this model").code, FailureCode::BadRequest);
         assert_eq!(classify_cli_error("error: unknown option '--effort'").code, FailureCode::BadRequest);
         assert_eq!(classify_cli_error("Overloaded: try again later").code, FailureCode::Server);
+        assert_eq!(
+            classify_cli_error("You've hit your 5-hour limit · resets 7:30pm (Asia/Seoul)").code,
+            FailureCode::RateLimit
+        );
+        assert_eq!(classify_cli_error("You've hit your weekly limit · resets Mon").code, FailureCode::RateLimit);
     }
 
     #[test]

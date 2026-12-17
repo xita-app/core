@@ -869,6 +869,25 @@ struct Tuning {
     finish: bool,
 }
 
+/// 자식 도구 호출 인자에서 화면 진행 줄에 붙일 짧은 작업 대상 요약(최대 80자, 비밀값 가림)을 뽑는다.
+fn tool_detail(args: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(args) else { return String::new() };
+    let raw = ["path", "pattern", "command", "query", "url", "description", "title", "id"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = raw else { return String::new() };
+    let first = raw.lines().next().unwrap_or(raw).split_whitespace().collect::<Vec<_>>().join(" ");
+    let (safe, _) = crate::leak::redact(&first);
+    let mut chars = safe.chars();
+    let clipped: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() { format!("{clipped}…") } else { clipped }
+}
+
+/* 서브에이전트 진행 상세 발행 (변경)
+ * 변경 전 정책: SubagentProgress 가 단계·도구 수·도구 이름만 실어, 자식이 어떤 파일·명령을 다루는지 화면에 보이지 않았다.
+ * 변경 후 정책: 도구 호출 인자에서 비밀값을 가린 짧은 작업 대상 요약(detail, 최대 80자)을 함께 실어 보낸다.
+ * 변경 이유: 서브에이전트 진행 내역을 별도로 열지 않아도 바로 파악할 수 있게.
+ * 영향 범위: subagent/progress 라이브 이벤트 및 이를 표시하는 CLI·웹·데스크탑 화면. 세션 로그 포맷은 그대로. */
 /// 자식 에이전트를 세션에서 돌고 (보고, 끝난 사유, 단계 수, 도구 호출 수, 적응 effort 요약) 를 돌려준다. 진행 이벤트는 싱크로 흘린다.
 /// `raw` 는 적응 래퍼를 씌우지 않은 provider 다 — 넘침 압축 요약은 세션 effort 로 보낸다. `policy` 는 자식 모델의 창이다.
 async fn run_child(
@@ -883,16 +902,20 @@ async fn run_child(
     let calls = AtomicU64::new(0);
     let steps = AtomicU64::new(0);
     let last_tool = Mutex::new(String::new());
+    let last_detail = Mutex::new(String::new());
     let sid = session.id.clone();
     let emit = |e: AgentEvent| match &e {
         AgentEvent::ToolCall(c) => {
             calls.fetch_add(1, Ordering::Relaxed);
+            let detail = tool_detail(&c.arguments);
             *last_tool.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = c.name.clone();
+            *last_detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = detail.clone();
             progress.send(AgentEvent::SubagentProgress {
                 session: sid.clone(),
                 steps: steps.load(Ordering::Relaxed),
                 tool_calls: calls.load(Ordering::Relaxed),
                 last_tool: c.name.clone(),
+                detail,
             });
             if let Some(a) = &tuning.ctl {
                 a.on_call(c);
@@ -910,6 +933,7 @@ async fn run_child(
                 steps: *step,
                 tool_calls: calls.load(Ordering::Relaxed),
                 last_tool: last_tool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+                detail: last_detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
             });
             if let Some(a) = &tuning.ctl {
                 a.on_step_end(*step);
@@ -1146,9 +1170,9 @@ mod tests {
         assert_eq!(kind, "explore");
         assert!(
             events.iter().any(|e| matches!(e,
-                AgentEvent::SubagentProgress { session: s, tool_calls: 1, last_tool, .. }
-                if *s == session && last_tool == "read_file")),
-            "도구 호출마다 진행이 흐른다: {events:?}"
+                AgentEvent::SubagentProgress { session: s, tool_calls: 1, last_tool, detail, .. }
+                if *s == session && last_tool == "read_file" && detail == "a.txt")),
+            "도구 호출마다 진행과 작업 대상 요약이 흐른다: {events:?}"
         );
         assert!(out.contains(&format!("session {session}")), "결과 꼬리가 같은 자식을 가리킨다: {out}");
         let task = std::fs::read_to_string(

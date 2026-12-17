@@ -3357,29 +3357,38 @@ async fn on_ui_msg(app: &mut App, msg: UiMsg, runner: &Arc<Backend>, tx: &mpsc::
                         app.push(Kind::Notice, content.split("\n\n").next().unwrap_or_default().to_string());
                     }
                 }
-                /* 서브에이전트 진행 (새, 2026-11-16)
-                 * 변경 전 정책: agent 도구는 일반 도구 줄로만 보여 자식이 뭘 하는지 최종 보고 전까지 알 수 없었다.
-                 * 변경 후 정책: subagent/start·subagent/progress 이벤트로 자식마다 묶음 안에
-                 *   "▸ 설명 · 단계 · 도구 수 · 마지막 도구" 줄을 두고 진행이 올 때마다 그 줄을 갱신한다.
-                 *   agent 결과가 오면(꼬리의 session <id>) 그 자식 줄은 끝난 상태로 묶음에 남는다.
-                 * 변경 이유: 서브에이전트가 도는지·뭘 하는지 CLI 에서 보이게 (소유자 요청 2026-11-16).
-                 * 영향 범위: TUI 도구 묶음 안 표시만. 묶음 머리 줄 집계(→/← 줄만 센다)는 그대로. 웹도 같은 이벤트를 그린다. */
+                /* 서브에이전트 진행 (변경)
+                 * 변경 전 정책: subagent/start·subagent/progress 줄이 기본 접힘 도구 묶음 안에 들어가, 직접 펼치지 않으면
+                 *   갱신이 보이지 않았고 도구 이름만 표시됐다.
+                 * 변경 후 정책: subagent/start 가 오면 도구 묶음을 자동으로 펼쳐(todo_write 와 같은 방식) 진행 줄이 바로
+                 *   보이게 하고, subagent/progress 의 작업 대상 요약(detail)까지 함께 갱신한다.
+                 * 변경 이유: 서브에이전트가 무엇을 하는지 클릭 없이 실시간으로 보이게.
+                 * 영향 범위: TUI 도구 묶음 펼침과 서브에이전트 진행 줄 표시. 묶음 머리 줄 집계는 그대로. */
                 AgentEvent::SubagentStart { session, kind, description } => {
                     let label = if description.is_empty() { kind.clone() } else { description };
                     app.push_tool(Kind::Tool, tr!("▸ {label} · 시작", "▸ {label} · started"));
                     let group = app.entries.len().saturating_sub(1);
-                    if let Some(g) = app.entries.get(group).filter(|g| g.is_tool_group()) {
+                    if let Some(g) = app.entries.get_mut(group).filter(|g| g.is_tool_group()) {
+                        g.open = true;
+                        g.cache = None;
                         let child = g.children.len().saturating_sub(1);
                         app.subs.push(SubLine { session, label, group, child });
                     }
                     set_phase(app, t("하위 작업 진행 중", "subtasks running"));
                 }
-                AgentEvent::SubagentProgress { session, steps, tool_calls, last_tool } => {
+                AgentEvent::SubagentProgress { session, steps, tool_calls, last_tool, detail } => {
                     if let Some(sub) = app.subs.iter_mut().find(|s| s.session == session)
                         && let Some(g) = app.entries.get_mut(sub.group)
                         && let Some(c) = g.children.get_mut(sub.child)
                     {
-                        c.text = if last_tool.is_empty() {
+                        let tool = if last_tool.is_empty() {
+                            String::new()
+                        } else if detail.is_empty() {
+                            last_tool
+                        } else {
+                            format!("{last_tool} {detail}")
+                        };
+                        c.text = if tool.is_empty() {
                             tr!("▸ {} · {}단계 · {}도구", "▸ {} · {} steps · {} tools", &sub.label, steps, tool_calls)
                         } else {
                             tr!(
@@ -3388,7 +3397,7 @@ async fn on_ui_msg(app: &mut App, msg: UiMsg, runner: &Arc<Backend>, tx: &mpsc::
                                 &sub.label,
                                 steps,
                                 tool_calls,
-                                &last_tool
+                                &tool
                             )
                         };
                         c.cache = None;

@@ -4992,7 +4992,7 @@ class Workspace {
     const body = g.querySelector('.tg-body')
     for (let i = it.drawn || 0; i < it.lines.length; i++) body.appendChild(this.toolLine(it.lines[i]))
     it.drawn = it.lines.length
-    if (!it.opened && it.lines.some((l) => l.text.startsWith('← todo_write'))) { g.open = true; it.opened = true }
+    if (!it.opened && it.lines.some((l) => l.text.startsWith('← todo_write') || l.name === 'subagent')) { g.open = true; it.opened = true }
   }
 
   toolLine(l) {
@@ -5500,12 +5500,12 @@ class Workspace {
         if (JSON.stringify(v.outcome ?? '').includes('"approval"')) this.refreshOwner()
         break
       }
-      /* 서브에이전트 진행 (새, 2026-11-16)
-       * 변경 전 정책: agent 도구는 일반 도구 줄로만 보여 자식이 뭘 하는지 최종 보고 전까지 알 수 없었다.
-       * 변경 후 정책: subagent/start·subagent/progress 이벤트로 자식마다 묶음 안에 "▸ 설명 · 단계 · 도구 수 · 마지막 도구" 줄을
-       *   두고 진행이 올 때마다 그 줄을 고친다. agent 결과가 오면 그 줄은 그대로 남고, 결과 줄의 '하위 세션' 으로 기록을 연다.
-       * 변경 이유: 서브에이전트가 도는지·뭘 하는지 웹에서 보이게 (소유자 요청 2026-11-16). cli TUI 와 같은 문구.
-       * 영향 범위: xita 웹 채팅의 도구 묶음 안 표시. 묶음 머리 집계(→/← 줄만 센다)는 그대로. */
+      /* 서브에이전트 진행 (변경)
+       * 변경 전 정책: subagent/start 가 와도 도구 묶음이 기본 접힘 상태였고, progress 는 도구 이름만 표시했다.
+       * 변경 후 정책: subagent/start 시 도구 묶음을 자동으로 펼치고(paintTools), subagent/progress 의 작업 대상
+       *   요약(detail)까지 함께 실시간 갱신한다.
+       * 변경 이유: 서브에이전트 진행 내역을 클릭 없이 바로 확인할 수 있게.
+       * 영향 범위: xita 웹 채팅 도구 묶음 펼침과 서브에이전트 진행 줄 표시. */
       case 'subagent/start': {
         const label = v.description || v.kind || 'subagent'
         this.addTool({ text: `▸ ${label} · 시작`, name: 'subagent', sub: v.session, label })
@@ -5515,7 +5515,8 @@ class Workspace {
         const g = [...this.items].reverse().find((x) => x.kind === 'toolGroup' && x.lines.some((l) => l.sub === v.session))
         const l = g?.lines.find((x) => x.sub === v.session)
         if (!l) break
-        l.text = `▸ ${l.label} · ${v.steps ?? 0}단계 · ${v.tool_calls ?? 0}도구${v.last_tool ? ` · ${v.last_tool}` : ''}`
+        const tool = v.last_tool ? (v.detail ? `${v.last_tool} ${v.detail}` : v.last_tool) : ''
+        l.text = `▸ ${l.label} · ${v.steps ?? 0}단계 · ${v.tool_calls ?? 0}도구${tool ? ` · ${tool}` : ''}`
         if (l.node) l.node.textContent = l.text
         break
       }

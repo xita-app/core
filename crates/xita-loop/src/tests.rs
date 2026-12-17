@@ -417,6 +417,101 @@ async fn steer_goes_in_after_tool_results_and_keeps_a_finished_turn_going() {
     assert!(steer.take().is_empty(), "넣은 말은 함에서 빠진다");
 }
 
+#[tokio::test]
+async fn steer_skips_remaining_tool_groups() {
+    struct CountTool {
+        name: &'static str,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Tool for CountTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: self.name.into(), description: String::new(), parameters: json!({"type": "object"}) }
+        }
+        fn execute<'a>(&'a self, _args: serde_json::Value) -> BoxFuture<'a, ToolOutput> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { ToolOutput::ok("ran") })
+        }
+    }
+
+    let steer = Arc::new(Steer::default());
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // work(Exclusive) 실행 중 steer 가 들어오면 뒤의 second(Exclusive) 는 실행하지 않고 건너뛴다
+    let p = Scripted::new(vec![Ok(calls(vec![call("c1", "work"), call("c2", "second")])), Ok(text("pivoted"))]);
+    let mut a = agent(
+        p,
+        vec![Arc::new(SteerDuring(steer.clone())), Arc::new(CountTool { name: "second", runs: runs.clone() })],
+        vec![],
+    );
+    a.steer = Some(steer);
+    let mut s = session();
+    let r = a.run_turn(&mut s, Some("go"), &|_| {}, &Cancel::default()).await.unwrap();
+    assert_eq!(r.text, "pivoted");
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0, "남은 도구 그룹은 실행하지 않는다");
+    let second_outcome = s.records().iter().find_map(|rec| match &rec.event {
+        Event::ToolResult { call_id, outcome, .. } if call_id == "c2" => Some(*outcome),
+        _ => None,
+    });
+    assert_eq!(second_outcome, Some(Outcome::AbortedBeforeDispatch));
+    assert_eq!(users(&s), vec!["go", "use the other file"]);
+}
+
+#[tokio::test]
+async fn steer_interrupts_streaming_request() {
+    struct SlowThenFast {
+        calls: std::sync::atomic::AtomicUsize,
+        started: Arc<tokio::sync::Notify>,
+    }
+    impl Provider for SlowThenFast {
+        fn id(&self) -> &str {
+            "slow"
+        }
+        fn api(&self) -> &'static str {
+            "mock"
+        }
+        fn complete<'a>(
+            &'a self,
+            _req: &'a Request,
+            sink: StreamSink<'a>,
+        ) -> BoxFuture<'a, Result<Completion, LlmFailure>> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let started = self.started.clone();
+            Box::pin(async move {
+                if n == 0 {
+                    sink(StreamEvent::Text("partial ".into()));
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(text("pivoted"))
+            })
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let steer = Arc::new(Steer::default());
+    let provider = Arc::new(SlowThenFast { calls: std::sync::atomic::AtomicUsize::new(0), started: started.clone() });
+    let mut a = agent(provider, vec![], vec![]);
+    a.steer = Some(steer.clone());
+    let trigger = steer.clone();
+    let waiter = started.clone();
+    tokio::spawn(async move {
+        waiter.notified().await;
+        trigger.push("stop and switch");
+    });
+    let mut s = session();
+    let r = a.run_turn(&mut s, Some("go"), &|_| {}, &Cancel::default()).await.unwrap();
+    assert_eq!((r.reason, r.text.as_str()), (TurnEndReason::Completed, "pivoted"));
+    assert_eq!(users(&s), vec!["go", "stop and switch"]);
+    let assistant_texts: Vec<String> = s
+        .records()
+        .iter()
+        .filter_map(|rec| match &rec.event {
+            Event::Assistant { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_texts, vec!["partial ", "pivoted"]);
+}
+
 struct Crashes;
 
 impl Tool for Crashes {

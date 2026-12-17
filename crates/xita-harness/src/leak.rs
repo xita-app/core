@@ -297,22 +297,73 @@ fn loopback(host: &str) -> bool {
     h == "localhost" || h.starts_with("127.") || h == "::1" || h.is_empty() || host.contains("::1") || h == "0.0.0.0"
 }
 
-/// 내 tailnet 의 Tailscale 주소 (100.64.0.0/10 · fd7a:115c:a1e0::/48). `user@`·포트·대괄호를 떼고 본다
+/// 내 tailnet 의 Tailscale 주소 (100.64.0.0/10 · fd7a:115c:a1e0::/48 · `*.ts.net`). `user@`·포트·대괄호를 떼고 본다
 fn tailnet(host: &str) -> bool {
     let h = host.rsplit('@').next().unwrap_or(host).trim_start_matches('[');
     let h = h.split(']').next().unwrap_or(h);
     if let Ok(v6) = h.parse::<std::net::Ipv6Addr>() {
         return v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0];
     }
-    h.split(':').next().and_then(|v| v.parse::<std::net::Ipv4Addr>().ok()).is_some_and(|ip| {
+    let bare = h.split(':').next().unwrap_or(h).trim_end_matches('.');
+    let lower = bare.to_ascii_lowercase();
+    if lower.len() > ".ts.net".len() && lower.ends_with(".ts.net") {
+        return true;
+    }
+    bare.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
         let o = ip.octets();
         o[0] == 100 && (64..128).contains(&o[1])
     })
 }
 
-/// 보내도 되는 곳: 이 맥(루프백)과 내 tailnet. ssh 설정 별칭 호스트는 주소를 모르므로 여기 들지 않는다 (소유자 확인)
+/// `~/.ssh/config` 텍스트에서 정확히 일치하는 `Host` 별칭의 `HostName` 값을 찾는다 (와일드카드 블록은 제외)
+fn ssh_config_hostname(alias: &str, config: &str) -> Option<String> {
+    let target = alias.rsplit('@').next().unwrap_or(alias);
+    let mut matched = false;
+    for raw in config.lines() {
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split(|c: char| c.is_whitespace() || c == '=').filter(|s| !s.is_empty());
+        let Some(key) = parts.next() else { continue };
+        if key.eq_ignore_ascii_case("Host") {
+            matched = parts.any(|p| !p.contains(['*', '?']) && p.eq_ignore_ascii_case(target));
+        } else if matched
+            && key.eq_ignore_ascii_case("HostName")
+            && let Some(val) = parts.next()
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+/* 신뢰 호스트 판정 확장 (변경, 2026-12-18)
+ * 변경 전 정책: 루프백과 tailnet 리터럴 IP(100.64.0.0/10·fd7a:115c:a1e0::/48)만 허용했고,
+ *   `*.ts.net` 도메인이나 `~/.ssh/config` 에서 tailnet/루프백을 가리키는 ssh 별칭은 모두 외부로 보아 매번 확인 카드가 떴다.
+ * 변경 후 정책: `*.ts.net` 을 tailnet 으로 인정하고, ssh·scp·rsync·sftp 의 별칭 호스트는 `~/.ssh/config` 의
+ *   명시적 `Host` 항목에서 `HostName` 을 풀어 그 주소가 루프백·tailnet 일 때만 신뢰 호스트로 본다.
+ *   설정에 없거나 외부 주소를 가리키는 별칭은 기존과 동일하게 외부로 판정해 재확인한다.
+ * 변경 이유: 내 tailnet 기기로 rsync·ssh 작업할 때 외부 반출 오탐이 잦아 작업 흐름이 끊긴다.
+ * 영향 범위: 셸 외부 반출 판정의 신뢰 대상 검사(trusted·trusted_ssh). 실제 외부 서버·비밀 반출 판정은 유지.
+ */
+/// 보내도 되는 곳: 이 맥(루프백)과 내 tailnet
 fn trusted(host: &str) -> bool {
     loopback(host) || tailnet(host)
+}
+
+/// ssh 계열 호스트 판정: 직접 주소가 신뢰 대상이거나 `~/.ssh/config` 의 HostName 이 신뢰 대상일 때만 true
+fn trusted_ssh(host: &str) -> bool {
+    if trusted(host) {
+        return true;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let Ok(cfg) = std::fs::read_to_string(std::path::PathBuf::from(home).join(".ssh/config")) else {
+        return false;
+    };
+    ssh_config_hostname(host, &cfg).is_some_and(|h| trusted(&h))
 }
 
 /// 스킴 없이 적은 주소의 호스트 자리 (`127.0.0.1:4319/x`, `localhost/x`, `[::1]:80`)
@@ -362,10 +413,36 @@ fn expand(word: &str, vars: &Vars) -> String {
         .into_owned()
 }
 
+fn has_substitution(w: &str) -> bool {
+    w.contains("$(") || w.contains('`') || (w.ends_with('$') && !w.ends_with("$$"))
+}
+
 /// 명령 자신의 인자에 명령 치환이 있는가 (`"…$(…)…"`, 백틱, 따옴표 없는 `$(` 는 명령 나누기에서 `…$` 로 끝난다).
 /// `$$`(셸 프로세스 번호, `/tmp/x.$$`)는 치환이 아니다
 fn substituted(args: &[String]) -> bool {
-    args.iter().any(|w| w.contains("$(") || w.contains('`') || (w.ends_with('$') && !w.ends_with("$$")))
+    args.iter().any(|w| has_substitution(w))
+}
+
+/// curl·wget 에서 로컬 저장 경로 옵션(`-o`/`--output`/`-O`/`--output-document`)의 값은 제외하고 명령 치환을 본다
+fn substituted_outside_output(args: &[String]) -> bool {
+    let mut skip_next = false;
+    for w in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(w.as_str(), "-o" | "--output" | "-O" | "--output-document") {
+            skip_next = true;
+            continue;
+        }
+        if w.starts_with("--output=") || w.starts_with("--output-document=") || (w.starts_with("-o") && w.len() > 2) {
+            continue;
+        }
+        if has_substitution(w) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 명령 자신의 표준 입력 리다이렉트 (`< 파일`). heredoc(`<<`)·here-string(`<<<`)·프로세스 치환(`<(`)은 명령 글이라 아니다
@@ -488,7 +565,7 @@ fn network(words: &[String], cmd: &str, vars: &Vars) -> Option<(bool, bool)> {
                         || ["--upload-file=", "--post-file=", "--body-file=", "-d@"].iter().any(|p| s.starts_with(p))
                         || (s.starts_with("-F") && s.len() > 2 && s.contains('@'))
                 }
-            }) || substituted(raw);
+            }) || substituted_outside_output(raw);
             Some((urls_local, upload))
         }
         "http" | "https" | "xh" | "xhs" => {
@@ -503,14 +580,14 @@ fn network(words: &[String], cmd: &str, vars: &Vars) -> Option<(bool, bool)> {
         }
         "scp" | "rsync" => {
             let target = ops.last().and_then(|t| remote(t));
-            Some((target.is_none_or(trusted), target.is_some()))
+            Some((target.is_none_or(trusted_ssh), target.is_some()))
         }
-        "sftp" => Some((ssh_target(rest).is_some_and(|h| trusted(remote(h).unwrap_or(h))), false)),
+        "sftp" => Some((ssh_target(rest).is_some_and(|h| trusted_ssh(remote(h).unwrap_or(h))), false)),
         "ftp" => Some((ops.first().is_some_and(|h| trusted(remote(h).unwrap_or(h))), false)),
         "ssh" => {
             // 원격 명령 자체는 평소 운영 일이다. 표준 입력으로 로컬 데이터를 넘길 때만 올리기로 본다
             let piped = piped_into(cmd, "ssh") || stdin_redirect(raw);
-            Some((ssh_target(rest).is_some_and(trusted), piped))
+            Some((ssh_target(rest).is_some_and(trusted_ssh), piped))
         }
         "gh" => {
             let gist = ops.windows(2).any(|w| w == ["gist", "create"]) || ops.windows(2).any(|w| w == ["gist", "edit"]);
@@ -527,19 +604,36 @@ fn network(words: &[String], cmd: &str, vars: &Vars) -> Option<(bool, bool)> {
         "rclone" => (matches!(ops.first(), Some(&("copy" | "sync" | "move" | "copyto")))
             && ops.last().is_some_and(|t| remote(t).is_some()))
         .then_some((false, true)),
+        /* 인라인 스크립트 네트워크 판정 오탐 정리 (변경, 2026-12-18)
+         * 변경 전 정책: 스크립트에 `http://`·`https://` 문자열이나 `urllib`·`socket` 단어만 있어도 네트워크 호출로 보아,
+         *   로컬 파일을 열어 URL 문자열을 검사·치환하거나 `urllib.parse` 만 쓰는 스크립트도 로컬 데이터 업로드로 막혔다.
+         * 변경 후 정책: 실제 네트워크 전송·연결 API 호출(`requests.`·`urllib.request`·`urlopen(`·`http.client`·`httpx.`·
+         *   `aiohttp.`·`fetch(`·`axios.`·`net.connect`·`http.request`·`https.request`·`socket.connect`·`create_connection`·
+         *   `smtplib`·`net::http`·`open-uri`·`curl_exec`)이 있을 때만 네트워크 사용으로 본다.
+         * 변경 이유: 로컬 파일 처리 원라이너의 외부 반출 오탐 제거.
+         * 영향 범위: python/node/ruby/perl/php/deno/bun 인라인 스크립트의 외부 반출 판정.
+         */
         "python" | "python3" | "node" | "ruby" | "perl" | "php" | "deno" | "bun" => {
             let code = rest.join(" ");
             let lower = code.to_lowercase();
             let net = [
-                "http://",
-                "https://",
-                "socket",
                 "requests.",
-                "urllib",
+                "urllib.request",
+                "urlopen(",
+                "http.client",
+                "httpx.",
+                "aiohttp.",
+                "socket.connect",
+                "create_connection",
                 "fetch(",
+                "axios.",
                 "net.connect",
                 "http.request",
+                "https.request",
                 "smtplib",
+                "net::http",
+                "open-uri",
+                "curl_exec",
             ]
             .iter()
             .any(|m| lower.contains(m));
@@ -999,7 +1093,7 @@ mod tests {
             // ④ 접속 키
             "ssh -o BatchMode=yes -i ~/keys/app.pem ubuntu@203.0.113.9 'docker ps'",
             "rsync -av -e \"ssh -i ~/.ssh/id_ed25519\" host.example:/var/log/app.log ./",
-            // 내 tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48)
+            // 내 tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net)
             "scp ./data.db 100.64.0.10:/tmp/",
             "curl -T notes.db http://100.64.0.10:4319/u",
             "T=$(cat ~/.xita/daemon.token); curl -H \"Authorization: Bearer $T\" http://100.64.0.10:4317/v1/x",
@@ -1007,9 +1101,39 @@ mod tests {
             "ssh -p 2222 100.64.0.5 'cat > n' < notes.txt",
             "curl -d @body.json 'http://[fd7a:115c:a1e0::5]:8080/u'",
             "tar czf - . | nc 100.64.0.10 9000",
+            "rsync -a ./dist/ box.tail1234.ts.net:/tmp/",
+            "curl -T notes.db https://box.tail1234.ts.net/u",
+            // 로컬 파일 처리 스크립트에 URL 문자열이나 urllib.parse 만 들어간 경우
+            "python3 -c \"s = open('README.md').read(); print('https://example.com' in s)\"",
+            "python3 -c \"import urllib.parse; print(urllib.parse.quote(open('a.txt').read()))\"",
+            "node -e \"const fs=require('fs'); console.log(fs.readFileSync('a.html','utf8').includes('https://example.com'))\"",
+            // curl·wget 로컬 출력 파일 경로의 명령 치환
+            "curl -s -o /tmp/out.$(date +%s) https://example.com/file",
+            "wget --output-document=/tmp/out.$(date +%s) https://example.com/file",
         ] {
             assert!(shell_exfil(c).is_none(), "{c}: {:?}", shell_exfil(c));
         }
+    }
+
+    #[test]
+    fn ssh_config_hostname_resolves_explicit_aliases_only() {
+        let cfg = "
+Host *
+    HostName 100.64.0.1
+
+Host dev-mac tail-box
+    HostName 100.64.0.27
+    User me
+
+Host pub-server
+    HostName=203.0.113.9
+";
+        assert_eq!(ssh_config_hostname("dev-mac", cfg).as_deref(), Some("100.64.0.27"));
+        assert_eq!(ssh_config_hostname("me@tail-box", cfg).as_deref(), Some("100.64.0.27"));
+        assert_eq!(ssh_config_hostname("pub-server", cfg).as_deref(), Some("203.0.113.9"));
+        assert_eq!(ssh_config_hostname("unknown", cfg), None, "와일드카드 Host * 는 매칭하지 않는다");
+        assert!(trusted(ssh_config_hostname("dev-mac", cfg).unwrap().as_str()));
+        assert!(!trusted(ssh_config_hostname("pub-server", cfg).unwrap().as_str()));
     }
 
     /// 오탐을 줄여도 진짜 반출과 ssh 설정 호스트로 보내기는 그대로 묻는다

@@ -377,17 +377,45 @@ impl Cancel {
     }
 }
 
-/// 턴이 도는 중에 사용자가 끼워 넣은 말 (steer). 루프가 다음 모델 요청 전에 꺼내 사용자 메시지로 넣는다.
+/// 턴이 도는 중에 사용자가 끼워 넣은 말 (steer). 루프가 모델 스트리밍을 끊거나 다음 도구 그룹을 건너뛰고 사용자 메시지로 넣는다.
 #[derive(Default)]
-pub struct Steer(std::sync::Mutex<Vec<String>>);
+pub struct Steer {
+    queue: std::sync::Mutex<Vec<String>>,
+    notify: tokio::sync::Notify,
+}
 
 impl Steer {
     pub fn push(&self, text: impl Into<String>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(text.into());
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push(text.into());
+        self.notify.notify_waiters();
     }
 
     pub fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// 새 steer 가 들어올 때까지 기다린다 (이미 대기 중이면 즉시 반환).
+    pub async fn arrived(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_pending() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn steer_arrived(steer: Option<&Steer>) {
+    match steer {
+        Some(s) => s.arrived().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -487,6 +515,7 @@ pub struct Agent {
 enum Attempted {
     Done(Completion),
     Cancelled(String),
+    Steered(String),
     Failed(LlmFailure),
 }
 
@@ -581,6 +610,24 @@ impl Agent {
                     }
                     session.append(Event::StepEnd { turn, step })?;
                     return self.end(session, emit, turn, TurnEndReason::Cancelled, last_text, total, step);
+                }
+                Attempted::Steered(partial) => {
+                    if !partial.is_empty() {
+                        session.append(Event::Assistant {
+                            text: partial.clone(),
+                            tool_calls: vec![],
+                            usage: Usage::default(),
+                            reasoning: None,
+                            effort: None,
+                        })?;
+                        last_text = partial;
+                    }
+                    session.append(Event::StepEnd { turn, step })?;
+                    emit(AgentEvent::StepEnd { turn, step, usage: Usage::default() });
+                    if !cancel.is_cancelled() {
+                        self.steer_in(session, emit)?;
+                    }
+                    continue;
                 }
                 Attempted::Failed(f) => {
                     session.append(Event::StepEnd { turn, step })?;
@@ -731,9 +778,21 @@ impl Agent {
                     emit(AgentEvent::Reasoning(r));
                 }
             };
+            /* 스트리밍 중 steer 즉시 인터럽트 (변경, 2026-12-18)
+             * 변경 전 정책: 모델 요청 중에는 cancel 만 감시해 긴 추론·응답이 끝날 때까지 steer 가 반영되지 않았다.
+             * 변경 후 정책: 모델 스트리밍·추론 중 steer 가 도착하면 요청을 즉시 중단(Attempted::Steered)하고
+             *   지금까지 받은 부분 텍스트(있다면) 뒤에 steer 메시지를 붙여 다음 스텝으로 이어간다.
+             *   cancel 이 최우선이며, 이미 완료된 응답은 그대로 받는다(biased).
+             * 변경 이유: 작업이나 추론을 오래 물고 있을 때 사용자가 즉시 방향을 틀 수 있게 한다.
+             * 영향 범위: steer 함이 있는 Agent 의 모델 요청 단계. 서브에이전트·테스트(steer: None)는 영향 없음.
+             */
             let result = tokio::select! {
-                r = self.provider.complete(req, &sink) => r,
+                biased;
                 () = cancel.cancelled() => return Ok(Attempted::Cancelled(partial.into_inner().expect("partial lock"))),
+                r = self.provider.complete(req, &sink) => r,
+                () = steer_arrived(self.steer.as_deref()) => {
+                    return Ok(Attempted::Steered(partial.into_inner().expect("partial lock")));
+                }
             };
             let failure = match result {
                 Ok(c) => return Ok(Attempted::Done(c)),
@@ -807,11 +866,28 @@ impl Agent {
         }
 
         let mut out: Vec<Option<(Outcome, ToolOutput)>> = vec![None; calls.len()];
+        /* 도구 그룹 경계에서 steer 반영 (변경, 2026-12-18)
+         * 변경 전 정책: run_tools 는 cancel 만 확인해 steer 가 들어와도 남은 도구 그룹을 끝까지 다 실행했다.
+         * 변경 후 정책: 이미 시작된 그룹은 부작용 안전을 위해 마무리하되, 다음 그룹을 시작하기 전에
+         *   대기 중인 steer 가 있으면 남은 도구들은 실행하지 않고 AbortedBeforeDispatch 로 짝을 맞춘 뒤
+         *   바로 steer 메시지와 함께 다음 모델 요청으로 넘긴다.
+         * 변경 이유: 여러 도구가 연속 실행되는 동안 steer 가 오래 밀리는 문제를 줄인다.
+         * 영향 범위: steer 함이 있는 Agent 의 도구 배치 실행. 실행 중인 단일 도구는 중단하지 않는다.
+         */
         for group in groups {
             if cancel.is_cancelled() {
                 for i in group {
                     out[i] =
                         Some((Outcome::AbortedBeforeDispatch, ToolOutput::error("cancelled before the tool started")));
+                }
+                continue;
+            }
+            if self.steer.as_deref().is_some_and(Steer::has_pending) {
+                for i in group {
+                    out[i] = Some((
+                        Outcome::AbortedBeforeDispatch,
+                        ToolOutput::error("skipped before starting because the user sent a steer message"),
+                    ));
                 }
                 continue;
             }

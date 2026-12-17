@@ -404,7 +404,7 @@ pub fn augment_path(current: Option<&std::ffi::OsStr>, home: Option<&std::path::
             dirs.push(dir);
         }
     };
-    if let Some(h) = home {
+    if let Some(h) = home.filter(|h| !h.as_os_str().is_empty()) {
         push_unique(h.join(".local").join("bin"));
     }
     push_unique(std::path::PathBuf::from("/opt/homebrew/bin"));
@@ -446,7 +446,7 @@ fn resolve_cli_in(program: &str, path: &std::ffi::OsStr) -> std::path::PathBuf {
 
 /// CLI provider 실행용 Command. PATH 에 `~/.local/bin` 등 공용 경로를 보강하고 명령 경로를 찾는다.
 pub(crate) fn cli_command(program: &str) -> tokio::process::Command {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
     let path = augment_path(std::env::var_os("PATH").as_deref(), home.as_deref());
     let resolved = resolve_cli_in(program, &path);
     let mut cmd = tokio::process::Command::new(resolved);
@@ -490,6 +490,20 @@ mod path_tests {
                 std::path::PathBuf::from("/opt/homebrew/bin"),
                 std::path::PathBuf::from("/usr/local/bin"),
                 std::path::PathBuf::from("/usr/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn augment_path_ignores_empty_home() {
+        let out = augment_path(Some(OsStr::new("/usr/bin")), Some(Path::new("")));
+        let dirs: Vec<_> = std::env::split_paths(&out).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                std::path::PathBuf::from("/usr/bin"),
+                std::path::PathBuf::from("/opt/homebrew/bin"),
+                std::path::PathBuf::from("/usr/local/bin"),
             ]
         );
     }

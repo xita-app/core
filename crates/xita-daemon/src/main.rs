@@ -2037,18 +2037,42 @@ fn bundled_agent_setup(home: &Path) {
 }
 
 /*
- * 데몬 시작 시 공용 CLI 경로 보강 (새, 2026-12-14)
+ * 데몬 시작 시 공용 CLI 경로 보강 (새, 2026-12-14 / HOME 폴백 보강, 2026-12-17)
  * 변경 전 정책: XITA_BUNDLED_AGENT=1 일 때만 login_path() 로 PATH 를 덮어썼고,
  *   login_path() 가 5초 타임아웃으로 실패하거나 번들 외 경로로 뜬 데몬은 좁은 기본 PATH 를 그대로 썼다.
+ *   또한 HOME 환경변수가 비어 있거나 누락되면 ~/.local/bin 을 붙이지 못했다.
  * 변경 후 정책: 데몬이 serve 를 시작하기 전에 현재 PATH 뒤에 ~/.local/bin·/opt/homebrew/bin·/usr/local/bin 중
- *   빠진 경로를 항상 덧붙인다(기존 PATH 우선순위는 유지).
+ *   빠진 경로를 항상 덧붙인다(기존 PATH 우선순위는 유지). HOME 이 없거나 비어 있으면 unix passwd 항목에서 홈을 조회한다.
  * 변경 이유: agy·claude·aside 등 공식 설치 경로(~/.local/bin)가 데몬 기본 PATH 에 없어
  *   `cannot run `agy`: No such file or directory` 오류가 발생했다.
  * 영향 범위: xitad 와 그 자식 프로세스(turn-worker·CLI provider·도구 실행)의 기본 PATH.
  */
+fn user_home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: getuid 는 항상 안전하고, getpwuid 반환 포인터는 즉시 복사해 쓰며 serve 시작 전 단일 시점에 호출한다.
+        let pw = unsafe { libc::getpwuid(libc::getuid()) };
+        if !pw.is_null() {
+            let dir = unsafe { (*pw).pw_dir };
+            if !dir.is_null() {
+                let bytes = unsafe { CStr::from_ptr(dir) }.to_bytes();
+                if !bytes.is_empty() {
+                    return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn ensure_common_path() {
     let current = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     let next = xita_llm::augment_path(current.as_deref(), home.as_deref());
     if current.as_deref() != Some(next.as_os_str()) {
         // SAFETY: serve 가 시작되기 전에 한 번만 부른다 (bundled_agent_setup 과 같은 시점).
@@ -2215,16 +2239,21 @@ fn login_path() -> Option<String> {
 }
 
 /*
- * 변경 전 정책: plist 의 PATH 는 `xitad install`/`xitad plist` 를 실행한 프로세스의 PATH 였다.
- * 변경 후 정책: 로그인 셸(-il)의 PATH 를 넣는다. 못 얻으면 예전처럼 지금 PATH, 그것도 없으면 시스템 기본값.
- * 변경 이유: Xita.app(GUI)·brew cask 가 `xitad install` 을 실행하면 PATH 가 /usr/bin:/bin 정도라 opencode·claude·훅을 못 찾는다.
+ * 변경 전 정책: plist 의 PATH 는 `login_path()` 또는 실행 프로세스 PATH 를 그대로 넣었다.
+ * 변경 후 정책: 로그인 셸(-il)의 PATH(못 얻으면 지금 PATH, 없으면 시스템 기본값)에 공용 CLI 경로(~/.local/bin·/opt/homebrew/bin·/usr/local/bin)를 보강해 넣는다.
+ * 변경 이유: Xita.app(GUI)·brew cask 나 비표준 셸 환경에서 `xitad install` 을 실행해도 agy·claude·opencode·훅 경로가 plist PATH 에서 빠지지 않게.
  * 영향 범위: ~/Library/LaunchAgents/app.xita.xitad.plist 의 EnvironmentVariables.PATH.
  */
+fn plist_path(raw: Option<&str>, home: Option<&Path>) -> String {
+    let base = raw.unwrap_or("/usr/bin:/bin:/usr/sbin:/sbin");
+    xita_llm::augment_path(Some(std::ffi::OsStr::new(base)), home).to_string_lossy().into_owned()
+}
+
 fn plist(home: &Path) -> String {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "xitad".into());
     let log = home.join("logs");
-    let path =
-        login_path().or_else(|| std::env::var("PATH").ok()).unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    let raw = login_path().or_else(|| std::env::var("PATH").ok());
+    let path = plist_path(raw.as_deref(), user_home_dir().as_deref());
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -2301,6 +2330,15 @@ mod agent_tests {
         assert!(app_managed(false, true));
         assert!(!app_managed(true, true), "plist 파일이 있으면 CLI 가 등록한 것이다");
         assert!(!app_managed(false, false), "둘 다 없으면 미설치");
+    }
+
+    #[test]
+    fn plist_path_appends_common_cli_dirs() {
+        let got = plist_path(Some("/usr/bin:/bin"), Some(Path::new("/Users/tester")));
+        assert!(got.contains("/Users/tester/.local/bin"), "{got}");
+        assert!(got.contains("/opt/homebrew/bin"), "{got}");
+        assert!(got.contains("/usr/local/bin"), "{got}");
+        assert!(got.starts_with("/usr/bin:/bin:"), "{got}");
     }
 
     #[test]

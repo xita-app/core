@@ -71,7 +71,10 @@ pub fn list_json(home: &Path) -> Result<Value, String> {
         .collect();
     let default_model = (!cfg.default_provider.is_empty()).then(|| {
         cfg.default_model.clone().or_else(|| {
-            cfg.providers.iter().find(|p| p.id == cfg.default_provider).and_then(|p| p.models.first().cloned())
+            cfg.providers
+                .iter()
+                .find(|p| p.id == cfg.default_provider)
+                .and_then(|p| p.default_model().map(str::to_string))
         })
     });
     let chain: Vec<String> =

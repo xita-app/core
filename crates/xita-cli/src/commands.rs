@@ -201,9 +201,9 @@ fn default_model(cfg: &Config) -> Option<String> {
     if cfg.default_provider.is_empty() {
         return None;
     }
-    cfg.default_model
-        .clone()
-        .or_else(|| provider_section(cfg, &cfg.default_provider).ok().and_then(|p| p.models.first().cloned()))
+    cfg.default_model.clone().or_else(|| {
+        provider_section(cfg, &cfg.default_provider).ok().and_then(|p| p.default_model().map(str::to_string))
+    })
 }
 
 #[cfg(test)]

@@ -5523,7 +5523,16 @@ class Workspace {
       case 'request/retry': this.add('notice', `다시 시도 ${v.attempt ?? ''}`); break
       case 'notice': this.add('notice', v.text || ''); break
       case 'request/error': this.add('error', v.message || ''); break
-      case 'request/fallback': this.add('notice', `${v.from || ''} 실패 · ${v.to || ''} 로 이어서`); break
+      case 'request/fallback': {
+        this.add('notice', `${v.from || ''} 실패 · ${v.to || ''} 로 이어서`)
+        // 폴백 턴 동안 머리줄 모델도 넘어간 모델로 (턴 끝 summary 가 다시 맞춘다)
+        const i = (v.to || '').indexOf('/')
+        if (i > 0) {
+          Object.assign(this.status, { provider: v.to.slice(0, i), model: v.to.slice(i + 1) })
+          this.renderHead()
+        }
+        break
+      }
       case 'stop/blocked': this.add('notice', `멈춤 막힘: ${v.reason || ''}`); break
       case 'steered': {
         const i = this.steering.indexOf(v.text)

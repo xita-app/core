@@ -29,6 +29,34 @@ pub struct Model {
     /// provider 가 알려준 입력 한도 (모르면 없음)
     #[serde(default)]
     pub context: Option<u64>,
+    /// provider 가 알려준 출시 시각 (epoch 초, 모르면 없음)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<u64>,
+}
+
+/*
+ * 출시 시각으로 거르는 기준 (새, 2026-12-19)
+ * 날짜를 믿을 수 있는 목록(created 가 있는 항목의 값이 둘 이상으로 갈림)이면 `now - max_age_days` 를 돌려준다.
+ * 모든 항목이 같은 값이면(LiteLLM 은 전부 같은 자리 채움 시각) 날짜가 없는 것으로 본다. `max_age_days` 0 이면 끔.
+ */
+fn cutoff(list: &[Model], max_age_days: u64, now: u64) -> Option<u64> {
+    if max_age_days == 0 || !dated(list) {
+        return None;
+    }
+    Some(now.saturating_sub(max_age_days.saturating_mul(86_400)))
+}
+
+/// 목록의 출시 시각이 실제 날짜인가 (서로 다른 값이 둘 이상)
+fn dated(list: &[Model]) -> bool {
+    list.iter().filter_map(|m| m.created).collect::<std::collections::BTreeSet<_>>().len() >= 2
+}
+
+fn too_old(m: &Model, cutoff: Option<u64>) -> bool {
+    matches!((m.created, cutoff), (Some(c), Some(cut)) if c < cut)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// 받아 둔 목록 (예전 형식인 id 배열도 읽는다)
@@ -37,7 +65,7 @@ pub fn cached(home: &Path, id: &str) -> Vec<Model> {
     serde_json::from_str::<Vec<Model>>(&text)
         .or_else(|_| {
             serde_json::from_str::<Vec<String>>(&text)
-                .map(|ids| ids.into_iter().map(|id| Model { id, context: None }).collect())
+                .map(|ids| ids.into_iter().map(|id| Model { id, context: None, created: None }).collect())
         })
         .unwrap_or_default()
 }
@@ -46,13 +74,30 @@ pub fn cached(home: &Path, id: &str) -> Vec<Model> {
  * 변경 전 정책: 실행 중에 바뀌는 모델 목록은 OpenCode 무료 카탈로그뿐이었고, 다른 provider 는 설정 파일 목록만 썼다.
  *   (`xita models --remote` 는 원격 목록을 화면에만 보여 주고 버렸다)
  * 변경 후 정책: HTTP provider 도 `/models refresh` 로 받은 목록을 캐시에 두고, 설정 목록 뒤에 (중복 없이) 붙인다.
- *   설정 목록이 앞이라 기본 모델(`models[0]`)과 순서는 그대로다.
+ *   (순서·기간 거르기는 아래 `apply_at` 정책 — 기본 모델은 정렬과 상관없이 `ProviderSection::default_model`)
  * 변경 이유: provider 쪽에 모델이 추가돼도 설정을 고치지 않고 `/models` 목록·자동완성에서 고를 수 있게.
  *   목록이 컨텍스트 크기를 알려 주면 설정에 창 크기가 없는 모델의 `context_windows` 로 쓴다 (설정 값이 우선).
  * 영향 범위: 캐시가 있는 HTTP provider 의 `models`·`context_windows` (목록 표시·자동완성·자동 압축 기준·
  *   `/models` 의 "설정 목록에 없는 모델" 안내). 캐시가 없으면 전과 같다.
  */
 pub fn apply(cfg: &mut Config, home: &Path) {
+    apply_at(cfg, home, now_secs());
+}
+
+/*
+ * 변경 전 정책: 받아 온 목록은 provider 가 준 순서대로, 출시가 오래된 모델까지 전부 설정 목록 뒤에 붙였다.
+ *   (z.ai 는 glm-4.5 부터 13개를 줘 옛 모델이 다 보였다)
+ * 변경 후 정책: `[models] providers`(기본 zai·alibaba)에 든 provider 이고, 목록이 출시 시각(created)을 실어 주며 그 날짜를
+ *   믿을 수 있으면(`dated`), `[models] max_age_days`(기본 365일)보다
+ *   오래된 모델은 붙이지 않고, 설정 목록까지 합친 전체를 최신순으로 정렬한다(날짜 모르는 모델은 뒤, 원래 순서).
+ *   설정 파일에 적은 모델은 오래돼도 남는다. 기본 모델은 정렬과 상관없이 설정 목록의 첫 모델(`default_model`)이다.
+ * 변경 이유: 모델 선택 목록을 최신순으로, 최근 1년 안 모델만 보이게. 적용은 zai·alibaba 만 (소유자 2026-12-19).
+ * 영향 범위: `[models] providers` 에 든 HTTP provider 의 models 순서·내용 — /models 선택기·자동완성·
+ *   xita 웹·데스크탑 모델 메뉴·xita models. 그 밖의 provider(litellm·exaone 등)와 CLI provider 는 그대로.
+ */
+fn apply_at(cfg: &mut Config, home: &Path, now: u64) {
+    let max_age_days = cfg.models.max_age_days;
+    let by_date = cfg.models.providers.clone();
     /* 연결 때 쓴 agy 설정을 읽을 때 정규화 (새, 2026-12-06)
      * 변경 전 정책: 연결 때 저장된 provider 블록을 그대로 썼다 — 강도 접미사가 붙은 옛 슬러그와 200K 임시 창이
      *   사용자 설정에 남아 새 규약(가족 슬러그·1M 실측 창)이 화면에 안 떴다.
@@ -83,7 +128,27 @@ pub fn apply(cfg: &mut Config, home: &Path) {
         for m in windows {
             p.context_windows.remove(&m);
         }
-        for m in cached(home, &p.id) {
+        // 정렬하기 전 설정 목록을 잡아 두고, 다시 붙일 때마다 그 순서로 되돌린 뒤 정렬한다
+        // (날짜가 사라진 목록이면 설정 순서로 돌아간다. 첫 모델이 기본 모델)
+        if p.configured.is_empty() {
+            p.configured = p.models.clone();
+        }
+        let order = &p.configured;
+        p.models.sort_by_key(|m| order.iter().position(|c| c == m).unwrap_or(usize::MAX));
+        p.created.clear();
+        let list = cached(home, &p.id);
+        // 출시 시각으로 거르고 정렬하는 건 `[models] providers` 에 든 provider 만
+        let on = by_date.contains(&p.id);
+        let cut = if on { cutoff(&list, max_age_days, now) } else { None };
+        let is_dated = on && dated(&list);
+        for m in list {
+            if is_dated && let Some(c) = m.created {
+                p.created.insert(m.id.clone(), c);
+            }
+            // 오래된 모델은 붙이지 않는다 (설정에 적은 모델은 남긴다)
+            if too_old(&m, cut) && !p.models.contains(&m.id) {
+                continue;
+            }
             if let Some(n) = m.context
                 && !p.context_windows.contains_key(&m.id)
             {
@@ -94,6 +159,11 @@ pub fn apply(cfg: &mut Config, home: &Path) {
                 p.models.push(m.id.clone());
                 p.remote.0.push(m.id);
             }
+        }
+        // 최신순 (날짜 모르는 모델은 뒤, 원래 순서 유지)
+        if !p.created.is_empty() {
+            let created = &p.created;
+            p.models.sort_by_key(|m| std::cmp::Reverse(created.get(m).copied()));
         }
     }
     // Claude 구독(claude-cli)은 목록 API 가 없다 — models.dev·내장 Claude 목록을 설정 목록 뒤에 붙인다 (model_limits::claude_models 주석)
@@ -127,7 +197,13 @@ pub async fn refresh(cfg: &Config, home: &Path) -> Vec<String> {
         match fetch(p, key.as_deref()).await {
             Ok(models) => {
                 let saved = save(home, &p.id, &models);
-                let added = models.iter().filter(|m| !p.models.contains(&m.id)).count();
+                // 기간으로 걸러 붙지 않을 모델은 새 모델로 세지 않는다
+                let cut = if cfg.models.providers.contains(&p.id) {
+                    cutoff(&models, cfg.models.max_age_days, now_secs())
+                } else {
+                    None
+                };
+                let added = models.iter().filter(|m| !p.models.contains(&m.id) && !too_old(m, cut)).count();
                 lines.push(match saved {
                     Ok(()) => {
                         crate::tr!("{}: {}개 (새로 {added}개)", "{}: {} models ({added} new)", p.id, models.len())
@@ -200,7 +276,7 @@ pub async fn fetch(p: &ProviderSection, key: Option<&str>) -> Result<Vec<Model>,
         let command = p.command.clone().unwrap_or_else(|| "agy".into());
         return xita_llm::agy_cli::list_models(&command)
             .await
-            .map(|ids| ids.into_iter().map(|(id, context)| Model { id, context }).collect());
+            .map(|ids| ids.into_iter().map(|(id, context)| Model { id, context, created: None }).collect());
     }
     let url = if p.api == "anthropic-messages" {
         format!("{}/v1/models", p.base_url)
@@ -246,7 +322,9 @@ fn parse(v: &Value) -> Result<Vec<Model>, String> {
                 .iter()
                 .find_map(|k| m[*k].as_u64())
                 .filter(|n| *n > 0);
-            Some(Model { id, context })
+            // 출시 시각 (OpenAI 형식 `created`, epoch 초). 0 은 모르는 값
+            let created = m["created"].as_u64().filter(|n| *n > 0);
+            Some(Model { id, context, created })
         })
         .collect();
     if models.iter().any(|m| m.context.is_some()) {
@@ -273,7 +351,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             litellm,
-            vec![Model { id: "chat".into(), context: Some(262144) }],
+            vec![Model { id: "chat".into(), context: Some(262144), created: None }],
             "크기 없는 항목은 채팅 모델이 아님"
         );
         let named = parse(&json!({"data": [
@@ -289,8 +367,10 @@ mod tests {
         let cli = base.providers.iter().find(|p| config::is_cli_api(&p.api)).unwrap();
         let (cli_id, cli_models) = (cli.id.clone(), cli.models.clone());
         std::fs::create_dir_all(home.join("cache/models")).unwrap();
-        let fresh =
-            [Model { id: "new-1".into(), context: Some(77_000) }, Model { id: lite[0].clone(), context: Some(1) }];
+        let fresh = [
+            Model { id: "new-1".into(), context: Some(77_000), created: None },
+            Model { id: lite[0].clone(), context: Some(1), created: None },
+        ];
         std::fs::write(path(&home, "lite"), serde_json::to_string(&fresh).unwrap()).unwrap();
         std::fs::write(path(&home, &cli_id), r#"["nope"]"#).unwrap();
         let cfg = config::load(&layers).unwrap();
@@ -313,6 +393,60 @@ mod tests {
             base.providers.iter().find(|p| p.id == "lite").unwrap().window_for(&lite[0])
         );
         assert_eq!(cfg.providers.iter().find(|p| p.id == cli_id).unwrap().models, cli_models, "CLI provider 는 그대로");
+    }
+
+    #[test]
+    fn dated_lists_drop_old_models_and_sort_newest_first() {
+        const DAY: u64 = 86_400;
+        let now = 1_000 * DAY;
+        let m = |id: &str, days_ago: u64| Model { id: id.into(), context: None, created: Some(now - days_ago * DAY) };
+        let home = config::test_home("remote-models-dated");
+        let layers = config::Layers { home: home.clone(), profile: None, patches: vec![] };
+        let mut cfg = config::load(&layers).unwrap();
+        assert_eq!(cfg.models.max_age_days, 365, "기본 1년");
+        assert_eq!(cfg.models.providers, ["zai", "alibaba"], "기본 적용 대상");
+        // 목록에 없는 provider 는 거르지도 정렬하지도 않는다
+        let lite_cfg = cfg.providers.iter().find(|p| p.id == "lite").unwrap().models.clone();
+        std::fs::create_dir_all(home.join("cache/models")).unwrap();
+        let off = [m("old", 500), m("newest", 1)];
+        std::fs::write(path(&home, "lite"), serde_json::to_string(&off).unwrap()).unwrap();
+        apply_at(&mut cfg, &home, now);
+        let p = cfg.providers.iter().find(|p| p.id == "lite").unwrap();
+        assert_eq!(p.models[..lite_cfg.len()], lite_cfg[..], "설정 순서 그대로");
+        assert_eq!(p.models[lite_cfg.len()..], ["old".to_string(), "newest".into()], "받은 그대로, 거르지 않음");
+        cfg.models.providers = vec!["lite".into()];
+        let lite = lite_cfg;
+        // 설정 첫 모델은 아주 오래된 날짜여도 남는다
+        let list = [m("old", 500), m("mid", 100), m("newest", 1), m(&lite[0], 800), m("edge", 364)];
+        std::fs::write(path(&home, "lite"), serde_json::to_string(&list).unwrap()).unwrap();
+        apply_at(&mut cfg, &home, now);
+        let p = cfg.providers.iter().find(|p| p.id == "lite").unwrap();
+        assert!(!p.models.contains(&"old".to_string()), "1년 넘은 받아 온 모델은 뺀다: {:?}", p.models);
+        assert_eq!(p.models[..3], ["newest".to_string(), "mid".into(), "edge".into()], "최신순");
+        assert!(p.models.contains(&lite[0]), "설정 모델은 오래돼도 남는다");
+        assert_eq!(p.default_model(), Some(lite[0].as_str()), "기본 모델은 정렬과 상관없이 설정 첫 모델");
+        // 다시 붙여도 기본 모델은 그대로
+        apply_at(&mut cfg, &home, now);
+        assert_eq!(cfg.providers.iter().find(|p| p.id == "lite").unwrap().default_model(), Some(lite[0].as_str()));
+
+        // 모든 항목이 같은 날짜(자리 채움)면 거르지도 정렬하지도 않는다
+        let same = [m("b", 900), m("a", 900)];
+        std::fs::write(path(&home, "lite"), serde_json::to_string(&same).unwrap()).unwrap();
+        apply_at(&mut cfg, &home, now);
+        let p = cfg.providers.iter().find(|p| p.id == "lite").unwrap();
+        assert_eq!(p.models[p.models.len() - 2..], ["b".to_string(), "a".into()], "받은 순서 그대로");
+        assert_eq!(p.models[..lite.len()], lite[..], "설정 목록 순서 그대로");
+
+        // 0 이면 거르지 않는다 (정렬은 한다)
+        cfg.models.max_age_days = 0;
+        std::fs::write(path(&home, "lite"), serde_json::to_string(&list).unwrap()).unwrap();
+        apply_at(&mut cfg, &home, now);
+        assert!(cfg.providers.iter().find(|p| p.id == "lite").unwrap().models.contains(&"old".to_string()));
+
+        // 응답의 created 를 읽는다 (0 은 모르는 값)
+        let got = parse(&json!({"data": [{"id": "x", "created": 1786636800u64}, {"id": "y", "created": 0}]})).unwrap();
+        assert_eq!(got.iter().map(|m| m.created).collect::<Vec<_>>(), [Some(1786636800), None]);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

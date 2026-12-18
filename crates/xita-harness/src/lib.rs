@@ -115,8 +115,9 @@ pub fn select(
     let p = provider_section(cfg, pid)?;
     let model = match model {
         Some(m) => m.to_string(),
-        None if provider.is_none() => cfg.default_model.clone().unwrap_or_else(|| p.models[0].clone()),
-        None => p.models[0].clone(),
+        // provider 기본 모델은 설정 목록의 첫 모델 (받아 온 목록을 최신순으로 정렬해도 그대로)
+        None if provider.is_none() => cfg.default_model.clone().unwrap_or_else(|| provider_default(p)),
+        None => provider_default(p),
     };
     // 지원 여부는 여기서 정하지 않는다: 요청 때 provider 응답을 보고 낮춘다 (effort::Negotiating)
     let effort = effort
@@ -124,6 +125,10 @@ pub fn select(
         .or_else(|| p.effort.as_deref().and_then(Effort::parse))
         .or_else(|| cfg.effort.as_deref().and_then(Effort::parse));
     Ok(Selection { provider: pid.to_string(), model, effort })
+}
+
+fn provider_default(p: &ProviderSection) -> String {
+    p.default_model().map(str::to_string).unwrap_or_else(|| p.models[0].clone())
 }
 
 /// `provider/model` 을 provider 와 모델 이름으로 나눈다. 앞이 등록된 provider 가 아니면 이름 그대로 둔다.

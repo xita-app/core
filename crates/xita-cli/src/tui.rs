@@ -3432,6 +3432,9 @@ async fn on_ui_msg(app: &mut App, msg: UiMsg, runner: &Arc<Backend>, tx: &mpsc::
                     );
                     app.streaming = None;
                     app.mark = app.entries.len();
+                    if let Some((p, m)) = to.split_once('/') {
+                        show_answering_model(&mut app.status, p, m);
+                    }
                     set_phase(app, &tr!("{to} 로 전환", "switched to {to}"));
                 }
                 AgentEvent::ApprovalRequest { id, name, summary, scope } => {
@@ -3880,6 +3883,23 @@ fn turn_note(s: &Summary, effort_note: bool) -> Option<String> {
         ));
     }
     (!notes.is_empty()).then(|| notes.join(" · "))
+}
+
+/*
+ * 변경 전 정책: 상태 줄의 provider·모델은 세션 선택(view)만 보였다. 사용량 한도 등으로 폴백 카드에서 다른 모델을 골라
+ *   이어가도 그 턴 내내 막힌 모델이 보였다.
+ * 변경 후 정책: `request/fallback` 을 받으면 바로 넘어간 모델로 바꾼다. 폴백은 그 턴만이라(다음 턴은 원래 모델부터)
+ *   턴이 끝나면 전처럼 view 의 세션 선택으로 돌아간다. provider 가 바뀌면 그 provider 의 api 는 이 화면이 모르므로
+ *   비워서 숨긴다 (턴 끝 view 가 다시 채운다).
+ * 변경 이유: 폴백 모델로 작업이 도는데 터미널 상태 줄은 이전 모델 그대로 보였다 (사용자 2026-12-18).
+ * 영향 범위: 폴백 턴 동안의 TUI 상태 줄 provider·model·api 표시만. 세션 선택·다음 턴 모델·요청은 그대로.
+ */
+fn show_answering_model(status: &mut Status, provider: &str, model: &str) {
+    if status.provider != provider {
+        status.api.clear();
+    }
+    status.provider = provider.to_string();
+    status.model = model.to_string();
 }
 
 fn set_view(app: &mut App, v: View) {
@@ -4523,7 +4543,8 @@ fn status_spans(s: &Status, cwd: &str) -> Line<'static> {
         Span::styled(format!("{} ", s.provider), Style::default().fg(t.blue)),
         Span::styled("› ", dim),
         Span::styled(s.model.clone(), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {} · effort ", s.api), dim),
+        // api 를 모르면(폴백으로 provider 가 바뀐 직후) 빼고 그린다
+        Span::styled(if s.api.is_empty() { "  effort ".to_string() } else { format!("  {} · effort ", s.api) }, dim),
         Span::styled(
             s.effort.clone(),
             Style::default().fg(theme::effort_color(&t, &s.effort)).add_modifier(Modifier::BOLD),

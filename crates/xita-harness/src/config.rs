@@ -60,6 +60,13 @@ expire_hours = 24
 # /fallback·xita 데스크탑 설정·xita 웹 설정에서 정하면 settings.toml 의 값이 이 목록 대신 쓰인다
 chain = []
 
+[models]
+# providers 에 적은 provider 의 받아 온 모델 목록은 출시 시각(created) 최신순으로 보이고,
+# max_age_days 보다 오래된 모델은 붙이지 않는다. 0 = 거르지 않음(정렬은 한다). 설정 파일에 직접 적은 모델은 오래돼도 남는다.
+# 목록에 없는 provider, 날짜가 없거나 모든 항목이 같은 날짜(자리 채움 값)인 목록은 거르지도 정렬하지도 않는다.
+max_age_days = 365
+providers = ["zai", "alibaba"]
+
 [spill]
 max_inline_chars = 50000
 
@@ -353,6 +360,8 @@ pub struct Config {
     pub loop_: LoopSection,
     pub retry: RetrySection,
     pub fallback: FallbackSection,
+    /// 받아 온 모델 목록 거르기·정렬
+    pub models: ModelsSection,
     pub approval: ApprovalSection,
     pub spill: SpillSection,
     pub context: ContextSection,
@@ -523,6 +532,15 @@ impl ApprovalSection {
 #[serde(deny_unknown_fields)]
 pub struct FallbackSection {
     pub chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelsSection {
+    /// 받아 온 목록에서 출시 시각이 이 일수보다 오래된 모델은 붙이지 않는다. 0 = 거르지 않음
+    pub max_age_days: u64,
+    /// 출시 시각으로 거르고 최신순으로 정렬할 provider id
+    pub providers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -814,6 +832,12 @@ pub struct ProviderSection {
     /// 받아 온 목록에서 붙인 모델·창 (다시 받으면 이것만 바꾼다). 설정 파일에는 없다.
     #[serde(skip)]
     pub remote: (Vec<String>, Vec<String>),
+    /// 받아 온 목록이 알려 준 모델별 출시 시각(epoch 초). 날짜를 믿을 수 있는 목록만 채운다. 설정 파일에는 없다.
+    #[serde(skip)]
+    pub created: std::collections::BTreeMap<String, u64>,
+    /// 정렬하기 전 설정 목록 (순서 그대로, 첫 모델이 기본 모델). 설정 파일에는 없다.
+    #[serde(skip)]
+    pub configured: Vec<String>,
     /// 이 provider 의 기본 추론 강도
     #[serde(default)]
     pub effort: Option<String>,
@@ -894,6 +918,11 @@ fn default_window() -> u64 {
 }
 
 impl ProviderSection {
+    /// 모델을 따로 고르지 않았을 때 쓰는 기본 모델: 설정 목록의 첫 모델 (목록을 최신순으로 정렬해도 그대로)
+    pub fn default_model(&self) -> Option<&str> {
+        self.configured.first().or_else(|| self.models.first()).map(String::as_str)
+    }
+
     pub fn window_for(&self, model: &str) -> u64 {
         self.context_windows.get(model).copied().unwrap_or(self.context_window)
     }

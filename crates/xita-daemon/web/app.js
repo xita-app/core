@@ -4032,6 +4032,8 @@ class Workspace {
       if (ev.target.closest('[data-reload]')) { location.reload(); return }
       const ap = ev.target.closest('[data-ap-pick]')
       if (ap) { this.approvalChoose(Number(ap.dataset.apPick)); return }
+      const qa = ev.target.closest('[data-q-act]')
+      if (qa) { const q = this.frontQuestion(); if (q) this.qAct(q, qa.dataset.qAct); return }
       const qp = ev.target.closest('[data-q-pick]')
       if (qp) { const q = this.frontQuestion(); if (q) this.qClick(q, Number(qp.dataset.qPick)); return }
       const rm = ev.target.closest('[data-unattach]')
@@ -4520,8 +4522,15 @@ class Workspace {
       this.lastReason = ''
       this.turn = newTurn(v.t)
       const shown = v.images ? `${v.input || ''}\n[그림 ${v.images}장]` : v.input || ''
+      /* 이미 그린 이 턴의 사용자 말 (변경, 2026-12-19)
+       * 변경 전 정책: 마지막 줄이 같은 사용자 말이 아니면 사용자 말을 붙였다.
+       * 변경 후 정책: 턴 도중 열면 데몬이 그 턴의 지금까지 기록(사용자 말·답·도구)을 준다 — 이 턴 시작(t) 이후 시각의 사용자 줄이
+       *   이미 있으면 붙이지 않는다. 옛 데몬(t 없음)·기록에 없을 때는 전과 같다.
+       * 변경 이유: 긴 작업 도중 새로고침하면 이전 대화가 안 보이던 것을 고치면서(데몬 view_now), 사용자 말이 대화 끝에 한 번 더 붙지 않게.
+       * 영향 범위: 지켜보기로 붙은 턴의 사용자 말 표시 하나. */
       const last = this.items[this.items.length - 1]
-      if (last?.kind !== 'user' || last.text !== shown) this.add('user', shown)
+      const drawn = v.t != null && this.items.some((it) => it.kind === 'user' && it.logged && it.at >= v.t)
+      if (!drawn && (last?.kind !== 'user' || last.text !== shown)) this.add('user', shown)
       this.segStart = this.turn.started // 과정 상자 머리도 턴 시작부터 — add() 의 mount 가 지금으로 덮은 것을 되돌린다
       this.setBusy(true)
       this.renderComposer()
@@ -5071,7 +5080,8 @@ class Workspace {
   add(kind, text, past = false, at = null) {
     const stick = this.follow
     const it = { kind, text }
-    if (at != null) it.at = at
+    // 로그 시각을 받은 줄은 기록에서 온 줄이다 (watch/turn 사용자 말 중복 판정이 서버 시각끼리 비교하게)
+    if (at != null) { it.at = at; it.logged = true }
     else if (!past && (kind === 'user' || kind === 'assistant')) it.at = Date.now()
     if (!past && kind === 'reasoning') { it.live = true; it.t0 = performance.now(); this.thinking = it }
     if (!past && kind === 'error' && this.busy) this.turnErr = true
@@ -6226,7 +6236,7 @@ class Workspace {
         `${check(j)}<span class="q-opt"><strong>${esc(o.label)}</strong>${j === recAt ? '<span class="q-rec">추천</span>' : ''}${o.description ? `<span class="q-desc">${esc(o.description)}</span>` : ''}</span>`)).join('')}
         ${opt(k, '<span class="q-opt">직접 입력</span>')}${q.typing != null ? '<input class="q-type" type="text" placeholder="답을 적어 주세요" aria-label="직접 입력" autocomplete="off">' : ''}</div>
       ${q.err ? `<div class="ap-err">${esc(q.err)}</div>` : ''}
-      <div class="ap-hint">${hint}</div>`
+      <div class="q-foot"><div class="ap-hint">${hint}</div>${this.qButtons(q)}</div>`
     const input = box.querySelector('.q-type')
     if (input) {
       input.value = q.typing
@@ -6234,6 +6244,35 @@ class Workspace {
     } else if (focused || appearing) {
       box.focus({ preventScroll: true })
     }
+  }
+
+  /* 질문 카드 단추 (새, 2026-12-19)
+   * 변경 전 정책: 여러 개 고르기 확정·직접 입력 확정은 ↩, 답하지 않기는 Esc, 이전 질문은 ← 로만 됐다. 줄을 누르면 하나 고르기만 바로 확정됐다.
+   * 변경 후 정책: 카드 아래에 단추를 둔다 — 보통은 [이전](두 번째 질문부터)·[답하지 않기]·[확정](고른 줄로, 여러 개 고르기는
+   *   하나 이상 켰을 때만), 직접 입력 중엔 [목록으로]·[확정](빈 칸이면 칸으로 돌아간다). 키는 전과 같다.
+   * 변경 이유: 폰 웹은 키보드가 없어 여러 개 고르기·직접 입력 질문을 확정할 수 없었다 (소유자 2026-12-19).
+   * 영향 범위: xita 웹 질문 카드 아래 단추 줄. 답 형식·보내는 곳은 그대로. 앱 QuestionCard 도 같게 바꿨다. */
+  qButtons(q) {
+    const cur = q.qs[q.i]
+    const off = q.sending ? ' disabled' : ''
+    const b = (act, label, cls = 'ghost', dis = '') => `<button type="button" class="btn sm ${cls}" data-q-act="${act}"${off || dis}>${label}</button>`
+    if (q.typing != null) return `<div class="q-acts">${b('list', '목록으로')}${b('ok', '확정', 'primary')}</div>`
+    const okOff = cur.multi && !q.sel.size ? ' disabled' : ''
+    return `<div class="q-acts">${q.i > 0 ? b('back', '이전') : ''}${b('dismiss', '답하지 않기')}${b('ok', '확정', 'primary', okOff)}</div>`
+  }
+
+  /** 질문 카드 단추 누름 (qButtons 주석) */
+  qAct(q, act) {
+    if (q.sending) return
+    if (act === 'back' && q.i > 0) this.qBack(q)
+    else if (act === 'dismiss') this.qSend(q, null)
+    else if (act === 'list') { q.typing = null; this.renderApproval() }
+    else if (act === 'ok' && q.typing != null) {
+      const input = this.el.querySelector('.ws-qcard .q-type')
+      const text = (input?.value ?? q.typing).trim()
+      if (text) this.qConfirm(q, { selected: [], text })
+      else input?.focus()
+    } else if (act === 'ok') this.qChoose(q, q.pick)
   }
 
   /** 질문 카드 키 (renderQuestion 주석). 확인 카드처럼 document capture 단계에서 입력창보다 먼저 받는다 */

@@ -361,8 +361,10 @@ impl Backend {
      *   `on_turn(사용자 말)` 을 부른다 — 화면은 쉬는 중일 때만 그 턴에 붙는다. 연결이 끊기면(데몬 재시작) 다시 붙는다.
      *   handoff 를 받으면 이후 요청을 새 세션 id 로 보낸다. 로컬 세션은 할 일이 없다.
      * 변경 이유: 사용자 2026-12-05 — 전체적으로 근본 점검 (감사 C1·C3).
-     * 영향 범위: 데몬 세션을 연 TUI. 지켜보기 연결 하나가 늘 열려 있다(데몬 keep-alive 15초). */
-    pub async fn watch_turns(&self, on_turn: impl Fn(String)) {
+     * 영향 범위: 데몬 세션을 연 TUI. 지켜보기 연결 하나가 늘 열려 있다(데몬 keep-alive 15초).
+     * 2026-12-19: `on_turn` 에 턴 시작 서버 시각 t(epoch ms, 옛 데몬은 None)도 넘긴다 — 화면이 이 턴의 사용자 말을 이미 기록에서
+     *   그렸는지 가린다 (턴 도중 열면 데몬이 그 턴의 지금까지 기록을 준다). */
+    pub async fn watch_turns(&self, on_turn: impl Fn(String, Option<u64>)) {
         if let Self::Remote(r) = self {
             r.watch_turns(on_turn).await;
         }
@@ -630,7 +632,7 @@ impl Remote {
     }
 
     /// 쉬는 동안에도 세션 지켜보기에 붙어 턴 시작마다 `on_turn` (끊기면 다시 붙는다). [`Backend::watch_turns`]
-    async fn watch_turns(&self, on_turn: impl Fn(String)) {
+    async fn watch_turns(&self, on_turn: impl Fn(String, Option<u64>)) {
         let mut wait = Duration::from_millis(500);
         loop {
             let path = format!("/v1/sessions/{}/events", self.id());
@@ -648,11 +650,10 @@ impl Remote {
                         let (event, data) = parse_event(&String::from_utf8_lossy(&raw));
                         self.note_handoff(&event, &data);
                         if event == "watch/turn"
-                            && let Some(input) = serde_json::from_str::<Value>(&data)
-                                .ok()
-                                .and_then(|v| v["input"].as_str().map(str::to_string))
+                            && let Ok(v) = serde_json::from_str::<Value>(&data)
+                            && let Some(input) = v["input"].as_str()
                         {
-                            on_turn(input);
+                            on_turn(input.to_string(), v["t"].as_u64());
                         }
                     }
                 }

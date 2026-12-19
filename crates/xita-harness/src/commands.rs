@@ -1839,9 +1839,28 @@ pub struct Line {
 }
 
 pub fn transcript(r: &Runner) -> Vec<Line> {
+    transcript_of(r.session.records())
+}
+
+/* 턴 도중의 대화를 로그 파일에서 읽기 (새, 2026-12-19)
+ * 변경 전 정책: 대화 줄은 열린 Runner 의 메모리 기록에서만 만들었다. 턴이 도는 동안(Runner 잠금을 쥔 채) 데몬은
+ *   턴 시작 때 찍어 둔 화면을 줬고, 그 턴에서 이미 나온 답·도구 결과는 빠졌다.
+ * 변경 후 정책: 세션 폴더의 로그(`session.v1.jsonl`)를 읽어 `transcript` 와 같은 규칙으로 줄을 만든다. 턴을 도는 쪽(데몬 안·
+ *   워커 프로세스)이 기록을 바로 덧붙이므로 지금까지의 대화가 다 나온다. 아직 다 쓰이지 않은 마지막 줄·모르는 이벤트는 건너뛴다.
+ * 변경 이유: 긴 작업이 도는 중에 새로고침하거나 다시 열면 이전 대화가 보이지 않았다 (소유자 2026-12-19, 전역 채팅).
+ * 영향 범위: 데몬이 턴 도중 열기·보기에 돌려주는 transcript. 로그가 없거나 읽지 못하면 None (호출 쪽이 찍어 둔 화면을 쓴다). */
+/// 세션 폴더의 로그로 만든 대화 줄 (`transcript` 와 같은 규칙). 로그를 읽지 못하면 None
+pub fn transcript_from_log(dir: &Path) -> Option<Vec<Line>> {
+    let text = std::fs::read_to_string(dir.join("session.v1.jsonl")).ok()?;
+    let records: Vec<xita_session::Record> =
+        text.lines().filter_map(|l| serde_json::from_str::<xita_session::Record>(l).ok()).collect();
+    Some(transcript_of(&records))
+}
+
+fn transcript_of(records: &[xita_session::Record]) -> Vec<Line> {
     let line = |kind: &str, text: String, at: u64| Line { kind: kind.into(), text, at: Some(at) };
     let mut out = Vec::new();
-    for rec in r.session.records() {
+    for rec in records {
         match &rec.event {
             Event::User { text, .. } => out.push(line("user", strip_note(text).to_string(), rec.ts_ms)),
             Event::Assistant { text, reasoning, .. } => {
@@ -2276,6 +2295,37 @@ pub fn view(r: &Runner) -> Value {
 #[cfg(test)]
 mod session_list_tests {
     use super::*;
+
+    #[test]
+    fn transcript_from_log_matches_memory_and_skips_partial_line() {
+        let root = std::env::temp_dir().join(format!("xita-tlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut s = xita_session::Session::create(&root).unwrap();
+        s.append(Event::User { text: "[xita note]\nhidden[/xita note]\n\n첫 말".into(), images: vec![] }).unwrap();
+        s.append(Event::Assistant {
+            text: "답".into(),
+            tool_calls: vec![],
+            usage: Default::default(),
+            reasoning: None,
+            effort: None,
+        })
+        .unwrap();
+        let memory = transcript_of(s.records());
+        // 다른 프로세스가 아직 쓰는 중인 마지막 줄은 건너뛴다
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(s.dir().join("session.v1.jsonl")).unwrap();
+        write!(f, "{{\"seq\":2,\"ts_ms\":1,\"type\":\"user/mess").unwrap();
+        let from_log = transcript_from_log(s.dir()).expect("log readable");
+        assert_eq!(
+            serde_json::to_value(&from_log).unwrap(),
+            serde_json::to_value(&memory).unwrap(),
+            "로그로 만든 줄이 메모리 기록으로 만든 줄과 같다"
+        );
+        assert_eq!(from_log.len(), 2);
+        assert_eq!(from_log[0].text, "첫 말");
+        assert!(transcript_from_log(&root.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn work_submit_carries_extra_instruction() {

@@ -84,8 +84,9 @@ struct Live {
     watch: tokio::sync::broadcast::Sender<(String, String)>,
     /// 도는 턴의 시작 이벤트 (`watch/turn`). 중간에 붙은 화면이 사용자 말을 그리게
     current: std::sync::Mutex<Option<String>>,
-    /// 턴이 시작될 때의 화면 (`commands::view`). 턴이 Runner 를 잡고 있는 동안 열기·보기 요청에 이것을 준다
-    snapshot: std::sync::Mutex<Option<Value>>,
+    /// 턴이 시작될 때의 화면 (`commands::view`)과 그 세션 폴더. 턴이 Runner 를 잡고 있는 동안 열기·보기 요청에
+    /// 이 화면에 폴더 로그의 지금까지 대화를 얹어 준다 (`view_now`)
+    snapshot: std::sync::Mutex<Option<(Value, PathBuf)>>,
     /// 도는 턴에서 답을 기다리는 카드 (질문·승인). 중간에 붙은 화면에 다시 보낸다
     cards: OpenCards,
     /// 도는 턴을 보낸 화면의 스트림과 그 화면 id (`card/closed` 를 그 화면에도 보낸다)
@@ -189,15 +190,38 @@ impl Live {
  *   (`/events`, 시작 이벤트 포함)로 이어 그린다. 찍어 둔 것이 없을 때만 전처럼 기다린다.
  * 변경 이유: 다른 화면(xita 데스크탑 등)에서 턴이 도는 대화를 xita 웹에서 열면 채팅이 비어 보였다 (소유자 2026-11-04).
  * 영향 범위: 턴이 도는 세션을 여는 화면 전부 (xita 웹·데스크탑·cli). 턴이 없으면 전과 같다. */
+/* 턴 도중 화면의 대화는 로그에서 (변경, 2026-12-19)
+ * 변경 전 정책: 턴 도중에는 찍어 둔 화면을 그대로 줬다. 그 안의 대화(transcript)는 턴 시작 직전까지라, 지금 도는 턴의
+ *   사용자 말·답·도구 결과가 빠졌다. 지켜보기는 붙은 뒤의 출력만 보내므로 긴 턴 도중 새로고침하면 그 턴 내역이 통째로 안 보였다.
+ * 변경 후 정책: 찍어 둔 화면의 transcript 를 그 세션 폴더 로그로 다시 만든 것으로 바꿔 준다(밑단 스레드에서 읽음).
+ *   로그를 읽지 못하면 전처럼 찍어 둔 화면 그대로다.
+ * 변경 이유: 전역 채팅에서 작업이 도는 중에 새로고침·다시 열면 이전 메시지가 안 보였다 (소유자 2026-12-19).
+ * 영향 범위: 턴 도중의 POST /v1/sessions·GET /view 응답의 transcript. 턴이 없으면 그대로. 화면은 받은 대화 뒤에
+ *   지켜보기 출력을 잇는다 (사용자 말 중복은 화면 쪽 watch/turn 처리에서 거른다). */
 async fn view_now(live: &Live) -> Value {
     if let Ok(r) = live.runner.try_lock() {
         return xita_harness::commands::view(&r);
     }
     let snap = live.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     match snap {
-        Some(v) => v,
+        Some((mut v, dir)) => {
+            let lines = tokio::task::spawn_blocking(move || xita_harness::commands::transcript_from_log(&dir))
+                .await
+                .ok()
+                .flatten();
+            if let Some(lines) = lines {
+                v["transcript"] = json!(lines);
+            }
+            v
+        }
         None => xita_harness::commands::view(&*live.runner.lock().await),
     }
+}
+
+/// 턴을 잡은 Runner 로 지금 화면과 세션 폴더를 찍어 둔다 (`view_now`)
+fn take_snapshot(live: &Live, r: &Runner) {
+    *live.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((xita_harness::commands::view(r), r.session.dir().to_path_buf()));
 }
 
 /// 지켜보는 화면이 늦게 읽어도 버틸 이벤트 수 (넘치면 그 화면은 턴이 끝난 뒤 다시 읽는다)
@@ -1119,6 +1143,13 @@ fn rekey_handoff(map: &LiveMap, live: &Arc<Live>, name: &str, v: &Value) {
         && let Some(to) = v["to"].as_str()
     {
         map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(to.to_string(), live.clone());
+        // 이후 기록은 새 세션 폴더에 쌓인다 — 턴 도중 열기·보기가 그 로그를 읽게 (`view_now`)
+        if let Some((_, dir)) = live.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
+            && let Some(next) = dir.parent().map(|p| p.join(to))
+            && next.is_dir()
+        {
+            *dir = next;
+        }
     }
 }
 
@@ -1170,8 +1201,7 @@ pub(crate) fn start_turn(
     origin: Option<String>,
     on_end: Option<Box<dyn FnOnce() + Send>>,
 ) -> (mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<TurnEnd>) {
-    *live.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(xita_harness::commands::view(&guard));
+    take_snapshot(&live, &guard);
     let cancel = Cancel::default();
     *live.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.clone());
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
@@ -1223,8 +1253,7 @@ pub(crate) fn start_turn(
             map.remove(from);
             map.insert(to.clone(), live.clone());
             drop(map);
-            *live.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(xita_harness::commands::view(&guard));
+            take_snapshot(&live, &guard);
         }
         let (name, mut v) = match res {
             Ok(out) => {
@@ -1261,8 +1290,7 @@ pub(crate) fn start_turn_worker(
     origin: Option<String>,
     on_end: Option<Box<dyn FnOnce() + Send>>,
 ) -> (mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<TurnEnd>) {
-    *live.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(xita_harness::commands::view(&guard));
+    take_snapshot(&live, &guard);
     let cancel = Cancel::default();
     *live.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.clone());
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
@@ -1484,8 +1512,7 @@ fn attach_with(
              * 변경 이유: 업데이트(데몬 재시작) 뒤 대화가 끊긴 것처럼 보이고 리로드해도 안 열림 (사용자 2026-12-04).
              * 영향 범위: 데몬 재시작 뒤 생존 워커에 재연결하는 경로만. 정상 턴·워커 없는 경로는 무영향.
              */
-            *live.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(xita_harness::commands::view(&guard));
+            take_snapshot(&live, &guard);
             let cancel = Cancel::default();
             *live.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.clone());
             /* 복구는 앞부분을 다시 방송하지 않는다 (변경, 2026-12-05)

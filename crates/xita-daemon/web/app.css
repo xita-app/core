@@ -727,6 +727,12 @@ textarea[data-plan-input] { width: 100%; box-sizing: border-box; display: block;
 .ap-note { display: block; width: calc(100% - 36px); margin: 2px 0 4px 36px; box-sizing: border-box; }
 .ap-err { margin-top: 8px; font-size: 12px; color: var(--red); user-select: text; }
 .ap-hint { margin-top: 8px; font-size: 12px; color: var(--text-2); }
+/* 질문 카드 아래: 키 안내 + 단추 (키보드 없는 폰에서도 확정·답하지 않기). 터치 기기는 키 안내를 숨긴다 */
+.q-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.q-foot .ap-hint { margin-top: 0; flex: 1 1 200px; }
+.q-acts { display: flex; gap: 6px; margin-left: auto; }
+.q-acts .btn[disabled] { opacity: .5; cursor: default; }
+@media (hover: none) { .q-foot .ap-hint { display: none; } }
 .ws-attach { display: flex; align-items: center; gap: 8px; padding: 8px 12px 0; overflow-x: auto; }
 /* 다음 말 제안 카드 — 입력창 바로 위. 누르면 입력창에만 채워진다 (CLI 와 같은 제안) */
 .ws-suggest { display: flex; align-items: center; gap: 4px; padding: 0 12px; margin-top: 4px; margin-bottom: 4px; width: 100%; max-width: 792px; margin-inline: auto; box-sizing: border-box; }

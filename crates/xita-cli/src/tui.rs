@@ -116,8 +116,8 @@ enum UiMsg {
     CommandDone(String, CommandResult),
     /// 질문 답을 보낸 결과 (닿았을 때 대화에 남길 줄, 닿았나 · 이미 끝난 질문이면 false)
     Answered(String, Result<bool, String>),
-    /// 데몬에서 이 세션에 이미 도는 턴이 있다 (그 사용자 말) — 화면이 쉬는 중이면 그 턴에 붙는다
-    Running(String),
+    /// 데몬에서 이 세션에 이미 도는 턴이 있다 (그 사용자 말, 턴 시작 서버 시각) — 화면이 쉬는 중이면 그 턴에 붙는다
+    Running(String, Option<u64>),
 }
 
 /// 선택기에서 고르면 할 일
@@ -1458,8 +1458,8 @@ async fn event_loop(
     {
         let (w, tx) = (runner.clone(), ui_tx.clone());
         tokio::spawn(async move {
-            w.watch_turns(move |input| {
-                let _ = tx.send(UiMsg::Running(input));
+            w.watch_turns(move |input, started| {
+                let _ = tx.send(UiMsg::Running(input, started));
             })
             .await;
         });
@@ -3198,9 +3198,22 @@ fn check_running(runner: &Arc<Backend>, tx: &mpsc::UnboundedSender<UiMsg>) {
     let tx = tx.clone();
     tokio::spawn(async move {
         if let Some(input) = runner.running_turn().await {
-            let _ = tx.send(UiMsg::Running(input));
+            let _ = tx.send(UiMsg::Running(input, None));
         }
     });
+}
+
+/* 붙은 턴의 사용자 말이 이미 그려졌나 (새, 2026-12-19)
+ * 변경 전 정책: 대화 끝 줄이 그 사용자 말이면 그려진 것으로 봤다.
+ * 변경 후 정책: 턴 도중 열면 데몬이 그 턴의 지금까지 기록(사용자 말·답·도구)을 준다. 턴 시작 시각(started, epoch ms)을 알면
+ *   그 뒤 시각의 사용자 줄이 있는지로, 모르면(열 때 확인·옛 데몬) 가장 최근 사용자 줄이 그 말인지로 가린다.
+ * 변경 이유: 긴 작업 도중 다시 열면 이전 대화가 안 보이던 것을 고치면서(데몬 view_now), 사용자 말이 끝에 한 번 더 붙지 않게.
+ * 영향 범위: 도는 턴에 붙을 때 사용자 말 한 줄. xita 웹·데스크탑의 watch/turn 처리와 같다. */
+fn turn_message_drawn(entries: &[Entry], input: &str, started: Option<u64>) -> bool {
+    match started {
+        Some(t) => entries.iter().any(|e| e.kind == Kind::User && e.at.is_some_and(|at| at >= t)),
+        None => entries.iter().rev().find(|e| e.kind == Kind::User).is_some_and(|e| e.text == input),
+    }
 }
 
 /* 이미 도는 턴에 붙기 (새, 2026-12-05)
@@ -3209,11 +3222,17 @@ fn check_running(runner: &Arc<Backend>, tx: &mpsc::UnboundedSender<UiMsg>) {
  *   Esc 는 보낸 턴처럼 그 턴을 멈춘다. 끝나면 저장된 대화로 다시 그린다. 이미 응답 중이면 무시한다.
  * 변경 이유: 사용자 2026-12-05 — 웹에서 답해 턴이 진행돼도 cli 는 /reload 해도 안 붙음.
  * 영향 범위: 데몬 세션을 연 TUI. 도는 턴이 없으면 아무 일도 없다. */
-fn join_running(app: &mut App, runner: &Arc<Backend>, tx: &mpsc::UnboundedSender<UiMsg>, input: String) {
+fn join_running(
+    app: &mut App,
+    runner: &Arc<Backend>,
+    tx: &mpsc::UnboundedSender<UiMsg>,
+    input: String,
+    started: Option<u64>,
+) {
     if app.busy.is_some() {
         return;
     }
-    if !app.entries.last().is_some_and(|e| e.kind == Kind::User && e.text == input) {
+    if !turn_message_drawn(&app.entries, &input, started) {
         app.push(Kind::User, input.clone());
     }
     app.push(Kind::Notice, tr!("↻ 도는 중인 턴에 붙었습니다", "↻ joined the turn that is running"));
@@ -3588,7 +3607,7 @@ async fn on_ui_msg(app: &mut App, msg: UiMsg, runner: &Arc<Backend>, tx: &mpsc::
             let stopped = !matches!(&res, Ok(s) if s.reason != "Cancelled");
             after_turn(app, runner, tx, stopped);
         }
-        UiMsg::Running(input) => join_running(app, runner, tx, input),
+        UiMsg::Running(input, started) => join_running(app, runner, tx, input, started),
         UiMsg::Answered(line, res) => match res {
             Ok(true) => app.push(Kind::Notice, line),
             Ok(false) => app.push(Kind::Notice, stale_answer_line()),
@@ -5552,6 +5571,27 @@ mod tests {
         load_transcript(&mut app, &[mk("← read_file Ok · 10자"), mk("← shell Ok · 5자")]);
         assert_eq!(app.entries.len(), 1, "결과 줄들이 한 묶음으로");
         assert_eq!(app.entries[0].text, "1건 탐색함 · 명령 1개 실행함", "결과만 있으면 결과 수로 센다");
+    }
+
+    #[test]
+    fn running_turn_message_is_not_drawn_twice() {
+        let at = |kind: Kind, text: &str, at: u64| {
+            let mut e = Entry::new(kind, text.to_string());
+            e.at = Some(at);
+            e
+        };
+        // 턴 도중 열어 그 턴 기록(사용자 말 뒤 답·도구)을 받은 화면
+        let log = vec![
+            at(Kind::User, "계속", 100),
+            at(Kind::Assistant, "답", 150),
+            at(Kind::User, "계속", 300),
+            at(Kind::Tool, "← shell Ok", 320),
+        ];
+        assert!(turn_message_drawn(&log, "계속", Some(290)), "턴 시작 뒤 시각의 사용자 줄이 있으면 그려진 것");
+        assert!(turn_message_drawn(&log, "계속", None), "시각을 모르면 가장 최근 사용자 줄로 본다");
+        // 쉬는 중 다른 화면이 같은 말로 새 턴을 시작 — 기록에는 아직 없다
+        assert!(!turn_message_drawn(&log, "계속", Some(400)), "지난 턴의 같은 말은 이 턴 것이 아니다");
+        assert!(!turn_message_drawn(&log, "다른 말", None));
     }
 
     fn kids(items: &[(&str, Kind, Option<&str>)]) -> Vec<Entry> {

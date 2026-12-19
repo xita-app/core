@@ -3979,10 +3979,26 @@ class Workspace {
     const mark = () => { this.userScrollAt = performance.now() }
     for (const name of ['wheel', 'touchmove', 'touchend', 'keydown', 'pointerdown']) this.log.addEventListener(name, mark, { passive: true })
     this.log.addEventListener('pointermove', (e) => { if (e.buttons) mark() }, { passive: true })
+    /* 따라가기 끄기는 '사람이 위로 올렸는가'로 (변경, 2026-12-20)
+     * 변경 전 정책: 사람 입력 뒤 500ms 안의 스크롤이면 바닥 여부로 따라가기를 정하되, 코드가 내린 스크롤(toBottom) 뒤 150ms 안이면
+     *   사람 스크롤로 보지 않았다. 작업 중엔 답·추론·서브에이전트 진행이 쉬지 않고 와 toBottom 이 매 프레임 그 시각을 새로 써서,
+     *   사람이 올린 스크롤까지 늘 코드 스크롤로 오인됐다 — 따라가기가 꺼지지 않고 바로 바닥으로 끌려 내려갔다.
+     * 변경 후 정책: 사람 입력 뒤 500ms 안의 스크롤에서 바닥(48px 안)이면 켜고, 아니면 끈다 — 코드가 막 내린 스크롤(150ms 안)이라도
+     *   위로 올라갔으면(scrollTop 감소) 사람 스크롤로 보고 끈다. 코드가 내리는 스크롤은 위로 가지 않으므로 오인이 없다.
+     *   사람 입력 직후엔 새 글이 와도 내리지 않는다(followDown).
+     * 변경 이유: 작업 중 스크롤이 맨 아래에 고정돼 위 내역을 볼 수 없음 (소유자 2026-12-20).
+     * 영향 범위: xita 웹 채팅 대화 영역의 따라가기 켜고 끄기. 따라가기가 켜져 있을 때 새 글에 내려가는 동작은 그대로. */
+    this.lastTop = 0
     this.log.addEventListener('scroll', () => {
-      // 우리가 낸 스크롤(toBottom)은 사람 스크롤로 보지 않는다 — 따라가기를 꺼뜨리지 않게 (2026-12-03)
-      const auto = performance.now() - (this.autoScrollAt || 0) < 150
-      if (!auto && performance.now() - this.userScrollAt < 500) this.follow = this.atBottom()
+      const top = this.log.scrollTop
+      const up = top < this.lastTop - 1
+      this.lastTop = top
+      if (performance.now() - this.userScrollAt < 500) {
+        // 코드가 막 내린 스크롤(150ms 안)이면 위로 올라간 때만 사람 스크롤로 본다
+        const auto = performance.now() - (this.autoScrollAt || 0) < 150
+        if (this.atBottom()) this.follow = true
+        else if (up || !auto) { this.follow = false; if (this.bottomFrame) { cancelAnimationFrame(this.bottomFrame); this.bottomFrame = 0 } }
+      }
       this.jump.hidden = this.follow
       this.hideQuote()
     }, { passive: true })
@@ -4474,11 +4490,31 @@ class Workspace {
   /** 다시 붙은 뒤: 응답 중이 아니면 대화를 다시 읽어 맞춘다 */
   async reload() {
     if (!this.sid) return
+    // 끝을 놓친 지켜보던 턴 — 데몬에서 끝났으면 끝 처리(대기열 포함)를 한다 (endWatched 주석)
+    if (this.watching && await this.idleAfterGrace() && this.watching) { this.endWatched(); return }
     if (!this.busy) {
       const r = await get(`/v1/sessions/${enc(this.sid)}/view`)
       await this.apply(r, 'sync')
+      await this.drainIfIdle()
     }
     await this.refreshSessions().catch(() => {})
+  }
+
+  /** 쉬는 중인데 대기열이 남았으면 — 데몬에서도 도는 턴이 없을 때만 — 이어서 보낸다 (endWatched 주석).
+   *  탭 복귀가 데몬이 내려가 있던 사이에 일어나 확인을 못 했어도, 다시 붙을 때(reload) 여기서 보낸다 */
+  async drainIfIdle() {
+    if (this.busy || this.watching || !(this.queued.length || this.steering.length)) return
+    if (await this.idleAfterGrace() && !this.busy && !this.watching) await this.afterTurn()
+  }
+
+  /** 데몬에서 이 대화에 도는 턴이 없나 — 2초 기다려 그사이 도는 턴 머리(watch/turn)가 오지 않았고 데몬도 쉬고 있을 때만 true.
+   *  데몬이 막 다시 떠 살아 있는 워커에 아직 붙기 전(busy 가 잠깐 false)을 끝난 턴으로 오인하지 않게 한다 */
+  async idleAfterGrace() {
+    const t = performance.now()
+    await new Promise((r) => setTimeout(r, 2000))
+    if ((this.turnHeadAt || 0) > t) return false
+    const s = await get(`/v1/sessions/${enc(this.sid)}`).catch(() => null)
+    return !!s && !s.busy && (this.turnHeadAt || 0) <= t
   }
 
   /** 끊김 안내 줄을 지운다 — 대화를 다시 맞추면(apply) 부른다 (stream catch 주석, 2026-12-03) */
@@ -4503,6 +4539,8 @@ class Workspace {
     if (!this.busy) {
       const r = await get(`/v1/sessions/${enc(this.sid)}/view`).catch(() => null)
       if (r) await this.apply(r, 'sync')
+      // 비운 사이 턴이 끝났는데 대기열이 남았으면 이어서 보낸다 — 아직 돌면 지켜보기가 끝에 보낸다 (endWatched 주석)
+      await this.drainIfIdle()
     }
     await this.refreshSessions().catch(() => {})
     this.refreshOwner()
@@ -4516,6 +4554,8 @@ class Workspace {
     // 이벤트를 놓쳤다 — 따라가던 턴은 끝날 때 대화를 다시 읽고, 쉬는 중이면 지금 다시 읽는다 (감사 W2, 2026-12-05)
     if (name === 'watch/lagged') { if (!this.watching && !this.busy) guard(() => this.reload()); return }
     if (name === 'watch/turn') {
+      // 도는 턴 머리를 받은 시각 — 끝을 놓쳤는지 볼 때 아직 도는 턴으로 가린다 (idleAfterGrace)
+      this.turnHeadAt = performance.now()
       // 다시 붙을 때 도는 턴의 시작을 또 받는다 — 서버 시작 시각 t 가 있으면 그때부터 시계를 돌린다 (newTurn 주석, 2026-11-16)
       if (this.watching || this.busy) return
       this.watching = true
@@ -4540,6 +4580,20 @@ class Workspace {
     if (name === 'steered' && !this.steering.includes(v.text)) this.add('user', v.text || '')
     this.handle(name, data)
     if (name !== 'summary' && name !== 'error') return
+    this.endWatched()
+  }
+
+  /* 지켜보던 턴 끝 처리 (함수로 뺌, 2026-12-20)
+   * 변경 전 정책: 끝 처리(응답 중 풀기·대화 다시 읽기·대기열 보내기)는 지켜보기가 summary·error 를 받을 때만 했다.
+   *   폰 화면이 꺼지거나 탭을 바꾸는 사이 턴이 끝나 그 이벤트를 놓치면, 다시 붙어도(reload) 응답 중이라 건너뛰고
+   *   탭 복귀(resync)는 응답 중 표시만 풀어, 쌓아 둔 대기열이 보내지지 않고 남았다.
+   * 변경 후 정책: 같은 끝 처리를 endWatched 로 두고, 끊겼다 다시 붙을 때(reload) 데몬에서 턴이 이미 끝났으면 부른다.
+   *   탭이 돌아올 때·다시 붙을 때 쉬는 중인데 대기열이 남았으면 이어서 보낸다(drainIfIdle). 끝 판정은 2초 유예 뒤 —
+   *   그사이 도는 턴 머리(watch/turn)가 오면 아직 도는 것으로 본다(데몬이 막 다시 떠 워커에 붙기 전 오인 방지, idleAfterGrace).
+   *   xita 데스크탑 ChatSession.reload 와 같은 규칙.
+   * 변경 이유: 웹에서 보내 둔 대기열이 작업이 끝나도 처리되지 않고 남음 (소유자 2026-12-20).
+   * 영향 범위: xita 웹 채팅의 지켜보던 턴 끝 처리. 이벤트를 받은 경우는 전과 같다. */
+  endWatched() {
     this.watching = false
     this.adoptOwn = false
     this.approvals = []
@@ -4719,7 +4773,7 @@ class Workspace {
       const keep = this.follow
       for (const l of lines.slice(lines[j].kind === 'user' ? j : at)) this.addLine(l)
       if (!this.busy) this.endBox()
-      if (keep) this.toBottom()
+      if (keep) this.followDown()
       return
     }
     const top = this.follow ? null : this.log.scrollTop
@@ -4839,6 +4893,23 @@ class Workspace {
   atBottom() { return this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight <= 48 }
   /** 새 글이 오면 내려갈지 — 따라가기 상태 (생성자 주석) */
   near() { return this.follow }
+  /* 새 글이 와서 내려갈 때 (새, 2026-12-20)
+   * 변경 전 정책: 따라가기가 켜져 있으면 새 글마다 toBottom 으로 내렸다. 사람이 막 올린 스크롤의 scroll 이벤트가 오기 전에
+   *   다음 글이 오면 올린 자리가 먼저 덮여, 작업 중엔 위로 올려 읽을 수 없었다.
+   * 변경 후 정책: 사람 입력 뒤 400ms 안이고 바닥이 아니면 내리지 않고 따라가기를 끈다(↓ 단추가 보인다). 아니면 전처럼 내린다.
+   *   보내기·↓ 단추·대화 열기 같은 명시적 이동은 toBottom 을 그대로 쓴다.
+   * 변경 이유: 작업 중 스크롤이 맨 아래에 고정돼 위 내역을 볼 수 없음 (소유자 2026-12-20).
+   * 영향 범위: xita 웹 채팅에서 새 글·도구 줄·과정 상자가 붙을 때의 자동 이동. */
+  followDown() {
+    if (!this.follow) return
+    if (performance.now() - this.userScrollAt < 400 && !this.atBottom()) {
+      this.follow = false
+      if (this.jump) this.jump.hidden = false
+      return
+    }
+    this.toBottom()
+  }
+
   /** 맨 아래로 가고 따라가기를 켠다 */
   /* 맨 아래 이동 강화 (변경, 2026-12-03 / 2026-12-04 보강)
    * 변경 전 정책: scrollTop=scrollHeight 를 한 번만 썼다. 뒤늦게 높이가 바뀌면(그림·iframe 로드, content-visibility 렌더,
@@ -4851,6 +4922,7 @@ class Workspace {
   toBottom() {
     this.follow = true
     this.autoScrollAt = performance.now()
+    const started = this.autoScrollAt
     const down = () => {
       const last = this.log.lastElementChild
       if (last?.scrollIntoView) last.scrollIntoView({ block: 'end', inline: 'nearest' })
@@ -4862,7 +4934,8 @@ class Workspace {
     let n = 0
     const again = () => {
       this.bottomFrame = 0
-      if (!this.follow) return
+      // 내리기 시작한 뒤 사람이 스크롤했으면 다시 내리지 않는다 (followDown 주석)
+      if (!this.follow || this.userScrollAt > started) return
       this.autoScrollAt = performance.now()
       down()
       if (++n < 5) this.bottomFrame = requestAnimationFrame(again)
@@ -5095,7 +5168,7 @@ class Workspace {
       this.renderMap()
       this.markTyping()
       this.el.querySelector('.ws-placeholder').hidden = true
-      if (stick) this.toBottom()
+      if (stick) this.followDown()
     }
     return it
   }
@@ -5196,7 +5269,7 @@ class Workspace {
     }
     this.boxHead(b)
     if (last?.kind === 'assistant' && !error && !b.el.dataset.touched) b.el.open = false
-    if (this.follow && !this.bulk) this.toBottom()
+    if (this.follow && !this.bulk) this.followDown()
   }
 
   /** 구간의 변경 파일 — 접힌 "파일 N개 변경 · +A −D", 펼치면 경로마다 (누르면 탐색기에서 연다) */
@@ -5266,7 +5339,7 @@ class Workspace {
       last.lines.push(line)
       if (last.at == null && at != null) last.at = at
       this.paint(last)
-      if (stick && !this.bulk) this.toBottom()
+      if (stick && !this.bulk) this.followDown()
       return last
     }
     this.finishText()
@@ -5281,7 +5354,7 @@ class Workspace {
       this.renderMap()
       this.markTyping()
       this.el.querySelector('.ws-placeholder').hidden = true
-      if (stick) this.toBottom()
+      if (stick) this.followDown()
     }
     return it
   }
@@ -5298,7 +5371,7 @@ class Workspace {
       const stick = this.follow
       this.paint(last)
       this.markTyping()
-      if (stick) this.toBottom()
+      if (stick) this.followDown()
     })
   }
 
@@ -5330,7 +5403,8 @@ class Workspace {
       this.tick()
       this.ticker = setInterval(() => this.tick(), 1000)
       // 새 턴이 시작하면 따라가기 상태와 무관하게 맨 아래로 — 보낸 말과 작업중이 바로 보이게 (2026-12-03)
-      this.toBottom()
+      // 이미 응답 중에 다시 부를 때(진행 줄을 다시 그림)는 내리지 않는다 — 올려 읽던 자리를 두게 (2026-12-20)
+      if (!was) this.toBottom()
     }
     chatTitle.set(this, on ? (this.approvals.length ? 'approval' : 'busy') : was && document.hidden ? 'done' : null)
     this.renderHead()

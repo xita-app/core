@@ -466,6 +466,8 @@ main.full { max-width: none; padding: 0; height: 100vh; height: 100dvh; overflow
 .ws-jump[hidden] { display: none; }
 /* 대화 칼럼 (변경, 2026-11-13) — 최대 760 폭 가운데 (앱 ChatLayout 과 같다). 좁으면 좌우 20 */
 .ws-log { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 18px max(20px, calc((100% - 760px) / 2)) 12px; display: flex; flex-direction: column; gap: 14px; }
+/* 올려 읽는 중엔 보던 자리 고정 — 위의 지난 줄이 실제 높이로 그려지며 아래로 밀리는 것을 브라우저가 보정한다 (stopFollow) */
+.ws-log.reading { overflow-anchor: auto; }
 .ws-placeholder { margin: 40px auto 0; text-align: center; max-width: 520px; }
 /* 기획 위저드 (정리, 2026-11-16) — 대화·기획서 보기
  * 내 말은 채팅과 같은 .msg.user 말풍선, AI 질문은 줄바꿈 그대로(.msg.assistant 의 white-space:normal 을 덮어쓴다).

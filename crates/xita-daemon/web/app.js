@@ -3979,6 +3979,9 @@ class Workspace {
     const mark = () => { this.userScrollAt = performance.now() }
     for (const name of ['wheel', 'touchmove', 'touchend', 'keydown', 'pointerdown']) this.log.addEventListener(name, mark, { passive: true })
     this.log.addEventListener('pointermove', (e) => { if (e.buttons) mark() }, { passive: true })
+    // 손가락이 닿아 있는 동안은 자동으로 내리지 않는다 (followDown 주석, 2026-12-20)
+    this.log.addEventListener('touchstart', () => { this.touching = true; mark() }, { passive: true })
+    for (const name of ['touchend', 'touchcancel']) this.log.addEventListener(name, () => { this.touching = false; mark() }, { passive: true })
     /* 따라가기 끄기는 '사람이 위로 올렸는가'로 (변경, 2026-12-20)
      * 변경 전 정책: 사람 입력 뒤 500ms 안의 스크롤이면 바닥 여부로 따라가기를 정하되, 코드가 내린 스크롤(toBottom) 뒤 150ms 안이면
      *   사람 스크롤로 보지 않았다. 작업 중엔 답·추론·서브에이전트 진행이 쉬지 않고 와 toBottom 이 매 프레임 그 시각을 새로 써서,
@@ -3993,11 +3996,11 @@ class Workspace {
       const top = this.log.scrollTop
       const up = top < this.lastTop - 1
       this.lastTop = top
-      if (performance.now() - this.userScrollAt < 500) {
+      if (this.touching || performance.now() - this.userScrollAt < 500) {
         // 코드가 막 내린 스크롤(150ms 안)이면 위로 올라간 때만 사람 스크롤로 본다
         const auto = performance.now() - (this.autoScrollAt || 0) < 150
-        if (this.atBottom()) this.follow = true
-        else if (up || !auto) { this.follow = false; if (this.bottomFrame) { cancelAnimationFrame(this.bottomFrame); this.bottomFrame = 0 } }
+        if (this.atBottom()) { this.follow = true; this.log.classList.remove('reading') }
+        else if (up || !auto) { this.stopFollow(); if (this.bottomFrame) { cancelAnimationFrame(this.bottomFrame); this.bottomFrame = 0 } }
       }
       this.jump.hidden = this.follow
       this.hideQuote()
@@ -4137,7 +4140,7 @@ class Workspace {
       if (mk) {
         const it = this.items[Number(mk.dataset.map)]
         if (it?.box && !it.box.el.open) it.box.el.open = true
-        this.follow = false
+        this.stopFollow()
         if (it?.node) this.log.scrollTo({ top: it.node.offsetTop - 56, behavior: 'smooth' })
       }
     })
@@ -4899,15 +4902,28 @@ class Workspace {
    * 변경 후 정책: 사람 입력 뒤 400ms 안이고 바닥이 아니면 내리지 않고 따라가기를 끈다(↓ 단추가 보인다). 아니면 전처럼 내린다.
    *   보내기·↓ 단추·대화 열기 같은 명시적 이동은 toBottom 을 그대로 쓴다.
    * 변경 이유: 작업 중 스크롤이 맨 아래에 고정돼 위 내역을 볼 수 없음 (소유자 2026-12-20).
-   * 영향 범위: xita 웹 채팅에서 새 글·도구 줄·과정 상자가 붙을 때의 자동 이동. */
+   * 영향 범위: xita 웹 채팅에서 새 글·도구 줄·과정 상자가 붙을 때의 자동 이동.
+   * 2026-12-20 보강: 손가락이 닿아 있거나(touching) 사람 입력 뒤 400ms 안이면 바닥 근처여도 내리지 않는다 — 폰에서 끌어 올리기
+   *   시작한 직후(아직 바닥 48px 안)에 다음 글이 와 바닥으로 되돌리면 손가락 스크롤이 끊겨 몇 번씩 다시 밀어야 했다. */
   followDown() {
     if (!this.follow) return
-    if (performance.now() - this.userScrollAt < 400 && !this.atBottom()) {
-      this.follow = false
-      if (this.jump) this.jump.hidden = false
+    if (this.touching || performance.now() - this.userScrollAt < 400) {
+      if (!this.atBottom()) this.stopFollow()
       return
     }
     this.toBottom()
+  }
+
+  /* 읽는 중 (새, 2026-12-20)
+   * 변경 전 정책: 대화 칸은 늘 보던 자리 고정(overflow-anchor)을 껐다(맨 아래 이동과 간섭하지 않게). 긴 대화(80줄 넘음)에서 위로
+   *   올라가면 어림 높이(120px)로 두었던 지난 줄이 실제 높이로 그려지며 아래 내용이 밀려, 올리는 중에 아래로 끌려가는 느낌이었다.
+   * 변경 후 정책: 따라가기를 끄면(.reading) 보던 자리 고정을 켜 그 밀림을 브라우저가 보정하게 한다. 맨 아래로 가면 다시 끈다.
+   * 변경 이유: 위로 올리려 해도 계속 밑으로 스크롤되려는 것처럼 막힘 (소유자 2026-12-20).
+   * 영향 범위: xita 웹 채팅 대화 칸의 스크롤 고정 CSS 하나. 보던 자리 고정을 지원하지 않는 브라우저(Safari)는 전과 같다. */
+  stopFollow() {
+    this.follow = false
+    this.log.classList.add('reading')
+    if (this.jump) this.jump.hidden = false
   }
 
   /** 맨 아래로 가고 따라가기를 켠다 */
@@ -4919,16 +4935,21 @@ class Workspace {
    *   리스너가 사람 스크롤로 오해하지 않게 한다. CSS overflow-anchor:none 으로 앵커링 간섭도 없앴다.
    * 변경 이유: 채팅 전송 후 작업중이 떠도 스크롤이 맨 아래로 안 내려감 (소유자 2026-12-03, 반복 제보). 긴 대화에서 간헐적 처짐 보강.
    * 영향 범위: xita 웹 채팅의 맨 아래 이동만. 사람이 올려 읽는 동작(따라가기 끄기)은 그대로다. */
+  /* 대화 칸만 내린다 (변경, 2026-12-20)
+   * 변경 전 정책: 마지막 요소에 scrollIntoView 를 쓴 뒤 scrollTop 을 최대로 맞췄다. scrollIntoView 는 대화 칸뿐 아니라 위의 모든
+   *   스크롤 가능한 상자와 페이지(키보드가 뜬 폰의 화면 위치)까지 움직여, 작업 중 새 글이 올 때마다 브라우저가 입력창이 보이게
+   *   올려 둔 자리를 되돌렸다 — 소프트 키보드가 입력창 아래를 덮었다.
+   * 변경 후 정책: 대화 칸의 scrollTop 만 최대로 맞춘다. 늦게 바뀌는 높이(content-visibility 렌더·그림)는 전처럼 5프레임 다시 맞춘다.
+   *   읽는 중 표시(.reading, 보던 자리 고정)는 푼다.
+   * 변경 이유: 폰 웹에서 작업 중 갑자기 키보드가 입력창 하단을 덮음 (소유자 2026-12-20).
+   * 영향 범위: xita 웹 채팅의 맨 아래 이동이 대화 칸 밖(페이지·다른 상자)을 움직이지 않는다. 대화 칸 안 결과는 같다. */
   toBottom() {
     this.follow = true
     this.autoScrollAt = performance.now()
     const started = this.autoScrollAt
-    const down = () => {
-      const last = this.log.lastElementChild
-      if (last?.scrollIntoView) last.scrollIntoView({ block: 'end', inline: 'nearest' })
-      this.log.scrollTop = this.log.scrollHeight
-    }
+    const down = () => { this.log.scrollTop = this.log.scrollHeight }
     down()
+    this.log.classList.remove('reading')
     if (this.jump) this.jump.hidden = true
     if (this.bottomFrame) cancelAnimationFrame(this.bottomFrame)
     let n = 0

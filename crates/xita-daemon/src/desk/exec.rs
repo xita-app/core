@@ -254,8 +254,8 @@ fn impact_label(impact: &str) -> &str {
     }
 }
 
-/// 프롬프트 공통 부분: 제품·저장소·종류·영향·근거·할 일
-fn facts(product: Option<&str>, name: Option<&str>, repo: Option<&str>, item: &Value) -> String {
+/// 프롬프트 공통 부분: 보고함 카드 ID·제품·저장소·종류·영향·근거·할 일
+fn facts(id: Option<&str>, product: Option<&str>, name: Option<&str>, repo: Option<&str>, item: &Value) -> String {
     let s = |k: &str| item[k].as_str().unwrap_or_default().trim().to_string();
     let product = match (product, name) {
         (Some(p), Some(n)) => format!("{n} ({p})"),
@@ -264,8 +264,13 @@ fn facts(product: Option<&str>, name: Option<&str>, repo: Option<&str>, item: &V
     };
     let repo = repo.map_or_else(|| "없음 (XITA workspace 에서 일함)".to_string(), str::to_string);
     let or_none = |v: String| if v.is_empty() { "(없음)".to_string() } else { v };
+    let card_id = id
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .or_else(|| item["id"].as_str().map(str::trim).filter(|x| !x.is_empty()));
+    let id_line = card_id.map(|i| format!("- 보고함 카드 ID: {i}\n")).unwrap_or_default();
     format!(
-        "- 제품: {product}\n- 저장소: {repo}\n- 종류: {} · 영향: {}\n- 근거(why): {}\n- 제안한 할 일(action): {}",
+        "{id_line}- 제품: {product}\n- 저장소: {repo}\n- 종류: {} · 영향: {}\n- 근거(why): {}\n- 제안한 할 일(action): {}",
         kind_label(&s("kind")),
         impact_label(&s("impact")),
         or_none(s("why")),
@@ -273,18 +278,38 @@ fn facts(product: Option<&str>, name: Option<&str>, repo: Option<&str>, item: &V
     )
 }
 
+/* 논의 프롬프트 보고함 연동 (변경, 2026-12-20)
+ * 변경 전 정책: 논의 첫 턴 프롬프트에 보고함 카드 ID 와 정리 도구가 없었고, 사용자 의견(message)이 있어도
+ *   늘 "아직 아무것도 바꾸지 마세요."가 붙어 즉시 실행·정리 지시와 충돌했다.
+ * 변경 후 정책: 보고함 카드 ID 를 싣고 `xita_desk_act` 로 카드 상태(완료·기각·할 일·보류·즉시 처리)를
+ *   함께 정리하도록 안내한다. 사용자 의견·지시가 함께 온 경우에는 "아직 아무것도 바꾸지 마세요." 를 빼고
+ *   지시에 따라 바로 처리·정리할 수 있게 한다.
+ * 변경 이유: 보고함 카드 논의 채팅에서 지시한 내용을 바로 처리하고 보고함 카드까지 한 번에 닫게 (소유자 2026-12-20).
+ * 영향 범위: 보고함 '대화로 묻기' 첫 턴 프롬프트. */
 /// 논의 첫 턴. 첫 줄이 세션 제목이 된다
-pub fn discuss_prompt(product: Option<&str>, name: Option<&str>, repo: Option<&str>, item: &Value) -> String {
+pub fn discuss_prompt(
+    id: Option<&str>,
+    product: Option<&str>,
+    name: Option<&str>,
+    repo: Option<&str>,
+    item: &Value,
+    has_message: bool,
+) -> String {
     let title = item["title"].as_str().unwrap_or_default().trim();
-    format!(
-        "제안 논의: {title}\n\n{}\n\n사용자와 이 제안을 논의합니다. 먼저 코드·데이터에서 근거를 확인해 이 제안이 맞는지, 하면 무엇을 어떻게 할지, \
-         비용·위험, 추천(할지 말지)을 짧게 정리하세요. 아직 아무것도 바꾸지 마세요.",
-        facts(product, name, repo, item)
-    )
+    let guide = if has_message {
+        "사용자와 이 제안을 논의합니다. 아래 사용자 의견·지시를 우선해 따르세요. \
+         바로 처리·완료·기각·할 일 전환·보류·즉시 처리를 지시했으면 필요한 작업을 마친 뒤 `xita_desk_act` 로 이 보고함 카드도 함께 정리하세요."
+    } else {
+        "사용자와 이 제안을 논의합니다. 먼저 코드·데이터에서 근거를 확인해 이 제안이 맞는지, 하면 무엇을 어떻게 할지, \
+         비용·위험, 추천(할지 말지)을 짧게 정리하세요. 아직 아무것도 바꾸지 마세요. \
+         이후 대화에서 사용자가 바로 처리·완료·기각·할 일 전환·보류·즉시 처리를 지시하면 필요한 작업을 마친 뒤 `xita_desk_act` 로 이 보고함 카드도 함께 정리하세요."
+    };
+    format!("제안 논의: {title}\n\n{}\n\n{guide}", facts(id, product, name, repo, item))
 }
 
 /// 즉시 처리 턴. 첫 줄이 세션 제목이 된다. 논의 세션을 이으면 그 내용을 반영하라는 줄을 더한다
 pub fn process_prompt(
+    id: Option<&str>,
     product: Option<&str>,
     name: Option<&str>,
     repo: Option<&str>,
@@ -298,7 +323,7 @@ pub fn process_prompt(
          필요한 조사·수정·테스트를 끝까지 하고 로컬 커밋까지 해도 됩니다. \
          푸시·배포·스토어 업로드·DB 변경·메시지 전송처럼 바깥에 영향을 주는 일은 하지 말고 남은 일에 적으세요. \
          끝나면 이 형식으로 보고:\n## 결과 (한 줄)\n## 한 일\n## 바뀐 파일\n## 검증\n## 남은 일 (사용자 결정 필요)",
-        facts(product, name, repo, item)
+        facts(id, product, name, repo, item)
     )
 }
 
@@ -325,11 +350,12 @@ pub fn open_session(st: &Shared, item: &Value) -> Result<(String, Arc<Live>), St
  * 변경 후 정책: 소유자가 적어 보낸 의견·지시(message)가 있으면 첫 턴 끝에 '사용자 의견·지시'로 붙여 그 뜻을 따른다.
  * 변경 이유: 그냥 확인만 시킬지, 이미 처리된 걸 정리하라고 할지 소유자가 정해서 넘겨야 한다 (소유자 2026-11-27).
  * 영향 범위: 논의 첫 턴 프롬프트. message 가 없으면 종전과 같다. */
-pub fn start_discussion(st: &Shared, sid: String, live: Arc<Live>, item: &Value, message: Option<&str>) {
+pub fn start_discussion(st: &Shared, sid: String, live: Arc<Live>, id: &str, item: &Value, message: Option<&str>) {
     let c = context(st, item);
     let (product, name, repo) = prompt_parts(&c);
-    let mut input = discuss_prompt(product, name, repo.as_deref(), item);
-    if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+    let msg = message.map(str::trim).filter(|m| !m.is_empty());
+    let mut input = discuss_prompt(Some(id), product, name, repo.as_deref(), item, msg.is_some());
+    if let Some(m) = msg {
         input.push_str(&format!("\n\n## 사용자 의견·지시\n{m}\n위 의견을 우선해 따르세요."));
     }
     hold(&live);
@@ -397,7 +423,7 @@ async fn process(st: Shared, id: String, e: Entry, cancel: Cancel) -> Outcome {
     };
     attach_session(&root, &id, &sid);
     let (product, name, repo) = prompt_parts(&c);
-    let input = process_prompt(product, name, repo.as_deref(), &e.item, continued);
+    let input = process_prompt(Some(&id), product, name, repo.as_deref(), &e.item, continued);
     hold(&live);
     let end = hands_off_turn(&st, &live, input, &cancel).await;
     release(&live);
@@ -460,14 +486,18 @@ mod tests {
     #[test]
     fn prompts_start_with_the_session_title() {
         let item = serde_json::json!({"title": "광고 위치 바꾸기", "kind": "revenue", "impact": "high", "why": "eCPM 하락", "action": "배너를 하단으로"});
-        let d = discuss_prompt(Some("app"), Some("앱"), Some("/r/app"), &item);
+        let d = discuss_prompt(Some("adv1"), Some("app"), Some("앱"), Some("/r/app"), &item, false);
         assert_eq!(d.lines().next(), Some("제안 논의: 광고 위치 바꾸기"));
+        assert!(d.contains("보고함 카드 ID: adv1") && d.contains("xita_desk_act"));
         assert!(d.contains("앱 (app)") && d.contains("/r/app") && d.contains("수익 개선") && d.contains("높음"));
         assert!(d.contains("eCPM 하락") && d.contains("배너를 하단으로") && d.contains("아직 아무것도 바꾸지 마세요"));
-        let p = process_prompt(None, None, None, &item, false);
+        let d_msg = discuss_prompt(Some("adv1"), Some("app"), Some("앱"), Some("/r/app"), &item, true);
+        assert!(!d_msg.contains("아직 아무것도 바꾸지 마세요"));
+        assert!(d_msg.contains("xita_desk_act"));
+        let p = process_prompt(Some("adv1"), None, None, None, &item, false);
         assert_eq!(p.lines().next(), Some("제안 처리: 광고 위치 바꾸기"));
         assert!(p.contains("없음 (포트폴리오 전체)") && p.contains("## 남은 일 (사용자 결정 필요)"));
         assert!(!p.contains("위 논의 내용을 반영해"));
-        assert!(process_prompt(None, None, None, &item, true).contains("위 논의 내용을 반영해"));
+        assert!(process_prompt(Some("adv1"), None, None, None, &item, true).contains("위 논의 내용을 반영해"));
     }
 }

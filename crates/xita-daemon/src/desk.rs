@@ -15,177 +15,41 @@
 
 mod exec;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::extract::{Path as UrlPath, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use xita_domain::Workspace;
+pub use xita_domain::desk::{
+    Desk, Entry, Fail, STOPPED_TEXT, Step, apply, card, find_in_report, later_until, make_todo, record_key,
+    set_dismissed,
+};
 
 use crate::Shared;
-use crate::portfolio::{advice, autopilot, dates};
+use crate::portfolio::{autopilot, dates};
 
-/// 데몬이 다시 떠 멈춘 처리의 보고 문구
-pub const RESTART_TEXT: &str = "xitad 가 다시 시작돼 처리가 멈췄습니다. 다시 처리하거나 대화에서 이어 가세요.";
-/// 사용자가 멈춘 처리의 보고 문구
-pub const STOPPED_TEXT: &str = "사용자가 멈춤";
-/// 삭제 이유
-const REASONS: &[&str] = &["unneeded", "already", "wrong"];
-/// 보고에 보일 자동 정리 기록: 최근 며칠·최대 몇 개
-const RECORD_DAYS: u64 = 14;
-const RECORD_MAX: usize = 60;
-/// 지난 결정 최대 수
-const PAST_MAX: usize = 50;
-/// 분석에 넘길 지운 제안 최대 수
-const DECLINED_MAX: usize = 40;
-/// '나중에' 기본 기한 (일)
-const LATER_DAYS: i64 = 7;
-/// 확인 표시를 들고 있는 날수 (보이는 기록은 14일 안이라 넉넉히)
-const ACK_KEEP_DAYS: u64 = 30;
-
-// ---- 저장 (`monitor/desk.json`) ----------------------------------------------------
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Desk {
-    /// 조언 id → 결정
-    pub advice: BTreeMap<String, Entry>,
-    /// 확인한 자동 정리 기록 열쇠 → 확인 시각
-    pub acked: BTreeMap<String, String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Entry {
-    /// discussing | queued | processing | reported | done | todo | later | deleted
-    pub status: String,
-    /// 첫 동작 때 보고서에서 떠 둔 조언 (다음 분석으로 보고서가 바뀌어도 남는다)
-    pub item: Value,
-    pub session: Option<String>,
-    /// 삭제 이유: unneeded | already | wrong
-    pub reason: Option<String>,
-    pub note: String,
-    /// '나중에' 기한 (YYYY-MM-DD)
-    pub until: Option<String>,
-    /// 할 일(change) 또는 메모(workbench) id
-    pub change: Option<String>,
-    pub report: Option<Report>,
-    pub created: String,
-    pub updated: String,
-    pub history: Vec<Hist>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Report {
-    pub at: String,
-    /// 마지막 어시스턴트 답 전문 (markdown)
-    pub text: String,
-    pub ok: bool,
-    pub session: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Hist {
-    pub at: String,
-    pub status: String,
-    /// owner | xita
-    pub by: String,
-}
-
-impl Entry {
-    fn set(&mut self, status: &str, by: &str, at: &str) {
-        self.status = status.to_string();
-        self.updated = at.to_string();
-        self.history.push(Hist { at: at.to_string(), status: status.to_string(), by: by.to_string() });
-    }
-
-    /// 처리 줄에 있다 (queued·processing)
-    fn working(&self) -> bool {
-        matches!(self.status.as_str(), "queued" | "processing")
-    }
-
-    /// '나중에' 기한이 됐다 (기한을 읽지 못하면 된 것으로 본다)
-    fn due(&self, today: i64) -> bool {
-        self.until.as_deref().and_then(dates::parse_day).is_none_or(|u| today >= u)
-    }
-
-    /// 처리를 맡긴 시각 (처리 줄 순서)
-    fn queued_at(&self) -> &str {
-        self.history.iter().rev().find(|h| h.status == "queued").map_or(self.updated.as_str(), |h| h.at.as_str())
-    }
-}
-
-/// 실패 응답 (`/v1/portfolio` 의 `fail` 과 같은 모양)
-#[derive(Debug)]
-pub struct Fail {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl Fail {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
-    }
-
-    fn json(&self) -> Json<Value> {
-        Json(json!({"ok": false, "code": self.code, "message": self.message, "recoverable": true}))
-    }
+fn fail_json(f: &Fail) -> Json<Value> {
+    Json(json!({"ok": false, "code": f.code, "message": f.message, "recoverable": true}))
 }
 
 fn now() -> String {
     xita_domain::store::now_iso()
 }
 
-pub fn path(root: &Path) -> PathBuf {
-    advice::dir(root).join("desk.json")
-}
-
-/// 읽기·쓰기를 한 줄로 (데몬 안의 load-modify-save 를 직렬화)
-static FILE: Mutex<()> = Mutex::new(());
-/// 이 프로세스에서 이미 재시작 복구를 한 workspace
+/// 이 데몬 프로세스에서 이미 재시작 복구를 한 workspace
 static RECOVERED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// 없으면 빈 것. 깨진 파일은 오류 (덮어쓰지 않게)
-fn read(root: &Path) -> Result<Desk, String> {
-    match std::fs::read_to_string(path(root)) {
-        Ok(t) => serde_json::from_str(&t).map_err(|e| format!("desk.json 을 읽지 못했습니다: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Desk::default()),
-        Err(e) => Err(format!("desk.json 을 읽지 못했습니다: {e}")),
-    }
-}
-
-fn write(root: &Path, d: &Desk) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(d).map_err(|e| e.to_string())? + "\n";
-    xita_domain::store::atomic_write(&path(root), &text).map_err(|e| e.to_string())
-}
-
-/* 재시작 복구 (새)
- * 변경 전 정책: 없음 (새 파일).
- * 변경 후 정책: 이 프로세스가 desk.json 을 처음 읽을 때 queued·processing 으로 남은 제안은 reported(ok:false,
- *   '다시 시작돼 멈췄다') 로 바꾼다. 처리 줄은 메모리에만 있어 데몬이 다시 뜨면 이어 갈 수 없기 때문이다.
- * 변경 이유: 처리 중으로 영원히 멈춰 보이지 않게 (소유자 2026-11-13).
- * 영향 범위: 데몬 시작 뒤 첫 읽기 한 번. 처리 결과 대신 다시 처리하거나 대화에서 이어 가라는 보고가 남는다.
- */
-fn recover(d: &mut Desk, at: &str) -> bool {
-    let mut changed = false;
-    for e in d.advice.values_mut().filter(|e| e.working()) {
-        e.report =
-            Some(Report { at: at.to_string(), text: RESTART_TEXT.into(), ok: false, session: e.session.clone() });
-        e.set("reported", "xita", at);
-        changed = true;
-    }
-    changed
-}
-
-/// 잠금 안에서 읽는다. 이 workspace 를 처음 읽으면 재시작 복구
-fn load_locked(root: &Path) -> Result<Desk, String> {
-    let mut d = read(root)?;
+/* 재시작 복구 (데몬 전용)
+ * 변경 전 정책: load_locked 안에서 직접 복구했다.
+ * 변경 후 정책: 데몬이 이 workspace 를 처음 읽을 때만 `xita_domain::desk::recover_stale` 를 한 번 부른다.
+ *   워커·CLI 프로세스는 `xita_domain::desk::load_raw`·`update_raw` 를 써서 실행 중인 처리 카드를 잘못 멈추지 않는다.
+ * 변경 이유: 도메인 분리 뒤에도 데몬 재시작 복구와 프로세스 간 안전성을 함께 유지 (소유자 2026-12-20).
+ * 영향 범위: 데몬 시작 뒤 첫 읽기 한 번. */
+fn ensure_recovered(root: &Path) -> Result<(), String> {
     let first = {
         let mut seen = RECOVERED.lock().unwrap_or_else(PoisonError::into_inner);
         let new = !seen.iter().any(|p| p == root);
@@ -194,170 +58,22 @@ fn load_locked(root: &Path) -> Result<Desk, String> {
         }
         new
     };
-    if first && recover(&mut d, &now()) {
-        write(root, &d)?;
+    if first {
+        xita_domain::desk::recover_stale(root)?;
     }
-    Ok(d)
+    Ok(())
 }
 
 /// 지금 보고함 (읽지 못하면 빈 것)
 pub fn load(root: &Path) -> Desk {
-    let _g = FILE.lock().unwrap_or_else(PoisonError::into_inner);
-    load_locked(root).unwrap_or_default()
+    let _ = ensure_recovered(root);
+    xita_domain::desk::load_raw(root)
 }
 
-/// 잠금 안에서 읽고 고쳐 쓴다. `f` 가 실패하면 쓰지 않는다. `f` 안에서 `load`·`update` 를 부르지 말 것 (같은 잠금)
+/// 잠금 안에서 읽고 고쳐 쓴다. `f` 가 실패하면 쓰지 않는다.
 pub fn update<R>(root: &Path, f: impl FnOnce(&mut Desk) -> Result<R, Fail>) -> Result<R, Fail> {
-    let _g = FILE.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut d = load_locked(root).map_err(|e| Fail::new("DESK_FILE", e))?;
-    let r = f(&mut d)?;
-    write(root, &d).map_err(|e| Fail::new("DESK_FILE", e))?;
-    Ok(r)
-}
-
-// ---- 상태 바꾸기 ---------------------------------------------------------------------
-
-/// 한 번의 상태 바꿈
-#[derive(Debug, Clone)]
-pub enum Step {
-    Discuss { session: String },
-    Queue,
-    Processing,
-    Finish { ok: bool, text: String, session: Option<String> },
-    Todo { change: String },
-    Later { until: String },
-    Delete { reason: String, note: String },
-    Done,
-    Reopen,
-    Cancel,
-}
-
-fn busy() -> Fail {
-    Fail::new("DESK_BUSY", "처리 중인 제안입니다 — 먼저 멈추세요")
-}
-
-fn wrong_state(status: &str) -> Fail {
-    let s = if status.is_empty() { "new" } else { status };
-    Fail::new("DESK_STATE", format!("지금 상태({s})에서는 할 수 없습니다"))
-}
-
-/// 상태 하나 바꾸기 (순수). `item` 은 보고함에 아직 없을 때 떠 둘 보고서 조언. 모든 바뀜에 history 한 줄
-pub fn apply(d: &mut Desk, id: &str, item: Option<&Value>, step: Step, by: &str, at: &str) -> Result<(), Fail> {
-    if let Step::Delete { reason, .. } = &step
-        && !REASONS.contains(&reason.as_str())
-    {
-        return Err(Fail::new("DESK_REASON", "삭제 이유(unneeded·already·wrong)가 필요합니다"));
-    }
-    if !d.advice.contains_key(id) {
-        match step {
-            Step::Reopen => return Ok(()),
-            Step::Processing | Step::Finish { .. } | Step::Cancel => return Err(wrong_state("")),
-            _ => {}
-        }
-        let item = item.ok_or_else(|| Fail::new("DESK_UNKNOWN", format!("모르는 제안입니다: {id}")))?;
-        let e = Entry { item: item.clone(), created: at.to_string(), updated: at.to_string(), ..Entry::default() };
-        d.advice.insert(id.to_string(), e);
-    }
-    let Some(e) = d.advice.get_mut(id) else {
-        return Err(Fail::new("DESK_UNKNOWN", format!("모르는 제안입니다: {id}")));
-    };
-    let free = |e: &Entry| if e.working() { Err(busy()) } else { Ok(()) };
-    let mut remove = false;
-    match step {
-        Step::Discuss { session } => {
-            free(e)?;
-            e.session = Some(session);
-            e.set("discussing", by, at);
-        }
-        Step::Queue => {
-            free(e)?;
-            e.set("queued", by, at);
-        }
-        Step::Processing => {
-            if e.status != "queued" {
-                return Err(wrong_state(&e.status));
-            }
-            e.set("processing", by, at);
-        }
-        Step::Finish { ok, text, session } => {
-            if e.status != "processing" {
-                return Err(wrong_state(&e.status));
-            }
-            if session.is_some() {
-                e.session = session;
-            }
-            e.report = Some(Report { at: at.to_string(), text, ok, session: e.session.clone() });
-            e.set("reported", by, at);
-        }
-        Step::Todo { change } => {
-            free(e)?;
-            e.change = Some(change);
-            e.set("todo", by, at);
-        }
-        Step::Later { until } => {
-            free(e)?;
-            e.until = Some(until);
-            e.set("later", by, at);
-        }
-        Step::Delete { reason, note } => {
-            free(e)?;
-            e.reason = Some(reason);
-            e.note = note;
-            e.set("deleted", by, at);
-        }
-        /*
-         * 보고함 항목 바로 완료 (정책 변경, 2026-12-09)
-         * 변경 전 정책: 완료(done)는 처리 보고를 받은 제안(reported)에서만 됐다. 결정할 것(새 제안·논의 중·기한 된 나중에)은
-         *   할 일로·삭제·즉시 처리 → 확인을 거쳐야만 목록에서 빠졌다.
-         * 변경 후 정책: 새 제안·논의 중·나중에·보고됨에서 버튼 하나로 완료로 간다. 보고함에 아직 없는 새 제안은
-         *   보고서 조언으로 항목을 만들고 바로 완료로 둔다. 맡겨서 도는 중(queued·processing)은 실행기를 멈춰야 해서
-         *   지금처럼 거부(busy)하고, 할 일로·삭제된 것은 되돌리기(다시 꺼내기) 뒤에 완료한다.
-         * 변경 이유: 보고함에 있는 것들을 확인 절차 없이 바로 완료 처리하게 (소유자 2026-12-09).
-         * 영향 범위: POST /v1/desk/advice/{id} {action:"done"} — 앱·웹 결정할 것 카드의 '완료' 버튼. 완료한 제안은
-         *   지난 것 탭으로 가고 같은 id 로 다시 와도 결정할 것에 뜨지 않는다(기존 done 과 같다).
-         */
-        Step::Done => match e.status.as_str() {
-            "done" => {}
-            "new" | "" | "discussing" | "later" | "reported" => e.set("done", by, at),
-            "queued" | "processing" => return Err(busy()),
-            s => return Err(wrong_state(s)),
-        },
-        Step::Reopen => {
-            free(e)?;
-            remove = true;
-        }
-        Step::Cancel => match e.status.as_str() {
-            // 맡기기 전 상태로 (논의 중이었으면 논의, 처음이었으면 새 것)
-            "queued" => {
-                let prev = e
-                    .history
-                    .iter()
-                    .rev()
-                    .skip_while(|h| h.status != "queued")
-                    .nth(1)
-                    .map(|h| h.status.clone())
-                    .filter(|s| !matches!(s.as_str(), "queued" | "processing"));
-                match prev {
-                    Some(s) => e.set(&s, by, at),
-                    None => remove = true,
-                }
-            }
-            "processing" => {
-                e.report = Some(Report {
-                    at: at.to_string(),
-                    text: STOPPED_TEXT.into(),
-                    ok: false,
-                    session: e.session.clone(),
-                });
-                e.set("reported", by, at);
-            }
-            s => return Err(wrong_state(s)),
-        },
-    }
-    if remove {
-        d.advice.remove(id);
-    }
-    Ok(())
+    ensure_recovered(root).map_err(|e| Fail::new("DESK_FILE", e))?;
+    xita_domain::desk::update_raw(root, f)
 }
 
 /// 처리 세션을 열자마자 카드에 보이게
@@ -370,201 +86,27 @@ fn attach_session(root: &Path, id: &str, sid: &str) {
     });
 }
 
-// ---- 보기 (GET /v1/desk) ----------------------------------------------------------
-
-fn card(id: &str, item: &Value, e: Option<&Entry>) -> Value {
-    let f = |k: &str| item.get(k).cloned().unwrap_or(Value::Null);
-    json!({
-        "type": "advice", "id": id,
-        "product": f("product"), "kind": f("kind"), "impact": f("impact"),
-        "title": f("title"), "why": f("why"), "action": f("action"),
-        "status": e.map_or("new", |e| e.status.as_str()),
-        "session": e.and_then(|e| e.session.clone()),
-        "reason": e.and_then(|e| e.reason.clone()),
-        "note": e.map(|e| e.note.clone()).unwrap_or_default(),
-        "until": e.and_then(|e| e.until.clone()),
-        "change": e.and_then(|e| e.change.clone()),
-        "report": e.and_then(|e| e.report.clone()),
-        "updated": e.map(|e| e.updated.clone()),
-    })
-}
-
-/// `2026-11-13T09:00:00.000Z` → 초 (UTC)
-fn iso_secs(iso: &str) -> Option<u64> {
-    let day = u64::try_from(dates::parse_day(iso)?).ok()?;
-    let t = iso.get(11..19).unwrap_or("00:00:00");
-    let mut it = t.split(':').map(|x| x.parse::<u64>().unwrap_or(0));
-    let (h, m, s) = (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0));
-    Some(day * 86_400 + h * 3600 + m * 60 + s)
-}
-
-/// 자동 정리 기록의 안정된 열쇠 (at·kind·target·name)
-pub fn record_key(r: &Value) -> String {
-    let f = |k: &str| match &r[k] {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        v => v.to_string(),
-    };
-    advice::advice_id(None, &[f("at"), f("kind"), f("target"), f("name")].join("\u{1f}"))
-}
-
-fn record(r: &Value) -> Value {
-    let f = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
-    json!({
-        "type": "record", "key": record_key(r), "at": f("at"), "kind": f("kind"), "product": f("product"),
-        "target": f("target"), "name": f("name"), "from": f("from"), "to": f("to"), "reason": f("reason"),
-        "by": f("by"), "op_id": f("op_id"),
-    })
-}
-
-/// 확인 안 한 자동 정리 기록. 최근 14일·최대 60개, 되돌리기 기록과 이미 되돌린 기록은 뺀다. 새것부터
-fn open_records(root: &Path, d: &Desk, now_secs: u64) -> Vec<Value> {
-    let text = std::fs::read_to_string(autopilot::log_path(root)).unwrap_or_default();
-    let rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-    let undone: HashSet<&str> =
-        rows.iter().filter(|r| r["kind"] == "undo").filter_map(|r| r["op_id"].as_str()).collect();
-    let since = now_secs.saturating_sub(RECORD_DAYS * 86_400);
-    rows.iter()
-        .rev()
-        .filter(|r| r["kind"] != "undo")
-        .filter(|r| r["op_id"].as_str().is_none_or(|op| !undone.contains(op)))
-        .filter(|r| r["at"].as_str().and_then(iso_secs).is_some_and(|t| t >= since))
-        .filter(|r| !d.acked.contains_key(&record_key(r)))
-        .take(RECORD_MAX)
-        .map(record)
-        .collect()
-}
-
-/// 최신 보고서의 분석 요약과 조언 (옛 TS 보고서도 같은 모양으로)
-fn report_advice(root: &Path) -> (Value, Vec<Value>) {
-    let Some(r) = advice::raw_latest(root) else {
-        return (json!({"at": null, "source": null, "errors": []}), Vec::new());
-    };
-    let errors = if r["errors"].is_array() { r["errors"].clone() } else { json!([]) };
-    let list = r["advice"].as_array().into_iter().flatten().map(advice::normalize).collect();
-    (json!({"at": r["at"], "source": r["source"], "errors": errors}), list)
-}
-
-fn find_in_report(root: &Path, id: &str) -> Option<Value> {
-    report_advice(root).1.into_iter().find(|a| a["id"] == id)
-}
-
-/// 고를 칸에 남는 결정: 논의 중, 기한이 된 '나중에'
-fn in_decide(e: &Entry, today: i64) -> bool {
-    e.status == "discussing" || (e.status == "later" && e.due(today))
-}
-
-/* 보고함 보기 (새)
- * 변경 전 정책: 없음 (새 경로).
- * 변경 후 정책: decide = 최신 보고서의 새 조언·기한이 된 '나중에'·논의 중 (옛 숨기기 `dismissed` 는 뺀다),
- *   working = 처리 줄(맡긴 순), reports = 처리 보고 + 확인 안 한 자동 정리 기록(새것부터), past = 확인·할 일·삭제·기한 전 '나중에'
- *   (최근 바뀐 순 50개). 보고서에서 빠진 논의·'나중에' 는 떠 둔 조언으로 계속 보인다.
- * 변경 이유: 보고함 화면 (소유자 2026-11-13).
- * 영향 범위: `GET /v1/desk`·`POST /v1/desk/ack` 응답. 파일만 읽는다 (보고서·desk.json·state.json·autopilot.jsonl).
- */
+/// 보고함 보기 (`GET /v1/desk`)
 pub fn overview(root: &Path, today: i64, now_secs: u64) -> Value {
     let d = load(root);
-    let (analysis, list) = report_advice(root);
-    let state = advice::load_state(root);
-    let dismissed = |id: &str| state["dismissed"].get(id).is_some();
-    let mut decide = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for a in &list {
-        let Some(id) = a["id"].as_str() else { continue };
-        if !seen.insert(id.to_string()) || dismissed(id) {
-            continue;
-        }
-        match d.advice.get(id) {
-            None => decide.push(card(id, a, None)),
-            Some(e) if in_decide(e, today) => decide.push(card(id, &e.item, Some(e))),
-            Some(_) => {}
-        }
-    }
-    let mut rest: Vec<(&String, &Entry)> = d
-        .advice
-        .iter()
-        .filter(|(id, e)| !seen.contains(id.as_str()) && !dismissed(id) && in_decide(e, today))
-        .collect();
-    rest.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
-    decide.extend(rest.into_iter().map(|(id, e)| card(id, &e.item, Some(e))));
-
-    let mut working: Vec<(&String, &Entry)> = d.advice.iter().filter(|(_, e)| e.working()).collect();
-    working.sort_by(|a, b| a.1.queued_at().cmp(b.1.queued_at()));
-    let working: Vec<Value> = working.into_iter().map(|(id, e)| card(id, &e.item, Some(e))).collect();
-
-    let mut reports: Vec<(String, Value)> = d
-        .advice
-        .iter()
-        .filter(|(_, e)| e.status == "reported")
-        .map(|(id, e)| {
-            let at = e.report.as_ref().map_or(e.updated.clone(), |r| r.at.clone());
-            (at, card(id, &e.item, Some(e)))
-        })
-        .collect();
-    reports.extend(
-        open_records(root, &d, now_secs).into_iter().map(|r| (r["at"].as_str().unwrap_or_default().to_string(), r)),
-    );
-    reports.sort_by(|a, b| b.0.cmp(&a.0));
-    let reports: Vec<Value> = reports.into_iter().map(|(_, v)| v).collect();
-
-    let mut past: Vec<(&String, &Entry)> = d
-        .advice
-        .iter()
-        .filter(|(_, e)| {
-            matches!(e.status.as_str(), "done" | "todo" | "deleted") || (e.status == "later" && !e.due(today))
-        })
-        .collect();
-    past.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
-    let past: Vec<Value> = past.into_iter().take(PAST_MAX).map(|(id, e)| card(id, &e.item, Some(e))).collect();
-
-    json!({
-        "ok": true,
-        "counts": {"decide": decide.len(), "working": working.len(), "reports": reports.len()},
-        "decide": decide, "working": working, "reports": reports, "past": past,
-        "analysis": analysis,
-    })
+    xita_domain::desk::overview_from(root, &d, today, now_secs)
 }
 
 // ---- 다른 곳에서 쓰는 것 (분석·옛 조언 목록·자가 관리) ---------------------------------
 
 /// 옛 조언 목록·자가 관리에서 뺄 제안: 처리 줄·보고·확인·할 일·삭제·기한 전 '나중에'
 pub fn hidden(root: &Path, today: i64) -> HashSet<String> {
-    load(root)
-        .advice
-        .into_iter()
-        .filter(|(_, e)| match e.status.as_str() {
-            "queued" | "processing" | "reported" | "done" | "todo" | "deleted" => true,
-            "later" => !e.due(today),
-            _ => false,
-        })
-        .map(|(id, _)| id)
-        .collect()
-}
-
-fn of_product(e: &Entry, product: Option<&str>) -> bool {
-    product.is_none_or(|p| e.item["product"] == p)
+    xita_domain::desk::hidden_from(&load(root), today)
 }
 
 /// 분석에 넘길 지운 제안 (최근 40개): title·product·reason·note
 pub fn declined(root: &Path, product: Option<&str>) -> Vec<Value> {
-    let d = load(root);
-    let mut v: Vec<&Entry> = d.advice.values().filter(|e| e.status == "deleted" && of_product(e, product)).collect();
-    v.sort_by(|a, b| b.updated.cmp(&a.updated));
-    v.into_iter()
-        .take(DECLINED_MAX)
-        .map(|e| json!({"title": e.item["title"], "product": e.item["product"], "reason": e.reason, "note": e.note}))
-        .collect()
+    xita_domain::desk::declined_from(&load(root), product)
 }
 
 /// 분석에 넘길 진행 중 제안의 제목: 논의·처리 줄·보고·할 일
 pub fn in_progress(root: &Path, product: Option<&str>) -> Vec<String> {
-    load(root)
-        .advice
-        .values()
-        .filter(|e| matches!(e.status.as_str(), "discussing" | "queued" | "processing" | "reported" | "todo"))
-        .filter(|e| of_product(e, product))
-        .filter_map(|e| e.item["title"].as_str().map(str::to_string))
-        .collect()
+    xita_domain::desk::in_progress_from(&load(root), product)
 }
 
 /// 자가 관리가 조언으로 할 일을 만들었다: 보고함에 할 일로 남겨 같은 조언이 다시 할 일이 되지 않게 한다.
@@ -628,7 +170,7 @@ async fn post_advice(
     let _g = actions().lock().await;
     match act(&st, &id, &req).await {
         Ok(v) => Json(v),
-        Err(f) => f.json(),
+        Err(f) => fail_json(&f),
     }
 }
 
@@ -639,80 +181,6 @@ fn respond(root: &Path, id: &str, item: &Value) -> Value {
         None => card(id, item, None),
     };
     json!({"ok": true, "session": c["session"], "change": c["change"], "card": c})
-}
-
-/// '나중에' 기한: 준 날짜(YYYY-MM-DD) 또는 오늘+7일
-fn later_until(until: Option<&str>, today: i64) -> Result<String, Fail> {
-    match until.map(str::trim).filter(|u| !u.is_empty()) {
-        Some(u) => dates::parse_day(u)
-            .map(dates::ymd)
-            .ok_or_else(|| Fail::new("DESK_UNTIL", "until 은 YYYY-MM-DD 여야 합니다")),
-        None => Ok(dates::ymd(today + LATER_DAYS)),
-    }
-}
-
-/// 옛 숨기기(`state.json` 의 `dismissed`)에 넣거나 뺀다
-fn set_dismissed(root: &Path, id: &str, on: bool) {
-    let mut s = advice::load_state(root);
-    if on {
-        s["dismissed"][id] = json!(now());
-    } else if s["dismissed"].as_object_mut().and_then(|m| m.remove(id)).is_none() {
-        return;
-    }
-    if let Err(e) = advice::save_state(root, &s) {
-        eprintln!("xitad desk: {e}");
-    }
-}
-
-/* 제안을 할 일로 (새)
- * 변경 전 정책: 제안을 할 일로 만드는 건 xita 데스크탑(`adoptAdvice`)과 자가 관리(효과 큰 조언)뿐이었다.
- * 변경 후 정책: 제품이 있으면 그 제품의 할 일(IDEA)을 만든다 — 제목=제안 제목, intent=why, goal=action, 메모에 why·action,
- *   source='advice', source_key='advice:<조언 id>' (자가 관리와 같은 열쇠라 서로 중복을 막는다). 같은 열쇠의 할 일이 이미
- *   있으면 그것을 쓴다. 제품이 없거나 없는 제품이면 메모함에 담는다 (데스크탑 `adoptAdvice` 와 같은 결과).
- * 변경 이유: 보고함의 '할 일로' (소유자 2026-11-13).
- * 영향 범위: workspace 의 change·workbench 문서 하나 (journal 에 남아 되돌릴 수 있다).
- */
-fn make_todo(ws: &Workspace, id: &str, item: &Value) -> Result<String, Fail> {
-    let s = |k: &str| item[k].as_str().unwrap_or_default().trim().to_string();
-    let (title, why, action) = (s("title"), s("why"), s("action"));
-    if title.is_empty() {
-        return Err(Fail::new("DESK_TODO", "제목이 없는 제안입니다"));
-    }
-    let memo = [why.as_str(), action.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("\n");
-    let key = format!("advice:{id}");
-    let product = item["product"].as_str().filter(|p| ws.read("product", p).ok().flatten().is_some());
-    let Some(pid) = product else {
-        // 보고함에서 사용자가 '할 일로' 옮긴 것이라 사람 몫 (출처 없음 = owner)
-        let w = xita_domain::records::add_memo(ws, &title, Some(&memo), None)
-            .map_err(|e| Fail::new("DESK_TODO", format!("메모함에 담지 못했습니다: {e}")))?;
-        return Ok(w.doc.id().to_string());
-    };
-    let changes = ws.list("change").unwrap_or_default();
-    if let Some(c) = changes.iter().find(|c| c.get_str("source_key").is_some_and(|k| k == key || k == id)) {
-        return Ok(c.id().to_string());
-    }
-    let w = xita_domain::work::create_change(
-        ws,
-        xita_domain::work::NewChange {
-            product: pid,
-            title: &title,
-            status: None,
-            priority: None,
-            note: (!memo.is_empty()).then_some(memo.as_str()),
-            milestone: None,
-            origin: None,
-        },
-    )
-    .map_err(|e| Fail::new("DESK_TODO", format!("할 일을 만들지 못했습니다: {e}")))?;
-    let cid = w.doc.id().to_string();
-    if let Ok(Some(mut d)) = ws.read("change", &cid) {
-        d.set("intent", why.as_str());
-        d.set("goal", action.as_str());
-        d.set("source", "advice");
-        d.set("source_key", key.as_str());
-        let _ = ws.upsert("change", &cid, d);
-    }
-    Ok(cid)
 }
 
 /// 동작 하나. 세션·할 일·처리 줄 같은 바깥 일을 하고 desk.json 을 바꾼다
@@ -728,7 +196,7 @@ pub async fn act(st: &Shared, id: &str, req: &ActReq) -> Result<Value, Fail> {
     };
     let action = req.action.trim();
     if action != "cancel" && cur.as_ref().is_some_and(Entry::working) {
-        return Err(busy());
+        return Err(xita_domain::desk::busy());
     }
     let step = |s: Step| update(&root, |d| apply(d, id, Some(&item), s, "owner", &at));
     match action {
@@ -742,7 +210,7 @@ pub async fn act(st: &Shared, id: &str, req: &ActReq) -> Result<Value, Fail> {
             None => {
                 let (sid, live) = exec::open_session(st, &item).map_err(|e| Fail::new("DESK_SESSION", e))?;
                 step(Step::Discuss { session: sid.clone() })?;
-                exec::start_discussion(st, sid, live, &item, req.message.as_deref());
+                exec::start_discussion(st, sid, live, id, &item, req.message.as_deref());
             }
         },
         "process" => {
@@ -790,35 +258,9 @@ struct AckReq {
 }
 
 /// 기록을 확인한다. `all` 은 보이는 기록 전부와 처리 보고 전부를 확인(done)
-/* 확인 시각은 인자 시계로 찍는다 (변경, 2026-11-25)
- * 변경 전 정책: 확인 표시의 시각(at) 은 실제 시계(now_iso)로 찍고, 30일이 지난 표시를 지우는 기준(keep) 은 인자 now_secs 로 계산했다.
- * 변경 후 정책: 둘 다 인자 now_secs 를 쓴다 — 함수가 받은 시계 하나로 일관된다. 시각은 초 단위로 남는다.
- * 변경 이유: 두 시계가 다르면(테스트처럼 기준 시각을 고정해 넘길 때) 실제 시계로 찍은 시각이 지우는 기준보다 뒤로 가서 30일이 지난 표시가
- *   남았다. 테스트 ack_closes_records_and_reports 가 실제 날짜가 2026-11-23 을 지나며 깨졌다(릴리스의 cargo test 를 막음).
- * 영향 범위: desk.json 의 acked 시각과 `all` 확인 때 처리 보고 이력에 남는 시각. 실제 요청(post_ack) 은 두 값이 같은 시계라
- *   결과가 같다. 시각을 못 읽는 표시는 그대로 남긴다(전과 같다). */
 pub fn ack(root: &Path, keys: &[String], all: bool, now_secs: u64) -> Result<(), Fail> {
-    let mut keys: Vec<String> = keys.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
-    if all {
-        let d = load(root);
-        keys.extend(open_records(root, &d, now_secs).iter().filter_map(|r| r["key"].as_str().map(str::to_string)));
-    }
-    let at = xita_domain::store::iso_from_millis(now_secs.saturating_mul(1000));
-    update(root, |d| {
-        for k in keys {
-            d.acked.insert(k, at.clone());
-        }
-        if all {
-            let ids: Vec<String> =
-                d.advice.iter().filter(|(_, e)| e.status == "reported").map(|(id, _)| id.clone()).collect();
-            for id in ids {
-                apply(d, &id, None, Step::Done, "owner", &at)?;
-            }
-        }
-        let keep = now_secs.saturating_sub(ACK_KEEP_DAYS * 86_400);
-        d.acked.retain(|_, t| iso_secs(t).is_none_or(|s| s >= keep));
-        Ok(())
-    })
+    ensure_recovered(root).map_err(|e| Fail::new("DESK_FILE", e))?;
+    xita_domain::desk::ack_raw(root, keys, all, now_secs)
 }
 
 async fn post_ack(State(st): State<Shared>, body: Option<Json<AckReq>>) -> Json<Value> {
@@ -827,16 +269,10 @@ async fn post_ack(State(st): State<Shared>, body: Option<Json<AckReq>>) -> Json<
     let root = st.ws.root();
     match ack(root, &req.keys, req.all, dates::now_secs()) {
         Ok(()) => Json(overview(root, dates::today(), dates::now_secs())),
-        Err(f) => f.json(),
+        Err(f) => fail_json(&f),
     }
 }
 
-/* 자동 정리 기록 삭제 (새, 2026-11-20)
- * 변경 전 정책: 기록은 확인(ack)으로 목록에서 숨기기만 했고 감시 로그에는 그대로 남았다. 기록 자체를 지울 길이 없었다.
- * 변경 후 정책: 열쇠로 그 기록을 감시 로그에서 실제로 지운다(영구 삭제). 확인은 숨김(기록 보존), 삭제는 기록 제거로 뜻이 갈린다.
- *   작업을 되돌리는 저널(agent-ops.jsonl)은 건드리지 않으므로 xita_undo·저널 되돌리기는 계속 된다.
- * 변경 이유: 보고함 기록도 우클릭으로 삭제하고 싶다는 요청 (사용자 처리메모 4, 2026-11-20). 앱·웹 같이 적용.
- * 영향 범위: monitor/autopilot.jsonl 에서 열쇠가 맞는 줄만. 제안 카드·다른 기록·저널은 그대로. */
 /// 열쇠에 맞는 자동 정리 기록을 지운다. 지운 개수
 pub fn delete_records(root: &Path, keys: &[String]) -> Result<usize, Fail> {
     let keys: HashSet<String> = keys.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
@@ -869,7 +305,7 @@ async fn post_record_delete(State(st): State<Shared>, body: Option<Json<RecordDe
             v["deleted"] = json!(n);
             Json(v)
         }
-        Err(f) => f.json(),
+        Err(f) => fail_json(&f),
     }
 }
 
@@ -879,8 +315,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use tokio::sync::Notify;
+    use xita_domain::Workspace;
+    use xita_domain::desk::{Hist, RESTART_TEXT, Report, iso_secs, path, read_file as read, write_file as write};
 
     use super::*;
+    use crate::portfolio::advice;
 
     const AT: &str = "2026-11-13T00:00:00.000Z";
 

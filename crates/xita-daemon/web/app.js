@@ -5603,6 +5603,8 @@ class Workspace {
         }
         // 승인 요청을 남긴 도구면 채팅 안 승인 카드를 바로 띄운다
         if (JSON.stringify(v.outcome ?? '').includes('"approval"')) this.refreshOwner()
+        // 보고함 카드를 바꿨으면 제안 막대·보고함 배지·보고함 탭을 즉시 다시 읽는다
+        if (!err && tool === 'xita_desk_act') loadDesk().then(() => paintDesk()).catch(() => {})
         break
       }
       /* 서브에이전트 진행 (변경)

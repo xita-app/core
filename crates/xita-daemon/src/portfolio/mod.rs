@@ -140,8 +140,10 @@ async fn after_collect(st: &Shared) {
      * 변경 이유: 자동분석을 꺼놨는데도 앱에 자동분석 결과가 뜬다 (소유자 2026-11-12).
      * 영향 범위: 주기 수집·'지금 수집' 뒤의 자동 분석만. 수동 분석·조언 표시는 그대로. */
     let pset = xita_harness::settings::load(&st.home).portfolio;
-    if pset.auto_research != Some(false) {
-        let _ = update_advice(st, false).await;
+    if pset.auto_research != Some(false)
+        && let Err(e) = update_advice(st, false).await
+    {
+        eprintln!("xitad advice: {e}");
     }
     match autopilot::run(st, &autopilot_tunables(&st.home)).await {
         Ok(v) if v["errors"].as_array().is_some_and(|e| !e.is_empty()) => eprintln!("xitad autopilot: {}", v["errors"]),

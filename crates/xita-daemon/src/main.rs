@@ -309,6 +309,7 @@ async fn serve(home: PathBuf, listen: SocketAddr) -> Result<(), xita_harness::Er
     // 설정이 틀렸으면 띄우지 않는다
     config::load(&layers(&home))?;
     let token = ensure_token(&home)?;
+    let _ = std::fs::write(home.join("daemon.url"), format!("http://{listen}\n"));
     // 파일 도구의 작업 폴더 = XITA workspace (launchd 는 / 에서 띄운다)
     let ws_root = Workspace::default_root();
     std::fs::create_dir_all(&ws_root)?;

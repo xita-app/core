@@ -45,6 +45,8 @@ pub struct Context {
     pub approval: approvals::Policy,
     /// 이번 턴에 사용자가 보낸 말 (Runner 가 턴마다 바꾼다)
     pub owner: std::sync::Arc<std::sync::Mutex<String>>,
+    /// `$XITA_HOME` (로컬 데몬 주소·토큰 조회용; 생략 시 `config::home()`)
+    pub home: Option<PathBuf>,
 }
 
 impl Tool for WorkTool {
@@ -1077,9 +1079,209 @@ pub fn register(r: &mut Registry, ws: &Workspace, ctx: Context) {
                 Ok(out)
             },
         },
+        WorkTool {
+            ws: ws.clone(),
+            name: "xita_desk_list",
+            description: "List items in the owner's desk inbox (decide, working, reports, past). Shows the card linked to the current discussion session as `current_card` if any.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "product": str_prop("project id; pass \"all\" for all products, omit to filter by the current folder's product (plus portfolio-wide items)"),
+                    "section": {"type": "string", "enum": ["decide", "working", "reports", "past", "all"], "description": "which desk section to return (default decide)"}
+                }
+            }),
+            safe: true,
+            ctx: ctx.clone(),
+            run: |ws, args| {
+                let ov = xita_domain::desk::overview_raw(
+                    ws.root(),
+                    xita_domain::desk::today_local(),
+                    xita_domain::desk::now_secs(),
+                );
+                let prod = s(args, "product").filter(|p| !p.eq_ignore_ascii_case("all"));
+                let section = s(args, "section").unwrap_or("decide");
+                let filter_arr = |k: &str| -> Value {
+                    let arr = ov[k].as_array().cloned().unwrap_or_default();
+                    let kept: Vec<Value> = match prod {
+                        Some(p) => arr
+                            .into_iter()
+                            .filter(|v| v["product"].is_null() || v["product"].as_str() == Some(p))
+                            .collect(),
+                        None => arr,
+                    };
+                    Value::Array(kept)
+                };
+                let current_card = s(args, "_session")
+                    .and_then(|sid| xita_domain::desk::find_by_session(ws.root(), sid))
+                    .map(|(id, e)| xita_domain::desk::card(&id, &e.item, Some(&e)));
+                let mut out = json!({
+                    "ok": true,
+                    "counts": ov["counts"],
+                    "analysis": ov["analysis"],
+                    "current_card": current_card,
+                });
+                match section {
+                    "all" => {
+                        for k in ["decide", "working", "reports", "past"] {
+                            out[k] = filter_arr(k);
+                        }
+                    }
+                    k @ ("decide" | "working" | "reports" | "past") => {
+                        out[k] = filter_arr(k);
+                    }
+                    other => return Err(format!("unknown section: {other}")),
+                }
+                Ok(out)
+            },
+        },
     ];
     for t in tools {
         r.register(Arc::new(t)).expect("unique work tool");
+    }
+    r.register(Arc::new(DeskActTool { ws: ws.clone(), ctx })).expect("unique desk act tool");
+}
+
+/* 보고함 카드 처리 도구 (새, 2026-12-20)
+ * 변경 전 정책: 보고함 카드(monitor/desk.json)는 앱·웹 버튼(`/v1/desk/advice/{id}`)으로만 상태를 바꿀 수 있어,
+ *   채팅에서 처리·기각·할 일 전환·보류·즉시 처리를 지시해도 카드가 '논의 중'에 그대로 남았다.
+ * 변경 후 정책: `xita_desk_act` 로 done·delete·todo·later·reopen·ack 는 `xita_domain::desk` 로 직접 처리하고,
+ *   process(백그라운드 즉시 처리)·cancel 은 로컬 데몬(`/v1/desk/advice/{id}`)에 위임한다.
+ *   `id` 를 생략하면 현재 세션(`_session`)에 연결된 보고함 카드를 자동으로 찾는다.
+ * 변경 이유: 보고함 제안을 채팅에서 대화하며 바로 처리하고 카드까지 한 번에 정리하게 (소유자 2026-12-20).
+ * 영향 범위: 새 도구 `xita_desk_list`·`xita_desk_act` (스키마 약 350토큰). 기존 `/v1/desk*` API 동작은 그대로. */
+struct DeskActTool {
+    ws: Workspace,
+    ctx: Context,
+}
+
+impl Tool for DeskActTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "xita_desk_act".into(),
+            description: "Update a desk inbox card or acknowledge auto-tidy reports. Actions: done (mark completed), delete (dismiss with reason: unneeded|already|wrong), todo (convert to work item), later (defer until YYYY-MM-DD, default +7d), reopen (restore to decide), process (queue daemon hands-off background execution), cancel (stop queued/processing run), ack (acknowledge report records). Omit `id` in a desk discussion session to act on the linked card automatically.".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["done", "delete", "todo", "later", "reopen", "process", "cancel", "ack"]},
+                    "id": {"type": "string", "description": "desk advice id; omit in a discussion session to use the linked card (not needed for ack)"},
+                    "reason": {"type": "string", "enum": ["unneeded", "already", "wrong"], "description": "required when action=delete"},
+                    "note": {"type": "string", "description": "optional note when action=delete"},
+                    "until": {"type": "string", "description": "YYYY-MM-DD when action=later (default +7 days)"},
+                    "keys": {"type": "array", "items": {"type": "string"}, "description": "record keys to acknowledge when action=ack"},
+                    "all": {"type": "boolean", "description": "when action=ack, acknowledge all open records and reported cards"}
+                }
+            }),
+        }
+    }
+    fn concurrency(&self, _args: &Value) -> Concurrency {
+        Concurrency::Exclusive
+    }
+    fn execute<'a>(&'a self, args: Value) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let action = match req(&args, "action") {
+                Ok(a) => a.to_string(),
+                Err(e) => return ToolOutput::error(e),
+            };
+            if action == "ack" {
+                let keys: Vec<String> = args["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                let all = args["all"].as_bool().unwrap_or(false);
+                if !all && keys.is_empty() {
+                    return ToolOutput::error("action=ack requires `keys` or `all: true`");
+                }
+                return match xita_domain::desk::ack_raw(self.ws.root(), &keys, all, xita_domain::desk::now_secs()) {
+                    Ok(()) => ToolOutput::ok(
+                        json!({"ok": true, "action": "ack", "all": all, "count": keys.len()}).to_string(),
+                    ),
+                    Err(f) => ToolOutput::error(f.message),
+                };
+            }
+            let id = match s(&args, "id") {
+                Some(id) => id.to_string(),
+                None => match self
+                    .ctx
+                    .session
+                    .as_deref()
+                    .and_then(|sid| xita_domain::desk::find_by_session(self.ws.root(), sid))
+                {
+                    Some((id, _)) => id,
+                    None => {
+                        return ToolOutput::error(
+                            "missing `id` (no desk card is linked to this session; call xita_desk_list first)",
+                        );
+                    }
+                },
+            };
+            match action.as_str() {
+                "done" | "delete" | "todo" | "later" | "reopen" => {
+                    match xita_domain::desk::act_local(
+                        &self.ws,
+                        &id,
+                        &action,
+                        s(&args, "reason"),
+                        s(&args, "note"),
+                        s(&args, "until"),
+                        "owner",
+                    ) {
+                        Ok(v) => ToolOutput::ok(v.to_string()),
+                        Err(f) => ToolOutput::error(f.message),
+                    }
+                }
+                "process" | "cancel" => match call_daemon_desk(self.ctx.home.as_deref(), &id, &action).await {
+                    Ok(v) => ToolOutput::ok(v.to_string()),
+                    Err(e) => ToolOutput::error(e),
+                },
+                other => ToolOutput::error(format!("unknown desk action: {other}")),
+            }
+        })
+    }
+}
+
+/// 로컬 xitad 데몬의 `/v1/desk/advice/{id}` 를 호출한다 (`process`·`cancel` 전용)
+async fn call_daemon_desk(home: Option<&std::path::Path>, id: &str, action: &str) -> Result<Value, String> {
+    let home = home.map(PathBuf::from).unwrap_or_else(crate::config::home);
+    let token = std::fs::read_to_string(home.join("daemon.token"))
+        .map(|s| s.trim().to_string())
+        .map_err(|_| "xitad 데몬 토큰을 읽지 못했습니다 (데몬이 실행 중인지 확인하세요)".to_string())?;
+    if token.is_empty() {
+        return Err("xitad 데몬 토큰이 비어 있습니다".into());
+    }
+    let base = std::env::var("XITA_DAEMON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::fs::read_to_string(home.join("daemon.url"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:4317".to_string());
+    let url = format!("{}/v1/desk/advice/{id}", base.trim_end_matches('/'));
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&json!({"action": action}))
+        .send()
+        .await
+        .map_err(|e| format!("xitad 데몬({base})에 연결하지 못했습니다: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.map_err(|e| format!("데몬 응답을 읽지 못했습니다 ({status}): {e}"))?;
+    if body["ok"].as_bool() == Some(true) {
+        Ok(body)
+    } else {
+        let msg =
+            body["message"].as_str().or_else(|| body["error"].as_str()).unwrap_or("데몬 보고함 요청이 실패했습니다");
+        Err(msg.to_string())
     }
 }
 
@@ -2028,6 +2230,76 @@ mod tests {
         let h3 = WorkContinueHook::new("s-test".into(), root.clone());
         h3.post_tool(&call, ToolOutput::ok("x")).await;
         assert!(h3.on_stop(false, "마침").await.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn desk_tools_list_and_act_with_session_binding() {
+        let root = std::env::temp_dir().join(format!("xita-wt-desk-{}", xita_domain::store::uniq_suffix()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = Workspace::open(&root);
+        let mut prod = Doc::default();
+        prod.set("name", "Sample App");
+        ws.upsert("product", "app", prod).unwrap();
+        let latest = json!({
+            "at": "2026-12-20T00:00:00.000Z",
+            "source": "test",
+            "advice": [
+                {"id": "adv1", "product": "app", "kind": "revenue", "impact": "high", "title": "광고 위치 개선", "why": "근거", "action": "하단 이동"},
+                {"id": "adv2", "product": "app", "kind": "work", "impact": "medium", "title": "불필요 제안", "why": "근거2", "action": "정리"}
+            ]
+        });
+        std::fs::create_dir_all(root.join("monitor")).unwrap();
+        std::fs::write(root.join("monitor/latest.json"), serde_json::to_string_pretty(&latest).unwrap()).unwrap();
+        // adv1 을 현재 논의 세션 s-desk 에 연결
+        xita_domain::desk::update_raw(&root, |d| {
+            xita_domain::desk::apply(
+                d,
+                "adv1",
+                Some(&latest["advice"][0]),
+                xita_domain::desk::Step::Discuss { session: "s-desk".into() },
+                "owner",
+                "2026-12-20T01:00:00.000Z",
+            )
+        })
+        .unwrap();
+
+        let mut reg = Registry::default();
+        let ctx = Context { product: Some("app".into()), session: Some("s-desk".into()), ..Default::default() };
+        register(&mut reg, &ws, ctx);
+
+        // 1) xita_desk_list 가 current_card 와 decide 목록을 돌려준다
+        let list = reg.get("xita_desk_list").unwrap().execute(json!({})).await;
+        assert!(!list.is_error, "{}", list.content);
+        let lv: Value = serde_json::from_str(&list.content).unwrap();
+        assert_eq!(lv["current_card"]["id"], "adv1");
+        assert_eq!(lv["decide"].as_array().unwrap().len(), 2);
+
+        // 2) id 생략 시 현재 세션 연결 카드(adv1)를 바로 done 처리한다
+        let act = reg.get("xita_desk_act").unwrap();
+        let done = act.execute(json!({"action": "done"})).await;
+        assert!(!done.is_error, "{}", done.content);
+        let dv: Value = serde_json::from_str(&done.content).unwrap();
+        assert_eq!(dv["card"]["id"], "adv1");
+        assert_eq!(dv["card"]["status"], "done");
+
+        // 3) delete 는 reason 필수, 성공 시 dismissed 에도 동기화
+        let bad_del = act.execute(json!({"action": "delete", "id": "adv2"})).await;
+        assert!(bad_del.is_error);
+        let del =
+            act.execute(json!({"action": "delete", "id": "adv2", "reason": "unneeded", "note": "보스 기각"})).await;
+        assert!(!del.is_error, "{}", del.content);
+        assert!(xita_domain::desk::load_state(&root)["dismissed"].get("adv2").is_some());
+
+        // 4) reopen 으로 되살린 뒤 todo 로 할 일 생성
+        let re = act.execute(json!({"action": "reopen", "id": "adv2"})).await;
+        assert!(!re.is_error, "{}", re.content);
+        let td = act.execute(json!({"action": "todo", "id": "adv2"})).await;
+        assert!(!td.is_error, "{}", td.content);
+        let tv: Value = serde_json::from_str(&td.content).unwrap();
+        assert_eq!(tv["card"]["status"], "todo");
+        assert!(tv["change"].as_str().is_some_and(|c| !c.is_empty()));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

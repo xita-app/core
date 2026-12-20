@@ -12,6 +12,7 @@
 
 pub mod adids;
 pub mod approvals;
+pub mod desk;
 pub mod doc;
 pub mod journal;
 pub mod listing;

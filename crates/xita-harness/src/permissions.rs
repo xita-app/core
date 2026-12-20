@@ -151,6 +151,8 @@ const READ_ONLY: &[&str] = &[
     "xita_store_listing_upload",
     "xita_work_start",
     "xita_work_finish",
+    "xita_desk_list",
+    "xita_desk_act",
     // 기억은 xita 안의 기록이고 작업 폴더를 바꾸지 않는다 (plan 에서도 "기억해"를 받는다)
     "memory_read",
     "memory_write",
@@ -390,6 +392,12 @@ impl Approvals {
     fn hands_off_check(&self, call: &ToolCall, args: &Value) -> Option<PreTool> {
         if !self.hands_off() {
             return None;
+        }
+        if call.name == "xita_desk_act" && args["action"].as_str() == Some("process") {
+            return Some(PreTool::Deny(
+                "hands-off background run: cannot queue another background `process` from inside a hands-off run."
+                    .into(),
+            ));
         }
         let what = crate::danger::outward(&call.name, args)?;
         Some(PreTool::Deny(format!(

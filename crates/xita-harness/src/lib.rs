@@ -681,6 +681,7 @@ pub fn build_agent(
         session: Some(session.id.clone()),
         approval: cfg.approval.policy(),
         owner: bench.owner_said.clone(),
+        home: Some(home.to_path_buf()),
     };
     let mut tools = default_tools(ctx);
     tools

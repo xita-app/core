@@ -220,10 +220,10 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
 }
 
 /// 프로세스 간 단순 잠금 (O_EXCL 파일). 2초 넘게 못 잡으면 오래된 잠금으로 보고 지운다.
-struct Lock(PathBuf);
+pub(crate) struct Lock(PathBuf);
 
 impl Lock {
-    fn acquire(path: &Path) -> Option<Self> {
+    pub(crate) fn acquire(path: &Path) -> Option<Self> {
         for i in 0..200 {
             match fs::OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(_) => return Some(Self(path.to_path_buf())),

@@ -2885,25 +2885,25 @@ function sectionModelsCard(sm, providers) {
     <option value="__custom__">직접 입력…</option>`
   // 직접 입력 (2026-12-09): 고정 목록 밖의 Aside 연결 provider 모델 — 앱 SettingsView asideRows 와 같은 안내·예시
   const asideHint = a.model_hint || 'Aside 에 연결한 provider 이름/모델 id 로 적습니다. 예: openai/gpt-5.6-sol · aside/claude-sonnet-5 (공백 없이)'
-  return `<form class="card section" data-act="save-sections">
+  return `<form class="card section sec-models" data-act="save-sections">
     <div class="card-head"><h3>섹션별 모델</h3></div>
     <div class="list"><div class="list-row"><div class="main"><div class="title">자동 조사</div>
       <div class="meta">${auto ? `자가 관리가 아래 섹션들을 주기적으로 돌립니다. 고르지 않은 일은 분석 모델(${esc(sm.base || '기본 선택')})을 따르고, 실패하면 모델 대체 순서로 넘어갑니다.` : '꺼져 있습니다 — 섹션은 모두 쉬고, 스토어 기준 출시·버전 맞추기만 계속합니다.'}</div></div>
       <input type="checkbox" class="switch" data-act="auto-research" aria-label="자동 조사" ${auto ? 'checked' : ''}></div>
     ${sm.sections.map((x) => {
       const on = x.enabled !== false && (auto || !x.toggle)
-      return `<div class="list-row"><div class="main"${on ? '' : ' style="opacity:.5"'}><div class="title">${esc(x.label)}</div><div class="meta">${esc(x.hint || '')}</div>${recLine(x.recommended, x.value || '', x.why)}</div>
-      <select name="sec:${esc(x.id)}" data-cur="${esc(x.value || '')}" style="min-width:240px">${opts(x.value || '', x.recommended)}</select>
-      ${x.toggle ? `<input type="checkbox" class="switch" data-act="sec-on" data-id="${esc(x.id)}" aria-label="${esc(x.label)}" ${x.enabled !== false ? 'checked' : ''} ${auto ? '' : 'disabled'}>` : '<span class="switch-gap"></span>'}</div>`
+      return `<div class="list-row sec-row"><div class="main"${on ? '' : ' style="opacity:.5"'}><div class="title">${esc(x.label)}</div><div class="meta">${esc(x.hint || '')}</div>${recLine(x.recommended, x.value || '', x.why)}</div>
+      <div class="sec-ctrl"><select name="sec:${esc(x.id)}" data-cur="${esc(x.value || '')}">${opts(x.value || '', x.recommended)}</select>
+      ${x.toggle ? `<input type="checkbox" class="switch" data-act="sec-on" data-id="${esc(x.id)}" aria-label="${esc(x.label)}" ${x.enabled !== false ? 'checked' : ''} ${auto ? '' : 'disabled'}>` : '<span class="switch-gap"></span>'}</div></div>`
     }).join('')}
       <div class="list-row"><div class="main"><div class="title">웹 조사는 Aside 로</div>
         <div class="meta">${a.installed ? '경쟁 제품·새 제품 조사 때 Aside 브라우저 에이전트가 스토어·웹사이트·리뷰를 직접 열어 봅니다 (읽기만, 제품마다 몇 분).' : 'aside CLI 가 없습니다 — 없으면 스토어 검색만 씁니다.'}</div></div>
         <input type="checkbox" class="switch" name="aside_enabled" data-act="aside-on" aria-label="웹 조사는 Aside 로" ${a.installed && a.enabled !== false ? 'checked' : ''} ${a.installed ? '' : 'disabled'}></div>
-      ${a.installed ? `<div class="list-row"><div class="main"><div class="title">Aside 모델</div>${recLine(a.recommended, am, '페이지를 여러 번 오가는 긴 조사라 속도와 품질의 균형')}</div>
-        <div class="row wrap" style="gap:8px"><select name="aside_model" style="min-width:200px">${asideOpts}</select>
+      ${a.installed ? `<div class="list-row sec-row"><div class="main"><div class="title">Aside 모델</div>${recLine(a.recommended, am, '페이지를 여러 번 오가는 긴 조사라 속도와 품질의 균형')}</div>
+        <div class="sec-ctrl sec-ctrl-aside"><select name="aside_model">${asideOpts}</select>
         <select name="aside_effort"><option value="">생각 깊이: Aside 기본</option>${(a.efforts || []).map((e) => `<option${e === a.effort ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select></div></div>
-      <div class="list-row aside-custom" hidden><div class="main"><div class="title">Aside 모델 직접 입력</div><div class="meta">${esc(asideHint)}</div></div>
-        <input name="aside_model_custom" placeholder="openai/gpt-5.6-sol" autocomplete="off" spellcheck="false" style="min-width:220px"></div>` : ''}
+      <div class="list-row sec-row aside-custom" hidden><div class="main"><div class="title">Aside 모델 직접 입력</div><div class="meta">${esc(asideHint)}</div></div>
+        <div class="sec-ctrl"><input name="aside_model_custom" placeholder="openai/gpt-5.6-sol" autocomplete="off" spellcheck="false"></div></div>` : ''}
     </div>
     <div class="row" style="margin-top:16px"><span class="spacer"></span><button class="btn primary">저장</button></div>
   </form>`

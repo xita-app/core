@@ -288,7 +288,7 @@ xita cli `xita connect` · `/models` 와 같은 코드(`xita_harness::connect`)�
 - `DELETE /v1/providers/{id}` → `{ok, lines}` (`editable` 인 것만).
 - `POST /v1/providers/{id}/models` → 모델 목록을 다시 받아 `{ok, models}`.
 - `PUT /v1/providers/default` body `{provider, model}` → 새 세션 기본 모델 (settings provider/model). 응답은 `GET /v1/providers` 와 같다.
-- `PUT /v1/providers/fallback` body `{chain: ["provider/model", …] | null}` → 모델 대체 순서 (settings `fallback`, `/fallback` 과 같은 값). `null` 은 config.toml `[fallback] chain` 으로 되돌리고 빈 목록은 끈다. 정의되지 않은 provider·형식 오류는 거절, 겹치면 하나만. `GET /v1/providers` 응답의 `fallback: {chain, custom}` 이 지금 값이다. loopback 만.
+- `PUT /v1/providers/fallback` body `{chain: ["provider/model", …] | null}` → 모델 대체 순서 (settings `fallback`, `/fallback` 과 같은 값). `null` 은 config.toml `[fallback] chain` 으로 되돌리고 빈 목록은 끈다. 정의되지 않은 provider·형식 오류는 거절, 겹치면 하나만. `GET /v1/providers` 응답의 `fallback: {chain, custom}` 이 지금 값이다. 키를 다루지 않으므로 토큰 인증만으로 어느 기기에서든 가능.
 
 ### 자가 관리 (`/v1/portfolio/autopilot`)
 

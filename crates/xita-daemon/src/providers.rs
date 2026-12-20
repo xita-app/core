@@ -1,7 +1,7 @@
 //! `/v1/providers` — xita 데스크탑·xita 웹의 모델 연결 관리 (CLI `xita connect`·`/models` 와 같은 코드).
 //!
-//! 키를 바꾸는 쓰기(추가·삭제·기본·대체·모델 갱신)는 같은 맥(loopback)에서 온 요청만 받는다.
-//! 목록 읽기는 토큰 인증만으로 어느 기기에서든 받는다 — 키 값은 응답에 싣지 않는다 (있는지만).
+//! 키를 바꾸는 쓰기(추가·삭제·기본·모델 갱신)는 같은 맥(loopback)에서 온 요청만 받는다.
+//! 목록 읽기와 모델 대체 순서 변경(`PUT /v1/providers/fallback`)은 키를 다루지 않으므로 토큰 인증만으로 어느 기기에서든 받는다.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -217,7 +217,7 @@ struct FallbackReq {
  * 변경 후 정책: xita 데스크탑·xita 웹 설정이 `PUT /v1/providers/fallback {chain}` 으로 같은 settings.toml `fallback` 을 고친다.
  *   `chain: null` 은 config 값으로 되돌리고, 빈 목록은 끈다. 정의되지 않은 provider·형식이 틀린 항목은 받지 않고, 겹치면 하나만 남긴다.
  * 변경 이유: 대체 순서를 화면에서 지정하게 (소유자 요청 2026-11-02).
- * 영향 범위: 턴 단위 모델 대체와 기획 위저드의 대체 순서. 같은 맥(loopback)에서 온 요청만.
+ * 영향 범위: 턴 단위 모델 대체와 기획 위저드의 대체 순서. 토큰 인증이 있으면 어느 기기에서든 변경 가능.
  */
 pub fn apply_fallback(home: &Path, chain: Option<Vec<String>>) -> Result<(), String> {
     let cfg = config::load(&layers(home)).map_err(|e| e.to_string())?;
@@ -242,14 +242,13 @@ pub fn apply_fallback(home: &Path, chain: Option<Vec<String>>) -> Result<(), Str
     settings::update(home, |s| s.fallback = chain).map(|_| ())
 }
 
-async fn set_fallback(
-    State(st): State<Shared>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Json(r): Json<FallbackReq>,
-) -> Json<Value> {
-    if let Err(e) = local(&addr) {
-        return e;
-    }
+/* 모델 대체 순서 원격 변경 허용 (변경, 2026-12-21)
+ * 변경 전 정책: PUT /v1/providers/fallback 도 loopback(local) 가드로 막혀 다른 기기(Tailscale)의 xita 웹에서 순서를 바꿀 수 없었다.
+ * 변경 후 정책: 토큰 인증만 통과하면 어느 기기에서든 settings.toml 의 fallback 순서를 바꿀 수 있다(키·provider 정의는 건드리지 않는다).
+ * 변경 이유: 원격 웹 설정에서 대체모델 순서를 조정할 때 `providers can only be managed from this machine` 오류가 뜨던 문제 해결.
+ * 영향 범위: PUT /v1/providers/fallback 만. 키를 다루는 POST/DELETE /v1/providers·models·default 의 loopback 가드는 그대로.
+ */
+async fn set_fallback(State(st): State<Shared>, Json(r): Json<FallbackReq>) -> Json<Value> {
     match apply_fallback(&st.home, r.chain).and_then(|()| list_json(&st.home)) {
         Ok(v) => Json(v),
         Err(e) => fail(e),

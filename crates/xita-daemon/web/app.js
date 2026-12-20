@@ -891,9 +891,16 @@ function deskCard(c, where = deskWhere(c)) {
       ${r.text ? deskFold(`r:${c.id}`, '<span class="small">보고 전체</span>', `<div class="msg assistant desk-md">${renderMd(r.text, { preview: false })}</div>`) : ''}`
     tools = b('done', '확인', 'btn primary sm') + (r.session || c.session ? b('chat', '대화에서 이어가기') : '') + b('todo', '할 일로') + b('reprocess', '다시 처리', 'btn ghost sm')
   } else {
+    /* 지난 것 대화 보기 (변경)
+     * 변경 전 정책: 지난 것 카드에는 '할 일 열기/메모 열기'와 '다시 꺼내기'만 있었다.
+     * 변경 후 정책: 카드에 연결된 세션(`c.report?.session || c.session`)이 있으면 '대화 보기' 버튼을 함께 표시한다.
+     * 변경 이유: 지난 결정에서도 논의·처리했던 대화를 바로 다시 열어 볼 수 있게 개선.
+     * 영향 범위: xita 웹 보고함 지난 것 탭(`deskCard`). */
     flags.push(`<span class="chip" style="--c:var(--gray)">${esc(pastLabel(c))}</span>`)
     if (c.status === 'deleted' && c.note) body = `<div class="small muted desk-note">메모 · ${esc(c.note)}</div>`
-    tools = (c.change ? `<button type="button" class="btn sm" data-act="desk-change" data-id="${esc(c.change)}" data-product="${esc(c.product || '')}">${deskIsMemo(c, c.change) ? '메모 열기' : '할 일 열기'}</button>` : '')
+    const sid = c.report?.session || c.session
+    tools = (sid ? b('chat', '대화 보기') : '')
+      + (c.change ? `<button type="button" class="btn sm" data-act="desk-change" data-id="${esc(c.change)}" data-product="${esc(c.product || '')}">${deskIsMemo(c, c.change) ? '메모 열기' : '할 일 열기'}</button>` : '')
       + b('reopen', '다시 꺼내기', 'btn ghost sm')
   }
   const why = c.why || c.action
@@ -2618,10 +2625,30 @@ async function activityPage(tab, product) {
     return `${head}<div class="card section">${events.length ? `<div class="list">${events.map((e) => `<div class="list-row"><div class="main"><div class="title">${esc(e.title || EVENT_LABEL[e.event_type || e.eventType] || e.event_type || e.eventType || '')}</div>
       <div class="meta">${esc(EVENT_LABEL[e.event_type || e.eventType] || '')}${e.product && !product ? ` · ${esc(productName(e.product))}` : ''}</div></div><span class="faint small">${esc(ago(e.ts) || '')}</span></div>`).join('')}</div>` : '<div class="empty">아직 기록이 없습니다.</div>'}</div>`
   }
+  /* 활동 날짜별 프로젝트 묶기 (변경)
+   * 변경 전 정책: 날짜별 카드 안에 전 제품 커밋을 프로젝트 구분 없이 시각 역순으로 한 줄씩 나열했다.
+   * 변경 후 정책: 모든 제품 보기에서는 날짜 안에서 프로젝트별로 한 번 더 묶어 프로젝트 이름·건수 아래에 커밋을 표시한다.
+   *   특정 제품 필터가 켜져 있으면 기존처럼 날짜 아래 바로 커밋을 나열한다.
+   * 변경 이유: 여러 프로젝트 커밋이 섞인 날짜별 활동에서 프로젝트별 변경 흐름을 한눈에 파악하기 쉽게 개선.
+   * 영향 범위: xita 웹 활동 화면 커밋 탭(`activityPage`). */
   const days = new Map()
   for (const e of r.entries || []) days.set(e.date, [...(days.get(e.date) || []), e])
-  const body = [...days].map(([date, list]) => `<div class="card section"><div class="card-head"><h3>${esc(date)}</h3><span class="faint small">${list.length}건</span></div>
-    ${list.map((c) => `<div class="commit"><code>${esc(c.hash)}</code><span class="ellipsis" style="flex:1">${esc(c.title)}</span><span class="faint small">${product ? '' : `${esc(c.app)} · `}${esc(String(c.when || '').slice(11))}</span></div>`).join('')}</div>`).join('')
+  const commitRow = (c) => `<div class="commit"><code>${esc(c.hash)}</code><span class="ellipsis" style="flex:1">${esc(c.title)}</span><span class="faint small">${esc(String(c.when || '').slice(11))}</span></div>`
+  const body = [...days].map(([date, list]) => {
+    let inner
+    if (product) {
+      inner = list.map(commitRow).join('')
+    } else {
+      const groups = new Map()
+      for (const c of list) {
+        const key = c.product || c.app || ''
+        if (!groups.has(key)) groups.set(key, { product: c.product, app: c.app || c.product || '', rows: [] })
+        groups.get(key).rows.push(c)
+      }
+      inner = [...groups.values()].map((g) => `<div class="commit-group"><div class="commit-group-head">${g.product ? `<a href="#/p/${enc(g.product)}">${esc(g.app)}</a>` : `<span>${esc(g.app)}</span>`}<span class="faint small">${g.rows.length}건</span></div>${g.rows.map(commitRow).join('')}</div>`).join('')
+    }
+    return `<div class="card section"><div class="card-head"><h3>${esc(date)}</h3><span class="faint small">${list.length}건</span></div>${inner}</div>`
+  }).join('')
   return `${head}${body || '<div class="card empty">커밋이 없습니다.</div>'}`
 }
 

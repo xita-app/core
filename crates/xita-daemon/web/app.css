@@ -394,6 +394,11 @@ th.num, td.num { text-align: right; }
 .commit { display: flex; gap: 10px; font-size: 13px; padding: 6px 0; border-top: 1px solid var(--border); }
 .commit:first-child { border-top: 0; }
 .commit code { font: 12px ui-monospace, "SF Mono", Menlo, monospace; color: var(--text-3); flex: none; }
+.commit-group + .commit-group { margin-top: 14px; }
+.commit-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 2px 0 6px; font-size: 12px; font-weight: 600; color: var(--text-2); border-bottom: 1px solid var(--border); }
+.commit-group-head a { color: inherit; text-decoration: none; }
+.commit-group-head a:hover { color: var(--accent); text-decoration: underline; }
+.commit-group-head + .commit { border-top: 0; }
 .review { padding: 10px 0; border-top: 1px solid var(--border); font-size: 13px; }
 .review:first-child { border-top: 0; padding-top: 0; }
 .stars { color: var(--orange); letter-spacing: 1px; font-size: 12px; }

@@ -2695,9 +2695,18 @@ fn connect_picker(profiles: &[(String, String)]) -> Picker {
     )
 }
 
+/* 팝업 키 가로채기 (변경)
+ * 변경 전 정책: 수정자에서 SHIFT 만 뺀 나머지가 비어 있으면 팝업이 Enter 를 가로채서, 팝업이 뜬 상태에서 Shift+Enter 를 눌러도
+ *   줄바꿈 대신 팝업 완성·전송으로 넘어갔다.
+ * 변경 후 정책: Enter 에 SHIFT 가 붙어 있으면 팝업이 가로채지 않고 입력창 개행(`on_key`)으로 넘긴다.
+ * 변경 이유: 작업 중·평소 입력 중 팝업이 뜬 상태에서도 Shift+Enter 개행이 일관되게 동작하게 개선.
+ * 영향 범위: TUI 입력창 자동완성 팝업(`on_popup_key`). 일반 Enter·Tab·화살표 동작은 그대로. */
 /// 명령 팝업이 떠 있을 때 ↑↓·Tab·Enter·Esc 를 가로챈다. 처리했으면 true.
 fn on_popup_key(app: &mut App, k: KeyEvent, runner: &Arc<Backend>, tx: &mpsc::UnboundedSender<UiMsg>) -> bool {
     if !k.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+        return false;
+    }
+    if k.code == KeyCode::Enter && k.modifiers.contains(KeyModifiers::SHIFT) {
         return false;
     }
     let items = popup_items(app);
@@ -2829,10 +2838,18 @@ fn on_edit_event(app: &mut App, ev: Event, runner: &Arc<Backend>, tx: &mpsc::Unb
          * 변경 이유: 긴 붙여넣기가 한 줄 입력창을 어지럽히고 무엇이 붙었는지 안 보였다.
          * 영향 범위: TUI 입력창의 붙여넣기. 선택기·프롬프트 창의 붙여넣기는 그대로.
          */
+        /* 붙여넣기 개행 처리 (변경)
+         * 변경 전 정책: 끝 개행을 모두 잘라내어 단독 개행(`\n`·`\r\n`)이 붙여넣기로 들어오면 빈 글자가 되어 아무 반응도 없었다.
+         * 변경 후 정책: `\r\n`·`\r` 를 `\n` 으로 맞춘 뒤, 원문이 개행만으로 이루어져 있으면 입력창에 `\n` 을 넣는다.
+         *   글자가 있는 한 줄·여러 줄 붙여넣기는 기존 규칙을 유지한다.
+         * 변경 이유: 터미널·원격 클라이언트가 Shift+Enter 를 개행 붙여넣기로 넘길 때 무시되지 않게 개선.
+         * 영향 범위: TUI 입력창의 `Event::Paste` 처리. */
         Event::Paste(s) => {
-            let s = s.replace("\r\n", "\n");
+            let s = s.replace("\r\n", "\n").replace('\r', "\n");
             let t = s.trim_end_matches('\n');
-            if t.contains('\n') {
+            if t.is_empty() && !s.is_empty() {
+                insert(app, '\n');
+            } else if t.contains('\n') {
                 attach_paste(app, t);
             } else {
                 for c in t.chars() {
@@ -2884,7 +2901,14 @@ fn on_key(app: &mut App, k: KeyEvent, runner: &Arc<Backend>, tx: &mpsc::Unbounde
             });
         }
         KeyCode::BackTab if app.busy.is_none() => run_command(app, runner, tx, "/mode next".into()),
+        /* 개행 문자 키 처리 (변경)
+         * 변경 전 정책: `Ctrl+J` 와 `Shift/Alt+Enter` 만 개행으로 처리해, `Char('\r')` 은 보이지 않는 제어 문자로 들어가고
+         *   `Ctrl+Char('\n'|'\r')` 은 무시되어 아무 반응이 없었다.
+         * 변경 후 정책: `KeyCode::Char('\n' | '\r')` 도 수정자와 무관하게 `\n` 개행으로 넣는다.
+         * 변경 이유: 터미널·멀티플렉서별 Shift+Enter / LF·CR 전달 편차로 개행이 무시되는 현상 방지.
+         * 영향 범위: TUI 입력창 `on_key` 의 개행 처리. */
         KeyCode::Char('j') if ctrl => insert(app, '\n'),
+        KeyCode::Char('\n' | '\r') => insert(app, '\n'),
         KeyCode::Enter if alt || shift => insert(app, '\n'),
         KeyCode::Enter => submit(app, runner, tx),
         // 응답 중 Tab: 지금 턴에 끼우지 않고 끝나면 보낸다 (queue)
@@ -6509,5 +6533,43 @@ mod tests {
         let chars: Vec<char> = "가나다\nx".chars().collect();
         assert_eq!(cursor_pos(&chars, 2, 4), (1, 0), "폭 4 에서 '가나' 뒤는 다음 줄 처음");
         assert_eq!(cursor_pos(&chars, 5, 4), (2, 1));
+    }
+
+    #[test]
+    fn shift_enter_and_newline_variants_work_while_busy_and_with_popup() {
+        let tmp = std::env::temp_dir().join(format!("xita-tui-nl-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let _ = std::fs::write(tmp.join("hello.txt"), "hi");
+        let mut app = App::new(tmp.clone());
+        app.status.cwd = tmp.display().to_string();
+        app.busy = Some((Some(Cancel::default()), Instant::now(), "생각 중".into()));
+        let runner = Arc::new(Backend::Setup(xita_harness::config::Layers {
+            home: tmp.clone(),
+            profile: None,
+            patches: vec![],
+        }));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let key = |c: KeyCode, m: KeyModifiers| Event::Key(KeyEvent::new(c, m));
+
+        // 작업 중 일반 입력에서 Shift+Enter 는 전송하지 않고 개행한다
+        app.set_input("첫째 줄");
+        on_terminal_event(&mut app, key(KeyCode::Enter, KeyModifiers::SHIFT), &runner, &tx);
+        assert_eq!(app.input_text(), "첫째 줄\n");
+        assert!(app.steering.is_empty(), "Shift+Enter 로 steer 전송되면 안 된다");
+
+        // `@` 자동완성 팝업이 열린 상태에서도 Shift+Enter 는 팝업이 가로채지 않고 개행한다
+        app.set_input("@hel");
+        refresh_at_dir(&mut app);
+        assert!(!popup_items(&app).is_empty(), "@hel 팝업이 열려 있어야 한다");
+        on_terminal_event(&mut app, key(KeyCode::Enter, KeyModifiers::SHIFT), &runner, &tx);
+        assert_eq!(app.input_text(), "@hel\n");
+
+        // Char('\r')·Ctrl+Char('\n')·단독 개행 붙여넣기도 모두 개행으로 들어간다
+        app.set_input("a");
+        on_terminal_event(&mut app, key(KeyCode::Char('\r'), KeyModifiers::NONE), &runner, &tx);
+        on_terminal_event(&mut app, key(KeyCode::Char('\n'), KeyModifiers::CONTROL), &runner, &tx);
+        on_terminal_event(&mut app, Event::Paste("\r\n".into()), &runner, &tx);
+        assert_eq!(app.input_text(), "a\n\n\n");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -318,6 +318,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .desk-rec-icon { flex: none; width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; color: var(--text-2); background: var(--surface-2); }
 .desk-rec-icon svg { width: 15px; height: 15px; }
 .desk-rec-detail { color: var(--text-2); margin-top: 4px; }
+.desk-notes { padding: 14px 0; border-top: 1px solid var(--border); }
+.desk-list > .desk-notes:first-child { border-top: 0; padding-top: 0; }
+.desk-notes ul { margin: 8px 0; padding-left: 18px; color: var(--text-2); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .linkish { border: 0; background: transparent; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-align: left; }
 .linkish:hover { text-decoration: underline; }
 .desk-signals > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }

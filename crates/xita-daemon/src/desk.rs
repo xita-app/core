@@ -25,8 +25,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 pub use xita_domain::desk::{
-    Desk, Entry, Fail, STOPPED_TEXT, Step, apply, card, find_in_report, later_until, make_todo, record_key,
-    set_dismissed,
+    Desk, Entry, Fail, STOPPED_TEXT, Step, apply, card, find_in_report, follow_change, later_until, make_todo,
+    record_key, set_dismissed,
 };
 
 use crate::Shared;
@@ -232,11 +232,13 @@ pub async fn act(st: &Shared, id: &str, req: &ActReq) -> Result<Value, Fail> {
             let note = req.note.as_deref().map(str::trim).unwrap_or_default().to_string();
             step(Step::Delete { reason, note })?;
             set_dismissed(&root, id, true);
+            follow_change(&st.ws, &item, true);
         }
         "done" => step(Step::Done)?,
         "reopen" => {
             step(Step::Reopen)?;
             set_dismissed(&root, id, false);
+            follow_change(&st.ws, &item, false);
         }
         "cancel" => {
             step(Step::Cancel)?;
@@ -519,7 +521,7 @@ mod tests {
         assert_eq!(ids(&v["past"]), ["a11", "a12", "a5", "a3"], "할 일·확인·삭제·기한 전 나중에, 최근 순");
         assert_eq!(v["past"][2]["reason"], "wrong");
         assert_eq!(v["past"][0]["change"], "app-c");
-        assert_eq!(v["counts"], json!({"decide": 5, "working": 2, "reports": 3}));
+        assert_eq!(v["counts"], json!({"decide": 5, "working": 2, "reports": 2}), "처리 보고 1 + 내용 보고 묶음 1");
         assert_eq!(v["analysis"]["at"], "2026-11-13T00:30:00.000Z");
         assert_eq!(v["analysis"]["errors"], json!(["x"]));
         // 같은 기록은 같은 열쇠
@@ -540,6 +542,57 @@ mod tests {
         let mut busy = in_progress(&root, Some("app"));
         busy.sort();
         assert_eq!(busy, ["제안 a10", "제안 a11", "제안 a14", "제안 a4", "제안 a7", "제안 a8", "제안 a9"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 자동 조사 제안은 결정할 것 카드로, 바뀐 것 없는 기록은 빼고, 나머지 내용 보고는 몇 줄이든 1건으로 센다
+    #[test]
+    fn auto_proposals_become_cards_and_notes_count_once() {
+        let root = tmp("split");
+        let _ = load(&root);
+        let ws = Workspace::open(&root);
+        let mut c = xita_domain::doc::Doc::default();
+        for (k, v) in
+            [("product", "app"), ("name", "자동 백업"), ("status", "IDEA"), ("origin", "agent"), ("goal", "백업 추가")]
+        {
+            c.set(k, v);
+        }
+        ws.upsert("change", "c1", c).unwrap();
+        let row = |kind: &str, target: &str, reason: &str| json!({"at": "2026-11-13T06:00:00.000Z", "kind": kind, "product": "app", "target": target, "reason": reason});
+        let mut new = row("new", "c1", "경쟁 앱에는 있다");
+        new["name"] = json!("자동 백업");
+        new["by"] = json!("autopilot:competitor");
+        let log = [
+            new,
+            row("research", "i1", "요약"),
+            row("triage", "", "제안 6개 중 합침 0 · 이미 있는 할 일과 겹쳐 뺌 2"),
+            row("judge", "app", "할 일 7개 판정: 끝남 0 · 불필요 0 · 유지 7"),
+            row("judge", "app2", "할 일 6개 판정: 끝남 1 · 불필요 0 · 유지 5"),
+            row("review", "abc", "코드 리뷰 (abc까지): 결함 높음 0 · 중간 0 · 낮음 0"),
+        ];
+        let text: String = log.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::create_dir_all(root.join("monitor")).unwrap();
+        std::fs::write(autopilot::log_path(&root), text).unwrap();
+        let (today, secs) = (dates::parse_day("2026-11-13").unwrap(), iso_secs("2026-11-13T12:00:00.000Z").unwrap());
+        let v = overview(&root, today, secs);
+        assert_eq!(v["counts"], json!({"decide": 1, "working": 0, "reports": 1}), "{v}");
+        assert_eq!(ids(&v["reports"]), ["judge", "triage", "research"], "바뀐 것 없는 판정·결함 없는 리뷰는 뺀다");
+        let card = &v["decide"][0];
+        assert_eq!((card["title"].as_str(), card["action"].as_str()), (Some("자동 백업"), Some("백업 추가")));
+        // 모두 확인은 내용 보고만 닫는다. 제안은 결정할 때까지 남는다
+        ack(&root, &[], true, secs).unwrap();
+        assert_eq!(overview(&root, today, secs)["counts"], json!({"decide": 1, "working": 0, "reports": 0}));
+        // 할 일로: 새로 만들지 않고 이미 있는 할 일을 소유자 것으로 올린다
+        let item = json!({"title": "자동 백업", "product": "app", "change": "c1"});
+        assert_eq!(make_todo(&ws, "x", &item).unwrap(), "c1");
+        assert_eq!(ws.list("change").unwrap().len(), 1);
+        assert_eq!(ws.read("change", "c1").unwrap().unwrap().get_str("origin"), Some("owner"));
+        // 지우면 할 일도 취소돼 카드가 사라지고, 되살리면 둘 다 돌아온다
+        follow_change(&ws, &item, true);
+        assert_eq!(ws.read("change", "c1").unwrap().unwrap().get_str("status"), Some("CANCELLED"));
+        assert_eq!(overview(&root, today, secs)["counts"]["decide"], 0);
+        follow_change(&ws, &item, false);
+        assert_eq!(overview(&root, today, secs)["counts"]["decide"], 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

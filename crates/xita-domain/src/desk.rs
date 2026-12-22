@@ -500,20 +500,82 @@ fn record(r: &Value) -> Value {
     })
 }
 
-fn open_records(root: &Path, d: &Desk, now_secs: u64) -> Vec<Value> {
+/// 되돌리지 않은 최근 자동 정리 기록 원본 (새것부터)
+fn recent_rows(root: &Path, now_secs: u64) -> Vec<Value> {
     let text = std::fs::read_to_string(monitor_dir(root).join("autopilot.jsonl")).unwrap_or_default();
     let rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-    let undone: HashSet<&str> =
-        rows.iter().filter(|r| r["kind"] == "undo").filter_map(|r| r["op_id"].as_str()).collect();
+    let undone: HashSet<String> =
+        rows.iter().filter(|r| r["kind"] == "undo").filter_map(|r| r["op_id"].as_str().map(str::to_string)).collect();
     let since = now_secs.saturating_sub(RECORD_DAYS * 86_400);
-    rows.iter()
+    rows.into_iter()
         .rev()
         .filter(|r| r["kind"] != "undo")
         .filter(|r| r["op_id"].as_str().is_none_or(|op| !undone.contains(op)))
         .filter(|r| r["at"].as_str().and_then(iso_secs).is_some_and(|t| t >= since))
+        .collect()
+}
+
+/// 소유자가 할지 말지 정해야 하는 기록: 조사·조언·리뷰·크래시에서 나온 새 할 일과 새 제품 아이디어
+fn is_proposal(r: &Value) -> bool {
+    r["kind"] == "idea" || (r["kind"] == "new" && r["by"].as_str().is_some_and(|b| b.starts_with("autopilot:")))
+}
+
+/// 알릴 것이 없는 기록: 바뀐 것 없는 할 일 판정, 결함 없는 코드 리뷰
+fn is_quiet(r: &Value) -> bool {
+    let why = r["reason"].as_str().unwrap_or_default();
+    match r["kind"].as_str() {
+        Some("judge") => why.contains("끝남 0 · 불필요 0 ·"),
+        Some("review") => why.ends_with("결함 높음 0 · 중간 0 · 낮음 0"),
+        _ => false,
+    }
+}
+
+/* 내용 보고와 결정할 제안 나누기 (변경, 2026-12-22)
+ * 변경 전 정책: 확인 안 한 자동 정리 기록을 종류와 상관없이 전부 '확인할 보고'에 한 줄씩 올리고 한 건씩 셌다. 조사가 찾은
+ *   제안도 '새 할 일' 기록으로만 보여 결정할 것에 없었고, 바뀐 것 없는 판정·결함 없는 코드 리뷰도 매번 쌓였다.
+ * 변경 후 정책: 자동 조사가 만든 제안(is_proposal)은 '결정할 것'의 제안 카드로 올린다(이미 만든 할 일에 이어진다).
+ *   알릴 것이 없는 기록(is_quiet)은 보이지 않는다. 나머지 기록은 내용 보고로, 화면이 한 묶음 글로 보이고 숫자도 묶음 하나로 센다.
+ * 변경 이유: 내용만 알리는 보고는 한 번에 확인하고, 실제 진행이 필요한 것만 결정하게 (사용자 요청 2026-12-22).
+ * 영향 범위: `/v1/desk` 의 decide·reports·counts 와 '모두 확인' 대상. 기록 파일(autopilot.jsonl)과 응답 모양은 그대로다. */
+fn open_records(root: &Path, d: &Desk, now_secs: u64) -> Vec<Value> {
+    recent_rows(root, now_secs)
+        .iter()
+        .filter(|r| !is_proposal(r) && !is_quiet(r))
         .filter(|r| !d.acked.contains_key(&record_key(r)))
         .take(RECORD_MAX)
         .map(record)
+        .collect()
+}
+
+/// 기록 하나를 제안 내용으로. 이어진 할 일이 아이디어 단계가 아니면(이미 시작·취소·삭제) None
+fn proposal_item(ws: &Workspace, d: &Desk, r: &Value) -> Option<Value> {
+    let target = r["target"].as_str()?;
+    let idea = r["kind"] == "idea";
+    let doc = ws.read(if idea { "workbench" } else { "change" }, target).ok()??;
+    if !idea && !doc.get_str("status").unwrap_or("IDEA").eq_ignore_ascii_case("IDEA") {
+        return None;
+    }
+    // 조언에서 온 것은 그 조언의 종류·영향을 그대로 쓴다
+    let origin = d.advice.values().find(|e| e.change.as_deref() == Some(target)).map(|e| &e.item);
+    let (kind, impact) = match r["by"].as_str().unwrap_or_default() {
+        "autopilot:quality" => ("error", "high"),
+        "autopilot:issues" | "autopilot:advice" => ("work", "medium"),
+        _ => ("feature", "medium"),
+    };
+    let from = |k: &str, or: &str| origin.and_then(|o| o[k].as_str()).unwrap_or(or).to_string();
+    Some(json!({
+        "id": record_key(r), "product": r["product"], "kind": from("kind", kind), "impact": from("impact", impact),
+        "title": r["name"], "why": r["reason"], "action": doc.get_str("goal").unwrap_or_default(), "change": target,
+    }))
+}
+
+/// 자동 조사가 만든, 아직 확인하지 않은 제안 (새것부터)
+fn proposals(root: &Path, d: &Desk, now_secs: u64) -> Vec<Value> {
+    let ws = Workspace::open(root);
+    recent_rows(root, now_secs)
+        .iter()
+        .filter(|r| is_proposal(r) && !d.acked.contains_key(&record_key(r)))
+        .filter_map(|r| proposal_item(&ws, d, r))
         .collect()
 }
 
@@ -527,7 +589,11 @@ pub fn report_advice(root: &Path) -> (Value, Vec<Value>) {
 }
 
 pub fn find_in_report(root: &Path, id: &str) -> Option<Value> {
-    report_advice(root).1.into_iter().find(|a| a["id"] == id)
+    report_advice(root)
+        .1
+        .into_iter()
+        .find(|a| a["id"] == id)
+        .or_else(|| proposals(root, &load_raw(root), now_secs()).into_iter().find(|a| a["id"] == id))
 }
 
 fn in_decide(e: &Entry, today: i64) -> bool {
@@ -552,6 +618,13 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
             Some(_) => {}
         }
     }
+    for a in proposals(root, d, now_secs) {
+        let Some(id) = a["id"].as_str() else { continue };
+        // 이미 정한 것은 아래에서 상태대로 나간다
+        if !dismissed(id) && !d.advice.contains_key(id) && seen.insert(id.to_string()) {
+            decide.push(card(id, &a, None));
+        }
+    }
     let mut rest: Vec<(&String, &Entry)> = d
         .advice
         .iter()
@@ -573,9 +646,10 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
             (at, card(id, &e.item, Some(e)))
         })
         .collect();
-    reports.extend(
-        open_records(root, d, now_secs).into_iter().map(|r| (r["at"].as_str().unwrap_or_default().to_string(), r)),
-    );
+    let records = open_records(root, d, now_secs);
+    // 내용 보고는 몇 줄이든 한 묶음이라 1건으로 센다
+    let report_count = reports.len() + usize::from(!records.is_empty());
+    reports.extend(records.into_iter().map(|r| (r["at"].as_str().unwrap_or_default().to_string(), r)));
     reports.sort_by(|a, b| b.0.cmp(&a.0));
     let reports: Vec<Value> = reports.into_iter().map(|(_, v)| v).collect();
 
@@ -591,7 +665,7 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
 
     json!({
         "ok": true,
-        "counts": {"decide": decide.len(), "working": working.len(), "reports": reports.len()},
+        "counts": {"decide": decide.len(), "working": working.len(), "reports": report_count},
         "decide": decide, "working": working, "reports": reports, "past": past,
         "analysis": analysis,
     })
@@ -650,8 +724,45 @@ pub fn later_until(until: Option<&str>, today: i64) -> Result<String, Fail> {
     }
 }
 
-/// 제안을 할 일(IDEA) 또는 메모함(제품 없음)으로 만든다
+/* 자동 조사 제안의 할 일 맞추기 (새, 2026-12-22)
+ * 변경 전 정책: 없음. 자동 조사가 만든 할 일은 보고함 카드가 아니어서 삭제·되살리기가 할 일에 닿지 않았다.
+ * 변경 후 정책: 이미 만든 할 일이 있는 제안을 지우면 아이디어 단계인 그 할 일을 취소하고, 되살리면 취소한 것을 아이디어로 돌린다.
+ * 변경 이유: 지운 제안이 할 일로 남거나, 되살린 제안이 카드로 돌아오지 않는 일을 막는다 (사용자 요청 2026-12-22).
+ * 영향 범위: 제안 내용에 `change` 가 있는 카드의 할 일 하나. 이미 시작한 할 일과 제품 아이디어 메모는 건드리지 않는다. */
+pub fn follow_change(ws: &Workspace, item: &Value, deleted: bool) {
+    let Some(cid) = item["change"].as_str() else { return };
+    let Ok(Some(mut d)) = ws.read("change", cid) else { return };
+    let status = d.get_str("status").unwrap_or("IDEA").to_ascii_uppercase();
+    if deleted && status == "IDEA" {
+        let _ = crate::work::move_change(ws, cid, "CANCELLED", Some("보고함에서 제안을 지웠습니다"));
+    } else if !deleted && status == "CANCELLED" {
+        d.set("status", "IDEA");
+        d.set("stage", "idea");
+        d.set("last_note", "보고함에서 제안을 다시 꺼냈습니다");
+        if ws.journal("change", cid, "보고함 제안 되살리기").is_ok() {
+            let _ = ws.upsert("change", cid, d);
+        }
+    }
+}
+
+/// 자동 조사가 이미 만든 할 일(제품 아이디어는 메모)을 소유자 것으로 올린다. 문서가 없으면 None
+fn adopt_existing(ws: &Workspace, item: &Value) -> Option<String> {
+    let target = item["change"].as_str()?;
+    let (kind, mut d) =
+        ["change", "workbench"].into_iter().find_map(|k| ws.read(k, target).ok().flatten().map(|d| (k, d)))?;
+    if d.get_str("origin") != Some("owner") {
+        d.set("origin", "owner");
+        ws.journal(kind, target, "보고함 제안을 할 일로").ok()?;
+        ws.upsert(kind, target, d).ok()?;
+    }
+    Some(target.to_string())
+}
+
+/// 제안을 할 일(IDEA) 또는 메모함(제품 없음)으로 만든다. 자동 조사가 이미 만들어 둔 것이 있으면 그것을 쓴다
 pub fn make_todo(ws: &Workspace, id: &str, item: &Value) -> Result<String, Fail> {
+    if let Some(existing) = adopt_existing(ws, item) {
+        return Ok(existing);
+    }
     let s = |k: &str| item[k].as_str().unwrap_or_default().trim().to_string();
     let (title, why, action) = (s("title"), s("why"), s("action"));
     if title.is_empty() {
@@ -757,11 +868,13 @@ pub fn act_local(
             let note = note.map(str::trim).unwrap_or_default().to_string();
             step(Step::Delete { reason, note })?;
             set_dismissed(root, id, true);
+            follow_change(ws, &item, true);
         }
         "done" => step(Step::Done)?,
         "reopen" => {
             step(Step::Reopen)?;
             set_dismissed(root, id, false);
+            follow_change(ws, &item, false);
         }
         other => return Err(Fail::new("DESK_ACTION", format!("로컬에서 지원하지 않는 동작입니다: {other}"))),
     }

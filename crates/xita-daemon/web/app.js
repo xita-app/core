@@ -428,16 +428,34 @@ async function loadDesk() {
  *   다른 폴더로 열렸다가 바뀌며 이 탭에서 보던 대화 기억이 지워진다(새로고침 대화 복원이 깨짐).
  * 변경 이유: 웹 새로고침 첫 화면이 몇 초씩 걸렸다 (사용자 2026-12-11).
  * 영향 범위: 웹을 처음 열 때(새로고침 포함)의 그리기 순서. 받는 데이터·화면 내용은 그대로다. */
-async function loadAll(withPortfolio = true) {
-  const jobs = [loadWorkspace(), loadAdvice(), loadApprovals(), loadRuns(), loadAutopilot(), loadDesk()]
+async function loadAll(withPortfolio = true, withDesk = true) {
+  const jobs = [loadWorkspace(), loadAdvice(), loadApprovals(), loadRuns(), loadAutopilot()]
+  if (withDesk) jobs.push(loadDesk())
   if (withPortfolio) jobs.push(loadPortfolio())
   const results = await Promise.allSettled(jobs)
   const bad = results.find((r) => r.status === 'rejected')
   if (bad) toast(bad.reason?.message || String(bad.reason), 'error')
 }
 
+/* 보고함 먼저 그리기 (변경, 2026-12-22)
+ * 변경 전 정책: 보고함으로 열어도 할 일 전체 목록(압축해도 수백 KB)을 다 받은 뒤에야 그렸다. 메뉴로 다시 들어올 때도 이미 받은
+ *   보고함을 두고 새로 받을 때까지 기다렸다.
+ * 변경 후 정책: 보고함으로 열면 보고함 데이터만 오면 바로 그리고, 나머지가 오면 제품 이름·배지를 채워 다시 그린다.
+ *   다시 들어올 때는 받아 둔 보고함을 바로 보이고, 뒤에서 받은 것이 달라졌을 때만 다시 그린다 (refreshDeskPage).
+ * 변경 이유: 보고함 조회가 느리다, 특히 원격 접속 (사용자 2026-12-22).
+ * 영향 범위: 웹 보고함을 여는 순서. 받는 데이터·화면 내용은 그대로다. */
 async function bootLoad() {
   const portfolio = loadPortfolio().then(() => true, (e) => { toast(e.message || String(e), 'error'); return false })
+  if (onDeskPage()) {
+    const rest = loadAll(false, false)
+    await render()
+    await Promise.all([rest, portfolio])
+    // 그사이 다른 화면으로 갔으면 그 화면을 다 받은 값으로 다시 그린다
+    if (!onDeskPage()) await render()
+    else if (deskQuiet()) paintDesk()
+    else renderNav(route())
+    return
+  }
   await loadAll(false)
   // 제품 채팅은 폴더를 현황에서 알아낸다 — render() 의 채팅 판정과 같은 규칙
   const parts = route().slice(2).split('/').map(decodeURIComponent)
@@ -662,6 +680,11 @@ async function render() {
       case 'board': await loadRuns(); main.innerHTML = boardPage(parts[1] || ''); scheduleBoardRefresh(); break
       case 'plan': main.innerHTML = parts[1] ? await planPage(parts[1]) : await planListPage(); scrollPlan(); hydrateAssetThumbs(); break
       case 'desk':
+        if (state.desk) {
+          main.innerHTML = deskPage(parts[1])
+          refreshDeskPage()
+          break
+        }
         await loadDesk()
         renderNav(r)
         main.innerHTML = deskPage(parts[1])
@@ -991,8 +1014,36 @@ function deskRecord(r) {
   </div>`
 }
 
-/** 확인할 보고 한 줄 (처리 보고 카드 또는 자동 정리 기록) */
-const deskReport = (x) => (x.type === 'record' ? deskRecord(x) : deskCard(x, 'reports'))
+/** 내용 보고 한 줄 글: 무엇을 했는지만 */
+function deskNoteText(r) {
+  const name = r.name || r.target || ''
+  const what = r.kind === 'move' ? `${name}: ${r.from ? `${term(r.from)} → ` : ''}${term(r.to || '')}`
+    : r.kind === 'version' ? `${r.from ? `${r.from} → ` : ''}${r.to || ''}`
+      : r.kind === 'release' ? `${name} 출시됨`
+        : r.name || r.reason || name
+  return `${r.product ? `${productName(r.product)} · ` : ''}${AP_KIND[r.kind] || '자동 정리'} — ${what}`
+}
+
+/* 내용 보고 묶음 (변경, 2026-12-22)
+ * 변경 전 정책: 자동 정리 기록마다 아이콘·자세히·되돌리기·확인이 붙은 줄을 하나씩 보여, 하나하나 확인해야 했다.
+ * 변경 후 정책: 기록을 한 카드에 글로만 모으고 '확인' 하나로 모두 닫는다. 되돌리기·대상 열기는 접힌 '자세히' 안에 둔다.
+ *   실제 진행이 필요한 제안은 데몬이 '결정할 것' 카드로 올린다.
+ * 변경 이유: 내용만 알리는 보고가 너무 많았다 (사용자 요청 2026-12-22). xita 데스크탑과 같은 구성·문구.
+ * 영향 범위: 보고함 확인할 보고, 제품 개요 '이 제품 제안'. */
+function deskNotes(records, scope = 'all') {
+  if (!records.length) return ''
+  const dis = state.deskBusy.has('*') ? ' disabled' : ''
+  return `<div class="desk-notes">
+    <div class="row"><b>이렇게 작업했습니다</b><span class="small muted">${int(records.length)}건</span><span class="spacer"></span>
+      <button type="button" class="btn sm" data-act="desk-ack-notes" data-keys="${esc(records.map((r) => r.key).join(','))}"${dis}>확인</button></div>
+    <ul>${records.map((r) => `<li>${esc(deskNoteText(r))}</li>`).join('')}</ul>
+    ${deskFold(`notes:${scope}`, '<span class="small">자세히 · 되돌리기</span>', records.map(deskRecord).join(''))}
+  </div>`
+}
+
+/** 확인할 보고: 처리 보고 카드들, 그 아래 내용 보고 묶음 하나 */
+const deskReports = (list, scope) => list.filter((x) => x.type !== 'record').map((c) => deskCard(c, 'reports')).join('')
+  + deskNotes(list.filter((x) => x.type === 'record'), scope)
 
 function deskDecide(d) {
   const list = d.decide || []
@@ -1021,7 +1072,7 @@ function deskPage(tab) {
       const list = d.reports || []
       body = `<div class="row desk-bar"><span class="muted small">AI 가 처리한 보고와 자동 정리 기록입니다. 확인하면 닫힙니다.</span><span class="spacer"></span>
           ${list.length ? `<button type="button" class="btn sm" data-act="desk-ack-all"${state.deskBusy.has('*') ? ' disabled' : ''}>모두 확인</button>` : ''}</div>
-        <div class="card desk-list" data-desk-list="reports">${list.length ? list.map(deskReport).join('') : '<div class="empty">확인할 보고가 없습니다.</div>'}</div>`
+        <div class="card desk-list" data-desk-list="reports">${list.length ? deskReports(list) : '<div class="empty">확인할 보고가 없습니다.</div>'}</div>`
       break
     }
     case 'past': {
@@ -1073,8 +1124,8 @@ function productDeskSection(id) {
   const rows = [
     ...(d.decide || []).filter(mine).map((c) => deskCard(c, 'decide')),
     ...(d.working || []).filter(mine).map((c) => deskCard(c, 'working')),
-    ...(d.reports || []).filter(mine).map(deskReport),
-  ]
+    deskReports((d.reports || []).filter(mine), id),
+  ].filter(Boolean)
   return `<div class="card section" id="desk-product"><div class="card-head"><h3>이 제품 제안</h3><a class="btn ghost sm" href="#/desk">보고함</a>${analyzeButton(id)}</div>
     ${rows.length ? `<div class="desk-list">${rows.join('')}</div>` : '<div class="empty">이 제품에 결정할 제안·보고가 없습니다. ‘이 제품 분석’으로 새로 받을 수 있습니다.</div>'}</div>`
 }
@@ -1215,6 +1266,23 @@ function toastTodo(c, change) {
 /** 처리 중이 있으면 5초마다 다시 읽는다 (보고함 화면에서만, 입력·메뉴·삭제 패널·보내는 중이면 그리기는 미룬다) */
 let deskTimer = null
 const onDeskPage = () => /^#\/desk(\/(decide|working|reports|past))?$/.test(route())
+/** 지금 보고함을 다시 그려도 되나 (입력·메뉴·창·삭제 패널·보내는 중이면 미룬다) */
+function deskQuiet() {
+  const a = document.activeElement
+  const typing = a && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName) && $('#main').contains(a)
+  return !typing && !document.getElementById('popmenu') && !document.getElementById('modal') && state.deskPanel == null && !state.deskBusy.size
+}
+/** 받아 둔 보고함을 보인 채 뒤에서 다시 읽고, 달라졌을 때만 다시 그린다 */
+async function refreshDeskPage() {
+  const before = JSON.stringify(state.desk)
+  await loadDesk().catch((e) => toast(e.message || String(e), 'error'))
+  if (!onDeskPage()) return
+  if (JSON.stringify(state.desk) !== before) {
+    if (deskQuiet()) paintDesk()
+    else renderNav(route())
+  }
+  scheduleDeskPoll()
+}
 function scheduleDeskPoll() {
   clearTimeout(deskTimer)
   deskTimer = null
@@ -1224,11 +1292,8 @@ function scheduleDeskPoll() {
     if (!onDeskPage()) return
     if (!document.hidden) {
       await loadDesk().catch(() => {})
-      const a = document.activeElement
-      const typing = a && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName) && $('#main').contains(a)
-      const quiet = !typing && !document.getElementById('popmenu') && !document.getElementById('modal') && state.deskPanel == null && !state.deskBusy.size
       if (!onDeskPage()) return
-      if (quiet) paintDesk()
+      if (deskQuiet()) paintDesk()
       else renderNav(route())
     }
     scheduleDeskPoll()
@@ -4488,6 +4553,7 @@ class Workspace {
    * 영향 범위: xita 웹 제품 채팅. 다른 화면이 없으면 전과 같다. */
   watch() {
     this.watcher?.abort()
+    this.nextTurn = null // 다시 붙으면 도는 턴의 머리를 새로 받는다
     if (this.watching) { this.watching = false; this.approvals = []; this.questions = []; this.renderApproval(); this.setBusy(false) }
     const sid = this.sid
     if (!sid) return
@@ -4628,7 +4694,14 @@ class Workspace {
       // 도는 턴 머리를 받은 시각 — 끝을 놓쳤는지 볼 때 아직 도는 턴으로 가린다 (idleAfterGrace)
       this.turnHeadAt = performance.now()
       // 다시 붙을 때 도는 턴의 시작을 또 받는다 — 서버 시작 시각 t 가 있으면 그때부터 시계를 돌린다 (newTurn 주석, 2026-11-16)
-      if (this.watching || this.busy) return
+      if (this.watching) return
+      /* 앞 턴 정리 중에 온 다음 턴 (변경, 2026-12-22)
+       * 변경 전 정책: 내 턴 스트림이 아직 닫히지 않았으면(busy) 다음 턴 시작을 버렸다. 대기열은 데몬이 앞 턴이 끝나자마자 다음 말을
+       *   돌리므로 이 순서가 흔했고, 카드는 지워졌는데 내 말과 답은 그려지지 않았다.
+       * 변경 후 정책: 그 턴의 이벤트를 모아 두었다가(nextTurn) 내 스트림 정리가 끝나면 순서대로 그린다(playNext).
+       * 변경 이유: 웹에서 대기열에 넣어 보낸 말이 화면에 안 보임 (사용자 2026-12-22).
+       * 영향 범위: 내 턴 바로 뒤에 이어지는 다른 턴(대기열·다른 화면)의 표시. */
+      if (this.busy) { this.nextTurn = [[name, data]]; return }
       this.watching = true
       this.lastReason = ''
       this.turn = newTurn(v.t)
@@ -4647,11 +4720,18 @@ class Workspace {
       this.renderComposer()
       return
     }
-    if (!this.watching) return
+    if (!this.watching) { this.nextTurn?.push([name, data]); return }
     if (name === 'steered' && !this.steering.includes(v.text)) this.add('user', v.text || '')
     this.handle(name, data)
     if (name !== 'summary' && name !== 'error') return
     this.endWatched()
+  }
+
+  /** 앞 턴을 정리하는 동안 모아 둔 다음 턴을 그린다 (observe 의 nextTurn 주석) */
+  playNext() {
+    const held = this.nextTurn
+    this.nextTurn = null
+    for (const [name, data] of held || []) this.observe(name, data)
   }
 
   /* 지켜보던 턴 끝 처리 (함수로 뺌, 2026-12-20)
@@ -4674,7 +4754,8 @@ class Workspace {
     this.renderComposer()
     guard(async () => {
       const r = await get(`/v1/sessions/${enc(this.sid)}/view`)
-      await this.apply(r, 'sync')
+      // 읽는 사이 대기열의 다음 턴이 시작했으면 대화는 그대로 둔다 — 실시간으로 그리는 줄을 지우거나 겹치지 않게 (끝나면 다시 맞춘다)
+      await this.apply(r, this.busy ? false : 'sync')
       // 다른 화면 턴에서 생긴 서브에이전트 하위 세션도 대화 꼭대기 목록에 반영한다
       this.renderSubsIndex()
       if (this.steering.length) { await this.afterTurn(); return }
@@ -4946,6 +5027,7 @@ class Workspace {
     this.queued = (v?.queue || []).map((m) => ({ id: m.id, input: m.input, images: Array.from({ length: m.images || 0 }, () => ({})), files: [], shown: false, server: true }))
     if (held && !this.queueHeld) this.add('notice', '앞 작업이 멈춰서(취소·오류·재시작) 남은 대기열이 멈춰 있습니다 · 대기열의 \'계속\'을 누르면 이어서 보냅니다')
     this.queueHeld = held
+    this.queueSeen = (this.queueSeen || 0) + 1
     this.renderComposer()
   }
 
@@ -5579,6 +5661,7 @@ class Workspace {
     this.renderAttach()
     // 데몬 대기열에 바로 넣는다 (2026-12-21) — 턴이 끝나면 데몬이 순서대로 돌린다
     const full = withFiles(input || (images.length ? '(image)' : '첨부한 파일을 봐 주세요.'), files)
+    const seen = this.queueSeen
     guard(async () => {
       let res
       try {
@@ -5589,8 +5672,19 @@ class Workspace {
         this.autosize()
         throw e
       }
-      if (res.status === 202) return // 대기열에 들어갔다 — 카드는 queue 이벤트로 그린다
-      // 보내는 사이 앞 턴이 끝나 이 요청이 바로 돌았다 — 응답 스트림을 내 턴으로 그린다
+      if (res.status === 202) {
+        // 대기열에 들어갔다 — 카드는 queue 이벤트로 맞추지만, 지켜보기가 끊겨 아직 못 받았으면 응답으로 바로 띄운다
+        const v = await res.json().catch(() => null)
+        if (v?.id != null && this.queueSeen === seen && !this.queued.some((m) => m.id === v.id)) {
+          this.queued.push({ id: v.id, input: full, images: images.map(() => ({})), files: [], shown: false, server: true })
+          this.renderComposer()
+        }
+        return
+      }
+      // 보내는 사이 앞 턴이 끝나 이 요청이 바로 돌았다 — 앞 턴 정리를 (길어도 2초) 기다린 뒤 내 말을 그리고 응답 스트림을 내 턴으로 그린다
+      for (let i = 0; i < 40 && this.busy; i++) await new Promise((r) => setTimeout(r, 50))
+      this.add('user', images.length ? `${full}\n[그림 ${images.length}장]` : full)
+      this.toBottom()
       await this.stream(full, images, res)
     })
   }
@@ -5643,8 +5737,10 @@ class Workspace {
       // 이번 턴에 생긴 서브에이전트 하위 세션을 대화 꼭대기 목록에 반영한다
       this.renderSubsIndex()
     }
+    const failed = this.turnErr
+    this.playNext()
     if (lost) { await this.adopt(); return }
-    this.notify(this.turnErr ? '오류로 멈췄습니다' : '응답을 마쳤습니다')
+    this.notify(failed ? '오류로 멈췄습니다' : '응답을 마쳤습니다')
     if (this.steering.length) { await this.afterTurn(); return }
     await this.refreshSessions().catch(() => {})
     // 대화로 바뀐 할 일·현황·승인 요청을 따라간다
@@ -8099,6 +8195,7 @@ const actions = {
     else location.hash = el.dataset.product ? `#/tasks/${enc(el.dataset.product)}` : '#/inbox'
   },
   async 'desk-ack'(el) { await deskAck({ keys: [el.dataset.key] }, `k:${el.dataset.key}`) },
+  async 'desk-ack-notes'(el) { await deskAck({ keys: el.dataset.keys.split(',') }, '*') },
   async 'desk-ack-all'() {
     if (!confirm('확인할 보고를 모두 확인 처리할까요? 처리 보고와 자동 정리 기록이 모두 닫힙니다.')) return
     await deskAck({ all: true }, '*')

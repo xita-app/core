@@ -268,7 +268,11 @@ fn facts(id: Option<&str>, product: Option<&str>, name: Option<&str>, repo: Opti
         .map(str::trim)
         .filter(|x| !x.is_empty())
         .or_else(|| item["id"].as_str().map(str::trim).filter(|x| !x.is_empty()));
-    let id_line = card_id.map(|i| format!("- 보고함 카드 ID: {i}\n")).unwrap_or_default();
+    let mut id_line = card_id.map(|i| format!("- 보고함 카드 ID: {i}\n")).unwrap_or_default();
+    // 자동 조사 제안은 할 일이 이미 있다 — 같은 할 일을 또 만들지 않게 알려 준다
+    if let Some(c) = item["change"].as_str().filter(|c| !c.is_empty()) {
+        id_line.push_str(&format!("- 이미 기록된 항목 ID: {c} (새로 만들지 말고 이것을 쓰세요)\n"));
+    }
     format!(
         "{id_line}- 제품: {product}\n- 저장소: {repo}\n- 종류: {} · 영향: {}\n- 근거(why): {}\n- 제안한 할 일(action): {}",
         kind_label(&s("kind")),

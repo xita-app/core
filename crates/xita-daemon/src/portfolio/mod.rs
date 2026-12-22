@@ -32,6 +32,7 @@ pub mod deploy;
 pub mod docs;
 pub mod google;
 pub mod integrations;
+pub mod library;
 pub mod listing;
 pub mod models;
 pub mod repo;
@@ -79,6 +80,7 @@ pub fn routes() -> Router<Shared> {
         .merge(deploy::routes())
         .merge(listing::routes())
         .merge(docs::routes())
+        .merge(library::routes())
         .merge(adids::routes())
         .merge(activity::routes())
         .merge(models::routes())

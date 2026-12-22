@@ -34,14 +34,22 @@ fn row(d: &Doc) -> Value {
  * 변경 이유: planner 문서는 2026-10-16 에 workspace 로 옮겨졌지만 볼 화면이 옛 웹 콘솔에만 있었다 (포트폴리오 도구 이식, 2026-11-06).
  * 영향 범위: 읽기 전용 API 두 개. xita 웹 '문서', xita 데스크탑 '문서'.
  */
+/* 가이드를 문서 목록에 (변경, 2026-12-21)
+ * 변경 전 정책: 포트폴리오 그룹이나 옛 저장소 출처가 있는 문서만 목록에 보였다.
+ * 변경 후 정책: 가이드(`library::GUIDE_KIND`)도 그룹이 없어도 목록에 보인다 — 기획을 시작할 때 고르는 문서라 제품·그룹에 속하지 않는다.
+ *   에셋은 문서 목록에 넣지 않는다 (`/v1/portfolio/assets` 가 따로 보여 준다).
+ * 변경 이유: 올린 가이드를 문서 화면에서 읽고 지울 수 있게 (소유자 2026-12-21).
+ * 영향 범위: `/v1/portfolio/docs` 목록 필터 하나. */
+fn listed(d: &Doc) -> bool {
+    let kind = d.get_str("kind");
+    if kind == Some(xita_domain::listing::KIND) || kind == Some(super::library::ASSET_KIND) {
+        return false;
+    }
+    d.get_str("portfolio").is_some() || d.get_str("imported_from").is_some() || kind == Some(super::library::GUIDE_KIND)
+}
+
 fn list(ws: &Workspace) -> Result<Vec<Value>, String> {
-    let mut docs: Vec<Doc> = ws
-        .list("artifact")
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|d| d.get_str("portfolio").is_some() || d.get_str("imported_from").is_some())
-        .filter(|d| d.get_str("kind") != Some(xita_domain::listing::KIND))
-        .collect();
+    let mut docs: Vec<Doc> = ws.list("artifact").map_err(|e| e.to_string())?.into_iter().filter(listed).collect();
     docs.sort_by(|a, b| (a.get_str("kind"), a.get_str("name")).cmp(&(b.get_str("kind"), b.get_str("name"))));
     Ok(docs.iter().map(row).collect())
 }
@@ -85,11 +93,13 @@ mod tests {
         add("spec", &[("imported_from", "planner"), ("kind", "spec"), ("product", "sample-app")]);
         add("plan", &[("kind", "plan"), ("product", "x")]);
         add("copy", &[("portfolio", "my-apps"), ("kind", xita_domain::listing::KIND)]);
+        add("guide", &[("kind", "guide")]);
+        add("asset", &[("kind", "asset")]);
         let rows = list(&ws).unwrap();
         let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
-        assert_eq!(ids, ["runbook", "spec"]);
+        assert_eq!(ids, ["guide", "runbook", "spec"], "가이드는 그룹이 없어도 보이고 에셋·등록정보는 빠진다");
         assert_eq!(rows[0]["product"], Value::Null, "제품이 없는 공용 문서");
-        assert_eq!(rows[1]["product"], "sample-app");
+        assert_eq!(rows[2]["product"], "sample-app");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

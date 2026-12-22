@@ -7465,10 +7465,10 @@ async function startListing(product, opts) {
 
 // ---- 문서 ---------------------------------------------------------------------
 
-const DOC_KIND = { runbook: '운영 문서', playbook: '플레이북', policy: '정책', reference: '참고', 'design-system': '디자인 시스템', spec: '기획서', plan: '기획', ideas: '아이디어', backlog: '백로그', overview: '개요', 'owner-todo': '내 할 일', review: '리뷰', worklog: '작업 기록', doc: '문서' }
+const DOC_KIND = { runbook: '운영 문서', playbook: '플레이북', policy: '정책', reference: '참고', 'design-system': '디자인 시스템', spec: '기획서', plan: '기획', ideas: '아이디어', backlog: '백로그', overview: '개요', 'owner-todo': '내 할 일', review: '리뷰', worklog: '작업 기록', guide: '가이드', doc: '문서' }
 /* 문서 종류별 아이콘·색 (새, 2026-11-19) — xita 데스크탑 DocsView.kindIcon·kindColor 와 같은 짝 */
-const DOC_ICON = { runbook: 'doc', playbook: 'board', policy: 'check', reference: 'clip', 'design-system': 'spark', spec: 'plan', plan: 'plan', ideas: 'spark', backlog: 'inbox', overview: 'board', 'owner-todo': 'tasks', review: 'check', worklog: 'activity' }
-const DOC_COLOR = { runbook: 'var(--blue)', playbook: 'var(--blue)', policy: 'var(--blue)', reference: 'var(--blue)', 'design-system': 'var(--purple)', spec: 'var(--orange)', plan: 'var(--orange)', ideas: 'var(--orange)', backlog: 'var(--orange)', overview: 'var(--orange)', 'owner-todo': 'var(--green)', review: 'var(--green)', worklog: 'var(--teal)' }
+const DOC_ICON = { runbook: 'doc', playbook: 'board', policy: 'check', reference: 'clip', 'design-system': 'spark', spec: 'plan', plan: 'plan', ideas: 'spark', backlog: 'inbox', overview: 'board', 'owner-todo': 'tasks', review: 'check', worklog: 'activity', guide: 'doc' }
+const DOC_COLOR = { runbook: 'var(--blue)', playbook: 'var(--blue)', policy: 'var(--blue)', reference: 'var(--blue)', 'design-system': 'var(--purple)', spec: 'var(--orange)', plan: 'var(--orange)', ideas: 'var(--orange)', backlog: 'var(--orange)', overview: 'var(--orange)', 'owner-todo': 'var(--green)', review: 'var(--green)', worklog: 'var(--teal)', guide: 'var(--green)' }
 
 /* 문서 목록 (변경, 2026-11-19)
  * 변경 전 정책: 종류별 카드 안에 이름 한 줄만 있었다 — 아이콘·수정일시가 없고 행 구분도 인라인 스타일이었다.
@@ -7477,7 +7477,7 @@ const DOC_COLOR = { runbook: 'var(--blue)', playbook: 'var(--blue)', policy: 'va
  * 변경 이유: 문서 리스트 디자인 개선·최근 수정일시 표시 (사용자 처리메모 5·2, 2026-11-19). 앱과 웹을 같이 맞춘다.
  * 영향 범위: 문서 목록 표시만. 읽기·이동은 그대로. */
 async function docsPage() {
-  const docs = (await get('/v1/portfolio/docs')).docs || []
+  const [docs, assets] = await Promise.all([get('/v1/portfolio/docs').then((r) => r.docs || []).catch(() => []), libraryAssets()])
   const groups = new Map()
   for (const d of docs) groups.set(d.kind, [...(groups.get(d.kind) || []), d])
   const rows = [...groups].map(([kind, list]) => `<div class="card section"><div class="card-head"><h3>${esc(DOC_KIND[kind] || kind)}</h3><span class="muted small">${list.length}개</span></div>
@@ -7485,8 +7485,20 @@ async function docsPage() {
       <span class="doc-ico" style="--c:${DOC_COLOR[kind] || 'var(--gray)'}">${icon(DOC_ICON[kind] || 'doc', '')}</span>
       <div class="main"><div class="title ellipsis">${esc(d.name)}</div>
         <div class="meta"${stamp(d.updated_at) ? ` title="마지막 수정 ${esc(stamp(d.updated_at))}"` : ''}>${[d.product ? productName(d.product) : '', modifiedLabel(d.updated_at)].filter(Boolean).map(esc).join(' · ') || '&nbsp;'}</div></div></a>`).join('')}</div></div>`).join('')
-  return `<div class="page-head"><div class="titles"><h1>문서</h1><div class="subtitle">앱 포트폴리오 운영 문서와 기획서입니다.</div></div></div>
-    ${rows || '<div class="card empty">아직 문서가 없습니다.</div>'}`
+  const assetCard = assets.length ? `<div class="card section"><div class="card-head"><h3>에셋</h3><span class="muted small">${assets.length}개</span></div>
+    <div class="assets">${assets.map(libraryAssetCard).join('')}</div></div>` : ''
+  return `<div class="page-head"><div class="titles"><h1>문서</h1><div class="subtitle">앱 포트폴리오 운영 문서와 기획서입니다. 기획에 쓸 가이드와 참고 파일도 여기 올려 둡니다.</div></div>
+    <div class="row" style="gap:8px"><button class="btn sm" data-act="guide-new">가이드 올리기</button><button class="btn sm" data-act="asset-upload">에셋 올리기</button><input type="file" multiple hidden data-asset-file></div></div>
+    ${rows || assetCard || '<div class="card empty">아직 문서가 없습니다.</div>'}${assetCard}`
+}
+
+function libraryAssetCard(a) {
+  const src = `/v1/portfolio/assets/${enc(a.id)}/file`
+  return `<div class="asset" data-ctx="asset" data-id="${esc(a.id)}" title="${esc(a.name)}">${a.image
+    ? `<img class="asset-thumb" data-asset-src="${esc(src)}" alt="">`
+    : `<div class="asset-thumb asset-file">${icon('file', 'icon')}</div>`}
+    <div class="asset-name ellipsis">${esc(a.name)}</div>
+    <div class="small faint">${esc(a.mime || '')}${a.size ? ` · ${fileSize(a.size)}` : ''}</div></div>`
 }
 
 async function docPage(id) {
@@ -7495,6 +7507,114 @@ async function docPage(id) {
       <div class="subtitle"${stamp(doc.updated_at) ? ` title="마지막 수정 ${esc(stamp(doc.updated_at))}"` : ''}>${esc(DOC_KIND[doc.kind] || doc.kind)}${doc.product ? ` · <a href="#/p/${enc(doc.product)}">${esc(productName(doc.product))}</a>` : ''}${doc.updated_at ? ` · ${esc(modifiedLabel(doc.updated_at) || '')}` : ''}</div></div>
     <a class="btn sm" href="#/docs">목록</a></div>
     <div class="card"><div class="msg assistant" style="max-width:none">${renderMd(doc.body || '', { preview: false, diagrams: true })}</div></div>`
+}
+
+// ---- 가이드·에셋 보관소 ---------------------------------------------------------------
+
+/* 가이드·에셋 (새, 2026-12-21)
+ * 변경 전 정책: 문서 화면은 읽기만 했고 새 기획은 아이디어·모델·첨부로만 시작했다. 기획마다 가이드를 다시 첨부해야 했고
+ *   첨부는 그 한 번의 AI 호출에만 들어갔다. 작업 폴더를 정하는 칸도 없었다.
+ * 변경 후 정책: 문서 화면에서 가이드(글 파일·직접 쓰기)와 에셋(파일)을 올려 둔다. 새 기획 폼에서 가이드·에셋을 고르고
+ *   작업 폴더를 적는다 — 가이드는 그 기획의 모든 단계 AI 호출에, 에셋 그림도 매 단계에 실려 간다. 확정하면 작업 폴더가
+ *   제품의 저장소 폴더로 등록되고 '채팅 시작'으로 그 폴더에서 바로 채팅을 연다.
+ * 변경 이유: 반복되는 지침을 매번 첨부하지 않게 (소유자 2026-12-21).
+ * 영향 범위: xita 웹 문서·기획 화면. API 는 `/v1/portfolio/guides`·`/v1/portfolio/assets`·`/v1/plans/{id}/setup`. */
+
+const libraryGuides = async () => (await get('/v1/portfolio/guides').catch(() => ({ guides: [] }))).guides || []
+const libraryAssets = async () => (await get('/v1/portfolio/assets').catch(() => ({ assets: [] }))).assets || []
+
+/* 에셋 미리보기 — `<img>` 는 토큰 헤더를 못 붙이므로 토큰으로 받아 화면용 주소(object URL)로 붙인다.
+ *   만든 주소는 화면이 다시 그려질 때(`releaseFileURLs`) 푼다. */
+const fileURLs = new Set()
+function releaseFileURLs() {
+  for (const u of fileURLs) URL.revokeObjectURL(u)
+  fileURLs.clear()
+}
+async function fileURL(path) {
+  try {
+    const res = await fetch(path, { headers: { Authorization: `Bearer ${token}` } })
+    if (!res.ok) return null
+    const url = URL.createObjectURL(await res.blob())
+    fileURLs.add(url)
+    return url
+  } catch {
+    return null
+  }
+}
+/** 화면의 에셋 미리보기(`[data-asset-src]`)에 파일을 채운다 — 화면을 그린 뒤 부른다 */
+async function hydrateAssetThumbs() {
+  for (const img of document.querySelectorAll('img[data-asset-src]')) {
+    const url = await fileURL(img.dataset.assetSrc)
+    if (url) img.src = url
+    img.removeAttribute('data-asset-src')
+  }
+}
+
+function guidePicks(guides) {
+  return guides.length
+    ? `<div class="picks">${guides.map((g) => `<label class="pick"><input type="checkbox" name="guides" value="${esc(g.id)}"><span>${esc(g.name)}</span></label>`).join('')}</div>`
+    : '<div class="small faint">올린 가이드가 없습니다 — 문서 화면에서 올려 두면 여기서 고릅니다.</div>'
+}
+function assetPicks(assets) {
+  return assets.length
+    ? `<div class="picks">${assets.map((a) => `<label class="pick" title="${esc(a.name)}"><input type="checkbox" name="assets" value="${esc(a.id)}">${a.image
+      ? `<img class="pick-thumb" data-asset-src="${esc(`/v1/portfolio/assets/${enc(a.id)}/file`)}" alt="">`
+      : icon('file', 'icon')}<span class="ellipsis">${esc(a.name)}</span></label>`).join('')}</div>`
+    : '<div class="small faint">올린 에셋이 없습니다 — 문서 화면에서 올려 두면 여기서 고릅니다.</div>'
+}
+
+/* 가이드 올리기 창 — 이름과 본문을 직접 쓰거나 글 파일(.md·.txt)을 고른다. 파일을 고르면 비어 있는 칸만 채운다 */
+function openGuideModal() {
+  openModal(`<form data-act="guide-save">
+    <div class="card-head"><h3>가이드 올리기</h3><button type="button" class="btn ghost sm" data-close>취소</button></div>
+    <div class="field"><label>이름</label><input name="name" placeholder="예: 게임 개발 가이드" required autocomplete="off"></div>
+    <div class="field" style="margin-top:10px"><label>본문 (마크다운) <span class="faint">— 기획 AI 가 매 단계 따르는 지침</span></label>
+      <textarea name="body" rows="12" required style="font-family:var(--mono, ui-monospace, monospace)"></textarea></div>
+    <div class="row" style="gap:8px;margin-top:10px"><button type="button" class="btn ghost sm" data-act="guide-pick">글 파일에서 불러오기</button><input type="file" hidden data-guide-file accept=".md,.markdown,.txt,text/plain,text/markdown">
+      <span class="small faint">불러온 파일이 이름·본문 칸을 채웁니다 (이미 쓴 칸은 두고)</span></div>
+    <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn primary">올리기</button></div></form>`)
+}
+
+async function saveGuide(f) {
+  const name = f.elements.name.value.trim()
+  const body = f.elements.body.value.trim()
+  if (!name || !body) return
+  const r = await post('/v1/portfolio/guides', { name, body })
+  closeModal()
+  toast(`'${r.guide?.name || name}' 가이드를 올렸습니다`, 'ok')
+  if (!location.hash.startsWith('#/docs')) location.hash = '#/docs'
+  else await render()
+}
+
+async function uploadAssets(files) {
+  if (!files.length) return
+  let done = 0
+  for (const file of files) {
+    if (file.size > 8 * 1024 * 1024) {
+      toast(`${file.name} 은 8MB 보다 커서 올리지 않았습니다`, 'error')
+      continue
+    }
+    const dataUrl = await new Promise((ok, fail) => {
+      const r = new FileReader()
+      r.onload = () => ok(String(r.result))
+      r.onerror = () => fail(new Error(`${file.name} 을 읽지 못했습니다`))
+      r.readAsDataURL(file)
+    })
+    await post('/v1/portfolio/assets', { name: file.name, data_url: dataUrl })
+    done++
+  }
+  if (done) {
+    toast(done === 1 ? '에셋을 올렸습니다' : `에셋 ${done}개를 올렸습니다`, 'ok')
+    await render()
+  }
+}
+
+async function deleteAsset(id) {
+  const a = (await libraryAssets()).find((x) => x.id === id)
+  if (!confirm(`'${a?.name || id}' 에셋을 삭제할까요? 파일도 삭제됩니다.`)) return
+  await post(`/v1/portfolio/assets/${enc(id)}/delete`)
+  toast('에셋을 삭제했습니다', 'ok')
+  await render()
 }
 
 // ---- 기획 첨부 --------------------------------------------------------------------
@@ -7575,6 +7695,7 @@ async function planListPage() {
   const pv = await get('/v1/providers').catch(() => ({ providers: [] }))
   const def = pv.default || {}
   const defLabel = def.provider ? `${def.provider} · ${def.model || ''}` : '설정 없음'
+  const [guides, assets] = await Promise.all([libraryGuides(), libraryAssets()])
   const modelOpts = (pv.providers || []).flatMap((x) => (x.models || []).map((m) => `<option value="${esc(`${x.id}/${m}`)}">${esc(`${x.id} · ${m}`)}${x.key === 'missing' ? ' (키 없음)' : ''}</option>`)).join('')
   const effortOpts = EFFORTS.filter((e) => e !== 'default').map((e) => `<option>${e}</option>`).join('')
   return `<div class="page-head"><div class="titles"><h1>기획</h1><div class="subtitle">아이디어 한 줄로 시작해 단계별로 기획을 완성합니다. 확정하면 제품·마일스톤·할 일이 만들어집니다.</div></div></div>
@@ -7584,6 +7705,11 @@ async function planListPage() {
         <div class="field"><label>모델</label><select name="model"><option value="">기본 모델 (${esc(defLabel)})</option>${modelOpts}</select></div>
         <div class="field"><label>추론 (effort)</label><select name="effort"><option value="">기본</option>${effortOpts}</select></div>
       </div>
+      <div class="field" style="margin-top:10px"><label>가이드 <span class="faint">— 기획 내내 따르는 지침 (문서 화면에서 올려 둔 것)</span></label>${guidePicks(guides)}</div>
+      <div class="field" style="margin-top:10px"><label>참고 에셋 <span class="faint">— 그림은 매 단계 AI 에 함께 보입니다</span></label>${assetPicks(assets)}</div>
+      <div class="field" style="margin-top:10px"><label>작업 폴더 <span class="faint">— 이 맥의 경로 (선택)</span></label>
+        <input name="workdir" placeholder="~/workspace/my-app" autocomplete="off">
+        <div class="small faint">확정하면 이 폴더를 만들고(없을 때) 제품의 저장소 폴더로 등록합니다. 비워 두면 제품만 만듭니다.</div></div>
       <div class="row" style="margin-top:8px">${planAttachButton()}<span class="spacer"></span><button class="btn primary sm">기획 시작</button></div></form>
     ${rows.length ? `<div class="card section">${rows.map((p) => `<a class="list-row link" href="#/plan/${enc(p.id)}">
       <div class="main"><div class="title">${esc(p.name)}</div><div class="meta">${esc(p.stage + 1)}/${esc(p.stages)} ${esc(p.stage_title || '')}</div></div>
@@ -7610,6 +7736,12 @@ async function planPage(id) {
   const curSel = p.provider && p.model ? `${p.provider}/${p.model}` : ''
   const modelOpts = (pv.providers || []).flatMap((x) => (x.models || []).map((m) => `<option value="${esc(`${x.id}/${m}`)}"${curSel === `${x.id}/${m}` ? ' selected' : ''}>${esc(`${x.id} · ${m}`)}${x.key === 'missing' ? ' (키 없음)' : ''}</option>`)).join('')
   const effortOpts = EFFORTS.filter((e) => e !== 'default').map((e) => `<option${(p.effort || '') === e ? ' selected' : ''}>${e}</option>`).join('')
+  /* 이 기획이 고른 가이드·에셋 이름 (새, 2026-12-21) — 고른 것이 있을 때만 읽는다 */
+  const [guideNames, assetNames] = await Promise.all([
+    p.guides?.length ? libraryGuides().then((g) => p.guides.map((id) => g.find((x) => x.id === id)?.name || id)) : [],
+    p.assets?.length ? libraryAssets().then((a) => p.assets.map((id) => a.find((x) => x.id === id)?.name || id)) : [],
+  ])
+  const libLine = [guideNames.length ? `가이드: ${guideNames.join(', ')}` : '', assetNames.length ? `에셋: ${assetNames.join(', ')}` : ''].filter(Boolean).join(' · ')
   /* 확정 때 제품이 들어갈 그룹(포트폴리오) 선택 (새, 2026-11-27) — 기본 기타, 기존 그룹·직접 입력 */
   const pfGroups = [...new Set((state.portfolio?.products || []).map((x) => String(x.portfolio || '').trim()).filter(Boolean))].sort()
   const pfCur = String(p.portfolio || '')
@@ -7617,11 +7749,17 @@ async function planPage(id) {
   const portfolioCtl = drafting
     ? `<span class="plan-portfolio-picker" data-id="${esc(id)}" title="확정하면 제품이 이 그룹에 들어갑니다"><select data-kind="portfolio"><option value="">기타</option>${pfOpts}<option value="__new__">새 그룹…</option></select></span>`
     : ''
+  /* 작업 폴더 (새, 2026-12-21) — 작성 중에는 칸으로 고치면 바로 저장되고(/setup), 확정하면 제품의 저장소 폴더로 등록된다 */
+  const workdirCtl = drafting
+    ? `<span class="plan-workdir" data-id="${esc(id)}" data-saved="${esc(p.workdir || '')}" title="확정하면 이 폴더를 만들고(없을 때) 제품의 저장소 폴더로 등록합니다"><input data-kind="workdir" value="${esc(p.workdir || '')}" placeholder="작업 폴더: ~/workspace/my-app" autocomplete="off" aria-label="작업 폴더"></span>`
+    : p.workdir
+      ? `<span class="small faint ellipsis" style="max-width:320px" title="${esc(p.workdir)}">${esc(p.workdir)}</span>`
+      : ''
   const modelCtl = drafting
     ? `<span class="plan-model-picker" data-id="${esc(id)}"><select data-kind="model" title="기획 진행 모델"><option value="">자동 (${esc(curModel)})</option>${modelOpts}</select><select data-kind="effort" title="추론 강도"><option value="">추론 기본</option>${effortOpts}</select></span>`
     : `<span class="small faint">모델 ${esc(curModel)}${p.effort ? ' · ' + esc(p.effort) : ''}</span>`
-  return `<div class="page-head"><div class="titles"><h1>${esc(v.name)}</h1><div class="subtitle">${chip(String(p.status).toUpperCase())} ${p.product ? `<a href="#/p/${enc(p.product)}">만든 제품 보기</a>` : ''}</div></div>
-    <div class="row" style="gap:8px;align-items:center">${modelCtl}${portfolioCtl}${drafting ? `<button class="btn danger sm" data-act="plan-abandon" data-id="${esc(id)}">중단</button>` : ''}</div></div>
+  return `<div class="page-head"><div class="titles"><h1>${esc(v.name)}</h1><div class="subtitle">${chip(String(p.status).toUpperCase())} ${p.product ? `<a href="#/p/${enc(p.product)}">만든 제품 보기</a>${p.workdir ? ` · <a href="#/p/${enc(p.product)}/chat">채팅 시작</a>` : ''}` : ''}</div>${libLine ? `<div class="small faint">${esc(libLine)}</div>` : ''}</div>
+    <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">${modelCtl}${portfolioCtl}${workdirCtl}${drafting ? `<button class="btn danger sm" data-act="plan-abandon" data-id="${esc(id)}">중단</button>` : ''}</div></div>
     <div class="tabs">${v.stages.map((s, i) => `<button class="${i === p.stage ? 'on' : ''}"${drafting ? ` data-act="plan-stage" data-id="${esc(id)}" data-to="${esc(s.key)}"` : ' disabled'}>${i + 1}. ${esc(s.title)}${p.ready?.[s.key] ? ' ✓' : ''}</button>`).join('')}</div>
     <div class="grid-2">
       <div class="card"><div class="card-head"><h3>${esc(stage.title || '')}</h3><span class="small faint">단계 ${p.stage + 1}/${v.stages.length}</span></div>
@@ -7761,6 +7899,9 @@ const actions = {
     await startListing(el.dataset.product, { dry_run: false, no_images: $('#listing-no-images')?.checked ?? false })
   },
   'plan-attach'(el) { el.parentElement.querySelector('input[data-plan-file]')?.click() },
+  'guide-new'() { openGuideModal() },
+  'guide-pick'(el) { el.parentElement.querySelector('input[data-guide-file]')?.click() },
+  'asset-upload'(el) { el.closest('.page-head')?.querySelector('input[data-asset-file]')?.click() },
   async 'sync-all'() {
     if (!confirm('모든 앱 저장소를 git pull --ff-only 로 당기고 스토어 정보를 다시 모읍니다. 커밋 수로 정해지는 빌드 번호가 그만큼 오릅니다.')) return
     await post('/v1/portfolio/sync')
@@ -7794,7 +7935,9 @@ const actions = {
     if (portfolio === '__new__') {
       portfolio = (prompt('새 그룹 이름을 적어 주세요') || '').trim()
     }
-    await post(`/v1/plans/${enc(el.dataset.id)}/confirm`, { portfolio })
+    // 작업 폴더 (2026-12-21) — 칸에 남아 있으면 그것을 확정에 싣는다 (칸을 고치면 이미 /setup 으로 저장되지만 방어)
+    const workdir = document.querySelector(`.plan-workdir[data-id="${el.dataset.id}"] input`)?.value.trim() || ''
+    await post(`/v1/plans/${enc(el.dataset.id)}/confirm`, { portfolio, workdir })
     toast('기획을 확정하고 제품을 만들었습니다', 'ok')
     await reloadAndRender(true)
   },
@@ -8263,6 +8406,9 @@ const forms = {
     const provider = slash > 0 ? sel.slice(0, slash) : null
     const model = slash > 0 ? sel.slice(slash + 1) : null
     const effort = f.elements.effort.value || null
+    // 가이드·에셋·작업 폴더 (2026-12-21) — 고른 것만, 작업 폴더는 비워 두면 없이
+    const picked = (name) => [...f.querySelectorAll(`input[name="${name}"]:checked`)].map((i) => i.value)
+    const workdir = f.elements.workdir.value.trim()
     // 처리 중 시작 버튼을 잠그고 '준비 중'을 보인다 (겹쳐 시작 방지, 기획 UI 개선 2026-11-27)
     const btn = f.querySelector('.btn.primary')
     const btnText = btn?.textContent
@@ -8270,7 +8416,7 @@ const forms = {
     if (btn) { btn.disabled = true; btn.textContent = 'AI가 첫 질문을 준비 중…' }
     input?.setAttribute('disabled', '')
     try {
-      const r = await post('/v1/plans', { idea: idea || null, attachments: planTakeAttachments(idea), provider, model, effort })
+      const r = await post('/v1/plans', { idea: idea || null, attachments: planTakeAttachments(idea), provider, model, effort, guides: picked('guides'), assets: picked('assets'), workdir: workdir || null })
       location.hash = `#/plan/${enc(r.plan.id)}`
     } catch (e) {
       if (btn) { btn.disabled = false; btn.textContent = btnText }
@@ -8284,6 +8430,7 @@ const forms = {
     if (!message && !attachments.length) return
     await planCall(f.dataset.id, 'turn', { message, attachments })
   },
+  'guide-save': saveGuide,
   async 'quick-add'(f) {
     const title = f.elements.title.value.trim()
     if (title.length < 2) return
@@ -8429,6 +8576,8 @@ document.addEventListener('contextmenu', (ev) => {
   } else if (kind === 'doc') {
     entries.push({ label: '열기', run: () => { location.hash = `#/docs/${enc(id)}` } }, { sep: true },
       { label: '삭제…', cls: 'danger', run: () => deleteDoc(id) })
+  } else if (kind === 'asset') {
+    entries.push({ label: '삭제…', cls: 'danger', run: () => deleteAsset(id) })
   } else if (kind === 'desk') {
     const c = deskCardOf(id)
     if (!c) return
@@ -8466,6 +8615,8 @@ document.addEventListener('keydown', (ev) => {
     ev.preventDefault()
     ev.target.closest('form')?.requestSubmit()
   }
+  // 작업 폴더 칸에서 Enter 는 폼을 보내지(기획을 시작하지) 않는다 — 칸에서 나가면 저장된다 (2026-12-21)
+  if (ev.target.matches?.('input[name="workdir"], .plan-workdir input') && ev.key === 'Enter') ev.preventDefault()
 })
 
 document.addEventListener('change', (ev) => {
@@ -8474,6 +8625,38 @@ document.addEventListener('change', (ev) => {
     const ta = el.closest('form')?.querySelector('textarea[data-plan-input]')
     if (ta) [...el.files].forEach((f) => guard(() => planAttachFile(f, ta)))
     el.value = ''
+  }
+  // 에셋 올리기 (2026-12-21) — 고른 파일을 차례로 올리고 화면을 다시 그린다
+  if (el.matches('input[data-asset-file]')) {
+    const files = [...el.files]
+    el.value = ''
+    guard(() => uploadAssets(files))
+  }
+  // 가이드 올리기 창에서 글 파일을 고르면 비어 있는 이름·본문 칸을 채운다
+  if (el.matches('input[data-guide-file]')) {
+    const file = el.files?.[0]
+    el.value = ''
+    if (!file) return
+    guard(async () => {
+      const content = await file.text()
+      if (content.includes('\u0000')) throw new ApiError(`${file.name} 은 글 파일이 아닙니다`)
+      const f = el.closest('form')
+      if (!f.elements.name.value.trim()) f.elements.name.value = file.name.replace(/\.[^.]+$/, '')
+      if (!f.elements.body.value.trim()) f.elements.body.value = content.replace(/\r\n/g, '\n')
+    })
+  }
+  // 기획의 작업 폴더 (2026-12-21) — 칸에서 나가면 바로 저장한다(빈 값이면 없음). 틀린 경로는 알리고 전 값으로 되돌린다
+  if (el.matches('.plan-workdir input')) {
+    const box = el.closest('.plan-workdir')
+    guard(async () => {
+      try {
+        await post(`/v1/plans/${enc(box.dataset.id)}/setup`, { workdir: el.value.trim() })
+        box.dataset.saved = el.value.trim()
+      } catch (e) {
+        el.value = box.dataset.saved || ''
+        throw e
+      }
+    })
   }
   // 기획 진행 모델·추론 피커 — 고르면 /model 로 보내 다음 답부터 적용 (2026-11-27)
   if (el.matches('.plan-model-picker select')) {

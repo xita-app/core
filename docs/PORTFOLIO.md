@@ -364,9 +364,17 @@ xita cli `xita connect` · `/models` 와 같은 코드(`xita_harness::connect`)�
 
 workspace 문서를 읽는다 (옛 웹 콘솔 문서 화면 이식). 쓰기는 `/v1/ws/op`.
 
-- `GET /v1/portfolio/docs` → `{docs: [{id, name, kind, product, source, updated_at}]}`. `portfolio`·`imported_from` 이 있는 artifact (2026-10-16 에 옮긴 planner 문서·스펙·아이디어 포함), 등록정보 제외. 종류·이름순.
+- `GET /v1/portfolio/docs` → `{docs: [{id, name, kind, product, source, updated_at}]}`. `portfolio`·`imported_from` 이 있는 artifact (2026-10-16 에 옮긴 planner 문서·스펙·아이디어 포함) + 가이드(`kind: guide`), 등록정보·에셋 제외. 종류·이름순.
 - `GET /v1/portfolio/docs/{id}` → `{doc: {…, body}}`. artifact 면 무엇이든.
 - xita 웹 '문서', xita 데스크탑 '문서'(제품 화면 문서·⌘K 에서도 연다), 에이전트 `xita_records kind=document`(이 제품 + 제품 없는 공용 문서, 파일 경로 포함).
+
+### 가이드·에셋 보관소 (`/v1/portfolio/guides` · `/v1/portfolio/assets`)
+
+기획을 시작할 때 골라 쓰는 가이드 문서와 참고 파일을 미리 올려 두는 곳이다. 토큰만 맞으면 읽고 쓴다 (기획 변경 API 와 같은 규칙).
+
+- 가이드는 workspace 문서(`artifact`, `kind: guide`)다. `GET /v1/portfolio/guides` → `{guides: [{id, name, kind, updated_at, chars}]}`(이름순), `POST` `{name, body}` → `{guide}`(이름 200자, 본문 20만 자까지). 삭제는 문서와 같다(`/v1/ws/op`).
+- 에셋은 파일이 `<workspace>/assets/<id>/` 에, 이름·종류·크기는 문서(`artifact`, `kind: asset`)에 있다. `GET /v1/portfolio/assets` → `{assets: [{id, name, kind, file, mime, image, size, updated_at}]}`(최신순), `POST` `{name, data_url: "data:<종류>;base64,…"}` → `{asset}`(8MB 까지, 파일 이름은 글자·숫자·`-`·`_`·`.` 만), `GET …/{id}/file`(원본), `POST …/{id}/delete`(문서와 파일을 함께).
+- xita 웹 '문서'(가이드 올리기 창·에셋 카드), xita 데스크탑 '문서'(도구 모음·에셋 묶음·미리 보기).
 
 ### 승인 요청 (`/v1/approvals`)
 
@@ -386,6 +394,8 @@ xita 데스크탑 '작업 시작'이 쓴다. 데몬이 PTY 에서 로그인 셸�
 옛 TS `planning.ts` 를 옮긴 것. 8단계(이름 → 문제·타깃 → MVP → 확장 → 수익화 → 출시·홍보 → 위험·지표 → 최종 검토). 세션은 `<workspace>/planning/<id>.json` + `.md`.
 첨부: `POST /v1/plans`·`POST /v1/plans/{id}/turn` 에 `attachments: [{kind: "image", data_url: "data:image/*;base64,…"} | {kind: "text", name?, content}]`(최대 8개, 그림 약 4MB, 글 20만 자). 글은 메시지 안에 블록으로, 그림은 메시지 그림으로 이번 AI 호출에만 간다. 세션 파일에는 친 말만 남는다. 그림을 못 받는 모델이면 그림을 뺀 표시를 넣어 다시 보낸다. xita 웹은 `[Image #n]`·`[File #n:이름]`·`[Paste #n +N lines]` 표시로 보여 주고 표시를 지우면 첨부도 빠진다.
 AI 는 고른 모델(`advice_provider` 가 있으면 그것) → 모델 대체 순서(`/fallback`, 없으면 `[fallback] chain`), 전부 실패하거나 JSON 이 아니면 단계별 기본 질문. 확정하면 제품(id = 코드네임, DEVELOPMENT) · 기획서(artifact `<id>-plan`) · 수익 모델 결정 · 마일스톤 · 할 일을 만들고 `PLAN_CONFIRMED`. 응답은 `{plan, name, stages, markdown, problems(확정을 막는 빈칸), gaps(빈 단계)}`.
+
+가이드·에셋·작업 폴더: `POST /v1/plans` 에 `guides: [id]`·`assets: [id]`(각 8개까지, 보관소에 있는 것만 — 없으면 거절)·`workdir`(이 맥의 절대 경로, `~/` 가능)을 함께 보낼 수 있고, 작성 중에는 `POST /v1/plans/{id}/setup` `{guides?, assets?, workdir?}` 로 바꾼다(보낸 것만). 고른 가이드는 **그 기획의 모든 단계 AI 호출**의 system 문구에 본문으로 들어가고(편당 앞 6만 자), 에셋 중 그림은 매 단계 그림으로 실린다 — 첨부와 달리 기획 내내 유지된다. 확정하면 `workdir` 이 있을 때 폴더를 만들고(없으면; 같은 이름의 파일이 있으면 거절) 제품의 `repo_path` 로 등록하며, 기획서 끝에 '작업 환경'(작업 폴더·참고 가이드·참고 에셋 경로)을 남긴다. 루트·홈 자체·상대 경로·`..` 는 거절한다. 제품 채팅은 `repo_path` 에서 열리므로 확정 뒤 '채팅 시작'으로 그 폴더에서 바로 시작한다.
 
 ### xita 웹
 

@@ -360,6 +360,22 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .doc-row { gap: 10px; }
 .doc-ico { width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; flex: none; color: var(--c); background: var(--surface-2); }
 .doc-ico svg { width: 15px; height: 15px; }
+
+/* 가이드·에셋 보관소 (새, 2026-12-21) — 문서 화면의 에셋 카드와 새 기획 폼의 가이드·에셋 선택 칩.
+ * 선택 칩은 누른 것에 강조색 테두리, 에셋은 작은 그림(원본 종횡비 유지, 잘림)으로 보인다. */
+.assets { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.asset { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 9px; }
+.asset-thumb { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px; background: var(--surface-2); display: block; }
+.asset-file { display: grid; place-items: center; color: var(--text-3); }
+.asset-file svg { width: 22px; height: 22px; }
+.asset-name { font-size: 13px; font-weight: 520; }
+.picks { display: flex; flex-wrap: wrap; gap: 8px; }
+.pick { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); font-size: 13px; cursor: pointer; }
+.pick:hover { border-color: var(--border-strong); }
+.pick:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.pick input { margin: 0; accent-color: var(--accent); flex: none; }
+.pick-thumb { width: 28px; height: 28px; object-fit: cover; border-radius: 6px; background: var(--surface-2); flex: none; }
+.plan-workdir input { width: 260px; }
 .flag { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--orange); font-weight: 560; }
 
 /* ---- 칸반 ---- */

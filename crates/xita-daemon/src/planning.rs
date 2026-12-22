@@ -193,6 +193,15 @@ pub struct Plan {
     /// 확정 때 제품이 들어갈 포트폴리오(그룹). 없으면 기타(빈 값). 소유자가 확정 전에 고른다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portfolio: Option<String>,
+    /// 기획 내내 따르는 가이드 문서(artifact id). 모든 단계의 AI 호출에 본문을 실어 보낸다.
+    #[serde(default)]
+    pub guides: Vec<String>,
+    /// 참고 에셋(artifact id). 그림인 것은 모든 단계의 AI 호출에 그림으로 실어 보낸다.
+    #[serde(default)]
+    pub assets: Vec<String>,
+    /// 확정 때 제품의 저장소 폴더로 등록할 작업 폴더(이 맥의 절대 경로). 없으면 폴더 없이 제품만 만든다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
 }
 
 /// AI(또는 기본 질문)의 한 턴
@@ -396,8 +405,112 @@ pub fn user_content(text: &str, attachments: &[Attachment]) -> Result<(String, V
     Ok((joined, images))
 }
 
+/*
+ * 기획에 가이드·에셋·작업 폴더 (새, 2026-12-21)
+ * 변경 전 정책: 기획 시작·답하기의 첨부(글·그림)는 그 한 번의 AI 호출에만 들어갔다. 그래서 시작할 때 가이드를 붙여도 2단계부터는
+ *   AI 가 가이드를 몰랐고, 기획마다 가이드를 다시 첨부해야 했다. 확정해도 제품의 저장소 폴더는 비어 있었다.
+ * 변경 후 정책: 기획에 가이드(`guides`)·에셋(`assets`)·작업 폴더(`workdir`)를 저장한다.
+ *   - 가이드: 모든 단계의 AI 호출 system 문구에 본문을 넣는다(`guide_block`, 편당 앞부분 6만 자까지).
+ *   - 에셋: 그림인 것은 모든 단계의 AI 호출에 그림으로 싣는다(`asset_images`). 그 밖의 파일은 경로만 기획서에 남는다.
+ *   - 작업 폴더: 확정할 때 없으면 만들고(`~/` 는 홈으로 편다) 제품의 저장소 폴더로 등록한다. 루트·홈 자체·상대 경로는 거절한다.
+ *   시작할 때 없는 id·못 쓰는 경로는 거절하고, 기획 중에 지워진 가이드·에셋은 건너뛴다.
+ * 변경 이유: 게임 개발 가이드·앱 개발 가이드 같은 지침을 한 번 올려 두고 기획을 시작할 때마다 고르게, 확정 뒤에는
+ *   그 작업 폴더에서 바로 채팅을 시작하게 (소유자 2026-12-21).
+ * 영향 범위: `planning/<id>.json` 의 세 필드(옛 기획은 빈 값). AI 호출의 system 문구·그림. 확정 때 products 문서의 repo_path 와 기획서 끝의 '작업 환경'. */
+const MAX_LIBRARY_PICKS: usize = 8;
+/// 가이드 한 편에서 AI 에 보내는 앞부분 길이
+const MAX_GUIDE_SENT: usize = 60_000;
+
+/// 기획이 고른 가이드 본문 — AI 가 따를 지침 블록. 고른 가이드가 없거나 다 지워졌으면 None
+pub fn guide_block(ws: &Workspace, p: &Plan) -> Option<String> {
+    let mut parts = Vec::new();
+    for id in &p.guides {
+        let Some(d) = crate::portfolio::library::guide_doc(ws, id) else { continue };
+        let body = d.body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let name = d.get_str("name").unwrap_or(id);
+        let cut: String = body.chars().take(MAX_GUIDE_SENT).collect();
+        let more = if body.chars().count() > MAX_GUIDE_SENT {
+            "\n(…너무 길어 앞부분만 보냈습니다)"
+        } else {
+            ""
+        };
+        parts.push(format!("[가이드: {name}]\n{cut}{more}\n[/가이드]"));
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "이 기획은 아래 가이드를 따른다. 단계별 질문·가설·초안 제안에 가이드의 지침을 반영하고, 가이드와 어긋나는 제안은 하지 않는다. 가이드에 없는 내용은 지어내지 않는다.\n{}\n[가이드 끝]",
+            parts.join("\n\n")
+        )
+    })
+}
+
+/// AI 호출의 system 문구 — 기본 지침 + 고른 가이드
+pub fn system_text(ws: &Workspace, p: &Plan) -> String {
+    match guide_block(ws, p) {
+        Some(g) => format!("{SYSTEM}\n\n{g}"),
+        None => SYSTEM.to_string(),
+    }
+}
+
+/// 기획이 고른 에셋 중 그림인 것 (매 턴 함께 보낸다)
+pub fn asset_images(ws: &Workspace, p: &Plan) -> Vec<xita_llm::Image> {
+    p.assets
+        .iter()
+        .filter_map(|id| crate::portfolio::library::asset_file(ws, id))
+        .filter_map(|path| xita_harness::attach::image_from_file(&path).ok())
+        .collect()
+}
+
+/// 시작·확정 때 받은 작업 폴더를 검사한다. `~/` 는 홈으로 편다
+pub fn check_workdir(raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("작업 폴더를 적어 주세요".into());
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let path = match raw.strip_prefix("~/").filter(|r| !r.is_empty()) {
+        Some(rest) => {
+            let Some(home) = home.as_deref() else {
+                return Err("홈 폴더를 찾지 못해 ~ 를 펼 수 없습니다".into());
+            };
+            home.join(rest)
+        }
+        None => PathBuf::from(raw),
+    };
+    let short = |p: &Path| p.components().count() < 2;
+    if !path.is_absolute() {
+        return Err("작업 폴더는 절대 경로로 적어 주세요 (예: ~/workspace/my-app)".into());
+    }
+    if short(&path)
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || home.as_deref() == Some(path.as_path())
+    {
+        return Err("작업 폴더로 쓸 수 없는 경로입니다".into());
+    }
+    Ok(path)
+}
+
+/// 확정 때 작업 폴더를 확보한다 — 이미 있으면 그대로, 없으면 만든다. 파일이 있으면 거절한다
+fn prepare_workdir(path: &Path) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(format!("작업 폴더로 쓸 수 없습니다 — 같은 이름의 파일이 있습니다 ({})", path.display())),
+        Err(_) => std::fs::create_dir_all(path)
+            .map_err(|e| format!("작업 폴더를 만들지 못했습니다 ({}) — {e}", path.display())),
+    }
+}
+
 /// AI 한 턴: 고른 모델 → 모델 대체 순서 (`settings::fallback_chain`). 모두 실패하거나 JSON 이 아니면 None
-async fn ai_turn(home: &Path, p: &Plan, user: Option<&str>, images: Vec<xita_llm::Image>) -> Option<(TurnOut, String)> {
+async fn ai_turn(
+    ws: &Workspace,
+    home: &Path,
+    p: &Plan,
+    user: Option<&str>,
+    images: Vec<xita_llm::Image>,
+) -> Option<(TurnOut, String)> {
     use xita_llm::Provider as _;
     let cfg = config::load(&Layers { home: home.to_path_buf(), profile: None, patches: vec![] }).ok()?;
     let st = &STAGES[p.stage];
@@ -407,7 +520,7 @@ async fn ai_turn(home: &Path, p: &Plan, user: Option<&str>, images: Vec<xita_llm
         history.pop();
     }
     let tail = &history[history.len().saturating_sub(12)..];
-    let mut msgs = vec![xita_llm::Message::system(SYSTEM), xita_llm::Message::user(stage_prompt(p))];
+    let mut msgs = vec![xita_llm::Message::system(system_text(ws, p)), xita_llm::Message::user(stage_prompt(p))];
     for m in tail {
         msgs.push(if m.role == "assistant" {
             xita_llm::Message::assistant(m.content.clone(), vec![])
@@ -502,12 +615,15 @@ pub fn apply(p: &mut Plan, t: TurnOut, source: &str) {
     });
 }
 
-async fn turn(home: &Path, p: &mut Plan, user: Option<&str>) {
-    turn_with(home, p, user, Vec::new()).await
+async fn turn(ws: &Workspace, home: &Path, p: &mut Plan, user: Option<&str>) {
+    turn_with(ws, home, p, user, Vec::new()).await
 }
 
-async fn turn_with(home: &Path, p: &mut Plan, user: Option<&str>, images: Vec<xita_llm::Image>) {
-    match ai_turn(home, p, user, images).await {
+async fn turn_with(ws: &Workspace, home: &Path, p: &mut Plan, user: Option<&str>, images: Vec<xita_llm::Image>) {
+    // 기획에 고른 에셋 그림을 매 턴 함께 보낸다 (이번 턴 첨부 그림 앞에)
+    let mut all = asset_images(ws, p);
+    all.extend(images);
+    match ai_turn(ws, home, p, user, all).await {
         Some((t, src)) => apply(p, t, &src),
         None => {
             let t = fallback(p);
@@ -541,6 +657,9 @@ pub fn new_plan(idea: Option<&str>) -> Plan {
         model: None,
         effort: None,
         portfolio: None,
+        guides: Vec::new(),
+        assets: Vec::new(),
+        workdir: None,
     };
     if let Some(i) = idea.map(str::trim).filter(|i| !i.is_empty()) {
         p.messages.push(PlanMessage {
@@ -620,12 +739,19 @@ pub fn confirm(ws: &Workspace, p: &mut Plan) -> Result<Value, String> {
     if ws.read("product", &pid).map_err(|e| e.to_string())?.is_some() {
         return Err(format!("코드네임 {pid} 제품이 이미 있습니다 — 1단계에서 코드네임을 바꿔 주세요"));
     }
+    // 작업 폴더는 제품을 만들기 전에 확보한다 — 못 만들면 확정하지 않는다
+    if let Some(w) = p.workdir.as_deref() {
+        prepare_workdir(Path::new(w))?;
+    }
     let e = |x: xita_domain::DomainError| x.to_string();
     let money = d.get("monetization").cloned().unwrap_or(json!({}));
     let mut prod = Doc::default();
     prod.set("name", s(d.get("name")));
     prod.set("status", "production");
     prod.set("production_status", "DEVELOPMENT");
+    if let Some(w) = p.workdir.as_deref() {
+        prod.set("repo_path", w);
+    }
     // 소유자가 확정한 포트폴리오(그룹) — 없으면 기타(빈 값)
     if let Some(pf) = p.portfolio.as_deref().filter(|x| !x.is_empty()) {
         prod.set("portfolio", pf);
@@ -646,6 +772,13 @@ pub fn confirm(ws: &Workspace, p: &mut Plan) -> Result<Value, String> {
     art.set("summary", s(d.get("one_liner")));
     art.set("source", format!("planning/{}", p.id));
     art.body = render(p, true);
+    // 기획서 끝에 작업 환경을 남긴다 — 이 기획서를 읽고 작업하는 에이전트가 폴더·가이드·에셋을 알게
+    let env = work_env(ws, p);
+    if !env.is_empty() {
+        art.body.push_str("\n## 작업 환경\n\n");
+        art.body.push_str(&env);
+        art.body.push('\n');
+    }
     ws.journal("artifact", &art_id, "기획서").map_err(e)?;
     ws.upsert("artifact", &art_id, art).map_err(e)?;
 
@@ -732,7 +865,31 @@ pub fn confirm(ws: &Workspace, p: &mut Plan) -> Result<Value, String> {
     p.status = "confirmed".into();
     p.product = Some(pid.clone());
     save(ws, p)?;
-    Ok(json!({"product": pid, "milestones": created}))
+    Ok(json!({"product": pid, "milestones": created, "workdir": p.workdir}))
+}
+
+/// 기획서 '작업 환경' 항목 — 작업 폴더·가이드·에셋 (하나도 없으면 빈 문자열)
+fn work_env(ws: &Workspace, p: &Plan) -> String {
+    let mut lines = Vec::new();
+    if let Some(w) = p.workdir.as_deref() {
+        lines.push(format!("- **작업 폴더**: `{w}`"));
+    }
+    let name_of =
+        |id: &str| ws.read("artifact", id).ok().flatten().map(|d| d.get_str("name").unwrap_or(id).to_string());
+    let guides: Vec<String> = p.guides.iter().filter_map(|id| name_of(id)).collect();
+    if !guides.is_empty() {
+        lines.push(format!("- **참고 가이드**: {}", guides.join(", ")));
+    }
+    let mut assets = Vec::new();
+    for id in &p.assets {
+        let Some(path) = crate::portfolio::library::asset_file(ws, id) else { continue };
+        let name = name_of(id).unwrap_or_else(|| id.clone());
+        assets.push(format!("{name} (`{}`)", path.display()));
+    }
+    if !assets.is_empty() {
+        lines.push(format!("- **참고 에셋**: {}", assets.join(", ")));
+    }
+    lines.join("\n")
 }
 
 fn model_ko(m: &str) -> &str {
@@ -915,6 +1072,7 @@ pub fn routes() -> Router<Shared> {
         .route("/v1/plans/{id}/stage", post(stage_req))
         .route("/v1/plans/{id}/patch", post(patch_req))
         .route("/v1/plans/{id}/model", post(model_req))
+        .route("/v1/plans/{id}/setup", post(setup_req))
         .route("/v1/plans/{id}/confirm", post(confirm_req))
         .route("/v1/plans/{id}/abandon", post(abandon_req))
 }
@@ -966,6 +1124,38 @@ struct CreateReq {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    /// 기획 내내 따를 가이드 문서·참고 에셋(artifact id)과 확정 때 등록할 작업 폴더 (선택)
+    #[serde(default)]
+    guides: Vec<String>,
+    #[serde(default)]
+    assets: Vec<String>,
+    #[serde(default)]
+    workdir: Option<String>,
+}
+
+/// 기획이 고른 가이드·에셋 id 를 검사한다 — 있는 것만, 중복 없이, 종류가 맞아야 한다
+fn pick_library(ws: &Workspace, ids: &[String], guides: bool) -> Result<Vec<String>, String> {
+    let (kind, many) = if guides {
+        (crate::portfolio::library::GUIDE_KIND, "가이드는")
+    } else {
+        (crate::portfolio::library::ASSET_KIND, "에셋은")
+    };
+    let what = if guides { "가이드" } else { "에셋" };
+    if ids.len() > MAX_LIBRARY_PICKS {
+        return Err(format!("{many} 한 기획에 {MAX_LIBRARY_PICKS}개까지입니다"));
+    }
+    let mut out = Vec::new();
+    for id in ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if out.iter().any(|x| x == id) {
+            continue;
+        }
+        let doc = ws.read("artifact", id).map_err(|e| e.to_string())?;
+        if doc.as_ref().and_then(|d| d.get_str("kind")) != Some(kind) {
+            return Err(format!("{what}를 찾을 수 없습니다: {id}"));
+        }
+        out.push(id.to_string());
+    }
+    Ok(out)
 }
 
 /* 기획 시작 때 모델·추론 선택 (새, 2026-11-26)
@@ -975,7 +1165,18 @@ struct CreateReq {
  * 변경 이유: 어떤 프로바이더의 모델과 추론으로 기획할지 시작 때 골라야 한다 (소유자 2026-11-26).
  * 영향 범위: /v1/plans 생성 요청과 기획 AI 턴. 선택 없는 기획은 전과 같다. */
 async fn create_req(State(st): State<Shared>, body: Option<Json<CreateReq>>) -> Json<Value> {
-    let CreateReq { idea, attachments, provider, model, effort } = body.map(|b| b.0).unwrap_or_default();
+    let CreateReq { idea, attachments, provider, model, effort, guides, assets, workdir } =
+        body.map(|b| b.0).unwrap_or_default();
+    // 가이드·에셋·작업 폴더는 AI 를 부르기 전에 확인한다 — 틀리면 기획을 만들지 않는다
+    let picked = pick_library(&st.ws, &guides, true).and_then(|g| Ok((g, pick_library(&st.ws, &assets, false)?)));
+    let ((guides, assets), workdir) =
+        match picked.and_then(|ga| match workdir.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            Some(w) => check_workdir(w).map(|p| (ga, Some(p.to_string_lossy().into_owned()))),
+            None => Ok((ga, None)),
+        }) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        };
     let text = idea.as_deref().map(str::trim).unwrap_or_default();
     let (full, images) = match user_content(text, &attachments) {
         Ok(x) => x,
@@ -988,7 +1189,10 @@ async fn create_req(State(st): State<Shared>, body: Option<Json<CreateReq>>) -> 
     p.provider = pick(provider);
     p.model = pick(model);
     p.effort = pick(effort);
-    turn_with(&st.home, &mut p, Some(full.as_str()).filter(|f| !f.is_empty()), images).await;
+    p.guides = guides;
+    p.assets = assets;
+    p.workdir = workdir;
+    turn_with(&st.ws, &st.home, &mut p, Some(full.as_str()).filter(|f| !f.is_empty()), images).await;
     match save(&st.ws, &mut p) {
         Ok(()) => view(&p),
         Err(e) => fail(e),
@@ -1027,7 +1231,7 @@ async fn turn_req(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b
         options: None,
         source: None,
     });
-    turn_with(&st.home, &mut p, Some(&full), images).await;
+    turn_with(&st.ws, &st.home, &mut p, Some(&full), images).await;
     match save(&st.ws, &mut p) {
         Ok(()) => view(&p),
         Err(e) => fail(e),
@@ -1056,7 +1260,7 @@ async fn stage_req(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(
     p.stage = idx;
     let key = STAGES[idx].key;
     if !p.messages.iter().any(|m| m.stage == key && m.role == "assistant") {
-        turn(&st.home, &mut p, None).await;
+        turn(&st.ws, &st.home, &mut p, None).await;
     }
     match save(&st.ws, &mut p) {
         Ok(()) => view(&p),
@@ -1100,11 +1304,13 @@ struct ModelReq {
     effort: Option<String>,
 }
 
-/// 확정 때 제품이 들어갈 포트폴리오(그룹) 선택 — 없으면 기타
+/// 확정 때 제품이 들어갈 포트폴리오(그룹) 선택 — 없으면 기타. `workdir` 는 확정 전에 바꾼 작업 폴더(빈 값이면 없음)
 #[derive(Deserialize, Default)]
 struct ConfirmReq {
     #[serde(default)]
     portfolio: Option<String>,
+    #[serde(default)]
+    workdir: Option<String>,
 }
 
 /* 기획 진행 중 모델·추론 변경 (새, 2026-11-27)
@@ -1130,6 +1336,63 @@ async fn model_req(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(
     }
 }
 
+/// 요청에 든 작업 폴더를 기획에 넣는다 — 빈 값이면 없음, 있으면 검사해서 저장
+fn set_workdir(p: &mut Plan, raw: &str) -> Result<(), String> {
+    p.workdir = if raw.trim().is_empty() { None } else { Some(check_workdir(raw)?.to_string_lossy().into_owned()) };
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct SetupReq {
+    /// 바꾸는 것만 보낸다 — 없는 필드는 그대로 둔다
+    #[serde(default)]
+    guides: Option<Vec<String>>,
+    #[serde(default)]
+    assets: Option<Vec<String>>,
+    #[serde(default)]
+    workdir: Option<String>,
+}
+
+/* 기획 중 가이드·에셋·작업 폴더 바꾸기 (새, 2026-12-21)
+ * 변경 전 정책: 세 값은 기획을 시작할 때만 정할 수 있었다(작업 폴더는 확정 때 덮어쓰기만).
+ * 변경 후 정책: 작성 중인 기획은 `POST /v1/plans/{id}/setup` 으로 가이드·에셋·작업 폴더를 다시 정한다. 보낸 것만 바꾸고
+ *   다음 AI 턴부터 반영된다. 시작 때와 같은 검사(있는 id·쓸 수 있는 경로)를 거친다.
+ * 변경 이유: 기획을 하다 작업 폴더를 정하거나 가이드를 더해도 화면이 다시 그려질 때 입력이 날아가지 않게 (소유자 2026-12-21).
+ * 영향 범위: `/v1/plans/{id}/setup` 하나. 확정·중단된 기획은 거부한다. */
+async fn setup_req(
+    State(st): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<SetupReq>>,
+) -> Json<Value> {
+    let l = lock(&id);
+    let _g = l.lock().await;
+    let mut p = match load(&st.ws, &id).and_then(|p| drafting(&p).map(|_| p)) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    if let Some(Json(req)) = body {
+        let setup = (|| -> Result<(), String> {
+            if let Some(g) = req.guides.as_deref() {
+                p.guides = pick_library(&st.ws, g, true)?;
+            }
+            if let Some(a) = req.assets.as_deref() {
+                p.assets = pick_library(&st.ws, a, false)?;
+            }
+            if let Some(w) = req.workdir.as_deref() {
+                set_workdir(&mut p, w)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = setup {
+            return fail(e);
+        }
+    }
+    match save(&st.ws, &mut p) {
+        Ok(()) => view(&p),
+        Err(e) => fail(e),
+    }
+}
+
 async fn confirm_req(
     State(st): State<Shared>,
     UrlPath(id): UrlPath<String>,
@@ -1142,11 +1405,18 @@ async fn confirm_req(
         Err(e) => return fail(e),
     };
     // 확정 때 고른 포트폴리오(그룹)가 있으면 제품에 싣는다 (없으면 기타)
-    if let Some(Json(req)) = body
-        && let Some(pf) = req.portfolio
+    if let Some(Json(req)) = body.as_ref()
+        && let Some(pf) = req.portfolio.as_deref()
     {
         let pf = pf.trim().to_string();
         p.portfolio = if pf.is_empty() { None } else { Some(pf) };
+    }
+    // 확정 전에 작업 폴더를 바꿨으면 그것을 쓴다 (빈 값이면 폴더 없이 제품만 만든다)
+    if let Some(Json(req)) = body.as_ref()
+        && let Some(w) = req.workdir.as_deref()
+        && let Err(e) = set_workdir(&mut p, w)
+    {
+        return fail(e);
     }
     match confirm(&st.ws, &mut p) {
         Ok(out) => {
@@ -1363,5 +1633,124 @@ mod tests {
         assert!(stage_prompt(&p).contains("일관성"), "최종 검토는 일관성 점검 게이트");
         // 모든 단계에 게이트가 있다
         assert!(STAGES.iter().all(|s| !s.gate.is_empty()));
+    }
+
+    fn add_doc(ws: &Workspace, kind: &str, id: &str, name: &str, body: &str) {
+        let mut d = Doc::default();
+        d.set("name", name);
+        d.set("kind", kind);
+        d.body = body.into();
+        ws.upsert("artifact", id, d).unwrap();
+    }
+
+    /// 고른 가이드는 매 턴의 system 문구에 들어가고, 없는 것·빈 것·가이드가 아닌 것은 건너뛴다. 에셋 그림은 매 턴 실린다.
+    /// 세 필드가 없는 옛 기획 파일도 그대로 읽힌다.
+    #[test]
+    fn guides_ride_every_turn_and_missing_ones_are_skipped() {
+        let ws = ws("guides");
+        add_doc(&ws, "guide", "guide-game", "게임 개발 가이드", "레벨은 30개까지.\n보스는 5스테이지마다.");
+        add_doc(&ws, "guide", "guide-empty", "빈 가이드", "  ");
+        add_doc(&ws, "runbook", "not-guide", "운영 문서", "가이드가 아니다");
+        let png = crate::portfolio::library::decode_data_url(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        let mut a = Doc::default();
+        a.set("name", "레퍼런스");
+        a.set("kind", "asset");
+        a.set("file", "ref.png");
+        std::fs::create_dir_all(ws.root().join("assets").join("asset-ref")).unwrap();
+        std::fs::write(ws.root().join("assets").join("asset-ref").join("ref.png"), &png).unwrap();
+        ws.upsert("artifact", "asset-ref", a).unwrap();
+
+        let mut p = new_plan(Some("게임"));
+        assert_eq!(system_text(&ws, &p), SYSTEM, "고른 가이드가 없으면 기본 지침 그대로");
+        p.guides = vec!["guide-game".into(), "guide-empty".into(), "guide-gone".into(), "not-guide".into()];
+        p.assets = vec!["asset-ref".into(), "asset-gone".into(), "guide-game".into()];
+        let sys = system_text(&ws, &p);
+        assert!(sys.starts_with(SYSTEM) && sys.ends_with("[가이드 끝]"), "{sys}");
+        assert!(sys.contains("[가이드: 게임 개발 가이드]\n레벨은 30개까지."), "{sys}");
+        assert!(
+            !sys.contains("가이드가 아니다") && !sys.contains("빈 가이드"),
+            "종류가 다른 것·빈 것·없는 것은 빠진다"
+        );
+        let images = asset_images(&ws, &p);
+        assert_eq!(images.len(), 1, "그림 에셋 하나만 실린다");
+        assert_eq!(images[0].media_type, "image/png");
+
+        save(&ws, &mut p).unwrap();
+        let path = dir(&ws).join(format!("{}.json", p.id));
+        let mut old: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for k in ["guides", "assets", "workdir"] {
+            old.as_object_mut().unwrap().remove(k);
+        }
+        std::fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let loaded = load(&ws, &p.id).unwrap();
+        assert!(loaded.guides.is_empty() && loaded.assets.is_empty() && loaded.workdir.is_none());
+        let _ = std::fs::remove_dir_all(ws.root());
+    }
+
+    /// 가이드·에셋 id 검사 — 종류가 틀리면 거절하고 중복·빈 값은 묶는다
+    #[test]
+    fn picking_rejects_wrong_kinds_and_dedups() {
+        let ws = ws("pick");
+        add_doc(&ws, "guide", "g1", "가이드", "본문");
+        add_doc(&ws, "asset", "a1", "그림", "");
+        assert_eq!(pick_library(&ws, &["g1".into(), " g1 ".into(), "".into()], true).unwrap(), vec!["g1"]);
+        assert!(pick_library(&ws, &["a1".into()], true).unwrap_err().contains("가이드를 찾을 수 없습니다"));
+        assert!(pick_library(&ws, &["g1".into()], false).unwrap_err().contains("에셋"));
+        assert!(pick_library(&ws, &["nope".into()], false).is_err());
+        let _ = std::fs::remove_dir_all(ws.root());
+    }
+
+    /// 작업 폴더 검사 — 상대·루트·홈 자체·`..` 는 거절하고 `~/` 는 홈으로 편다
+    #[test]
+    fn workdir_must_be_a_real_folder_path() {
+        assert!(check_workdir("").is_err());
+        assert!(check_workdir("workspace/app").unwrap_err().contains("절대 경로"));
+        assert!(check_workdir("/").is_err());
+        assert!(check_workdir("/a/../b").is_err());
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        assert!(check_workdir(home.to_str().unwrap()).is_err(), "홈 자체는 안 된다");
+        assert_eq!(check_workdir("~/workspace/my-app").unwrap(), home.join("workspace").join("my-app"));
+    }
+
+    /// 확정하면 작업 폴더가 없으면 만들고 제품의 저장소 폴더로 등록하며 기획서에 작업 환경을 남긴다.
+    /// 폴더를 못 쓰면(같은 이름의 파일) 제품을 만들지 않는다. 폴더 없이 확정하면 기존대로.
+    #[test]
+    fn confirm_creates_workdir_and_registers_it_as_the_repo() {
+        let ws = ws("workdir");
+        let work = ws.root().join("work").join("kit-app");
+        add_doc(&ws, "guide", "guide-game", "게임 개발 가이드", "본문");
+        let mut p = new_plan(None);
+        p.draft.insert("name".into(), json!("키트앱"));
+        p.draft.insert("codename".into(), json!("kit-app"));
+        p.draft.insert("mvp_features".into(), json!([{"title": "시작 화면"}]));
+        p.guides = vec!["guide-game".into()];
+        let blocked = ws.root().join("a-file");
+        std::fs::write(&blocked, "x").unwrap();
+        p.workdir = Some(blocked.to_string_lossy().into_owned());
+        assert!(confirm(&ws, &mut p).unwrap_err().contains("파일이 있습니다"));
+        assert!(ws.read("product", "kit-app").unwrap().is_none());
+
+        p.workdir = Some(work.to_string_lossy().into_owned());
+        let out = confirm(&ws, &mut p).unwrap();
+        assert!(work.is_dir(), "작업 폴더를 만든다");
+        let prod = ws.read("product", "kit-app").unwrap().unwrap();
+        assert_eq!(prod.get_str("repo_path"), Some(work.to_str().unwrap()));
+        assert_eq!(out["workdir"], json!(work.to_str().unwrap()));
+        let body = ws.read("artifact", "kit-app-plan").unwrap().unwrap().body;
+        assert!(
+            body.contains("## 작업 환경") && body.contains("게임 개발 가이드") && body.contains("작업 폴더"),
+            "{body}"
+        );
+
+        let mut q = new_plan(None);
+        q.draft = p.draft.clone();
+        q.draft.insert("codename".into(), json!("kit-app-2"));
+        confirm(&ws, &mut q).unwrap();
+        assert!(ws.read("product", "kit-app-2").unwrap().unwrap().get_str("repo_path").is_none());
+        assert!(!ws.read("artifact", "kit-app-2-plan").unwrap().unwrap().body.contains("## 작업 환경"));
+        let _ = std::fs::remove_dir_all(ws.root());
     }
 }

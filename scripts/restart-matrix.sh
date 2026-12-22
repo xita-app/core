@@ -421,8 +421,78 @@ s15() {
 	teardown
 }
 
+# 16. 다른 턴이 도는 동안 보낸 말은 409 가 아니라 데몬 대기열(202)에 들어가고, 앞 턴이 끝나면 요청을 보낸 화면 없이
+#     데몬이 순서대로 돌린다 — 페이지가 숨거나 닫혀도 진행된다 (queue.rs, 소유자 2026-12-21)
+s16() {
+	setup 16-daemon-queue ask 2
+	local sid; sid=$(new_session)
+	start_turn "$sid" "첫 말"
+	wait_events_has "$sid" ask_user 20
+	local code; code=$(turn_code "$sid" "대기 둘째")
+	check "도는 턴에 보낸 말은 409 가 아니라 대기열(202)" "$([[ $code == 202 ]] && grep -q '"queued":true' "$ROOT/turn2.out"; echo $?)" "HTTP $code $(head -c 160 "$ROOT/turn2.out")"
+	code=$(turn_code "$sid" "대기 셋째")
+	local st; st=$(api GET "/v1/sessions/$sid")
+	check "조회에 대기열 2개 · 멈춤 아님" "$(jq_ 'sys.exit(0 if [q["input"] for q in v.get("queue") or []]==["대기 둘째","대기 셋째"] and v.get("held") is False else 1)' <<<"$st"; echo $?)" "$st"
+	local ans; ans=$(api POST "/v1/sessions/$sid/answer" 5 '{"id":"q1","answers":[{"selected":["A"]}]}')
+	check "첫 질문에 답이 닿는다" "$(grep -q '"answered":true' <<<"$ans"; echo $?)" "$ans"
+	wait_workers_done 60
+	sleep 1
+	check "요청한 화면 없이 대기열이 모두 돌아 끝난다" "$(wait_busy_false "$sid" 10; echo $?)" "busy=$(busy "$sid")"
+	st=$(api GET "/v1/sessions/$sid")
+	check "대화에 순서대로 남는다" "$(jq_ 'sys.exit(0 if [i.get("text") for i in v.get("items") or [] if i.get("role")=="user"]==["첫 말","대기 둘째","대기 셋째"] else 1)' <<<"$st"; echo $?)" "$st"
+	check "대기열이 비고 멈춤이 아니다" "$(jq_ 'sys.exit(0 if not (v.get("queue") or []) and v.get("held") is False else 1)' <<<"$st"; echo $?)" "$st"
+	teardown
+}
+
+# 17. 긴 턴 도중 대기열에 넣고 취소 → 남은 대기열은 멈추고(held) 보내지 않는다 · '계속'(/queue continue)을 보내면 데몬이 돌린다
+s17() {
+	setup 17-queue-held slow 8
+	local sid; sid=$(new_session)
+	start_turn "$sid" "첫 말"
+	sleep 2
+	local code; code=$(turn_code "$sid" "대기 둘째")
+	check "도는 턴에 보낸 말은 대기열(202)에 들어간다" "$([[ $code == 202 ]]; echo $?)" "HTTP $code $(head -c 160 "$ROOT/turn2.out")"
+	local c; c=$(api POST "/v1/sessions/$sid/cancel" 20 '{}')
+	check "취소가 받아진다" "$(grep -q '"cancelled":true' <<<"$c"; echo $?)" "$c"
+	wait_workers_done 15
+	wait_busy_false "$sid" 10
+	local st; st=$(api GET "/v1/sessions/$sid")
+	check "남은 대기열은 멈춘다(held) · 보내지 않는다" "$(jq_ 'sys.exit(0 if v.get("held") is True and [q["input"] for q in v.get("queue") or []]==["대기 둘째"] and v.get("busy") is False else 1)' <<<"$st"; echo $?)" "$st"
+	sleep 3
+	st=$(api GET "/v1/sessions/$sid")
+	check "3초 뒤에도 멈춰 있다" "$(jq_ 'sys.exit(0 if v.get("held") is True and v.get("busy") is False else 1)' <<<"$st"; echo $?)" "$st"
+	local q; q=$(api POST "/v1/sessions/$sid/queue" 5 '{"action":"continue"}')
+	check "'계속' 이 멈춤을 푼다" "$(grep -q '"held":false' <<<"$q"; echo $?)" "$q"
+	# 풀린 직후에는 워커가 아직 띄기 전이라 레지스트리가 비어 있다 — 바쁨이 풀릴 때까지 기다린다
+	check "풀린 뒤 대기열의 말이 데몬에서 돈다" "$(wait_busy_false "$sid" 40; echo $?)" "busy=$(busy "$sid")"
+	check "대화에 첫 말·대기 둘째 순으로 남고 답이 있다" "$(has_answer "$sid" && jq_ 'sys.exit(0 if [i.get("text") for i in v.get("items") or [] if i.get("role")=="user"]==["첫 말","대기 둘째"] else 1)' <<<"$(api GET "/v1/sessions/$sid")"; echo $?)" "$(api GET "/v1/sessions/$sid")"
+	teardown
+}
+
+# 18. 워커 턴 도중 대기열에 넣고 데몬 재시작 → 대기열이 세션 폴더에서 되살아나고, 살아 있는 워커 턴이 끝나면 새 데몬이 이어서 돈다
+#     (대기열이 데몬 메모리에만 있어 재시작하면 사라지던 결함 — queue.rs, 소유자 2026-12-21)
+s18() {
+	setup 18-queue-restart ask 2
+	local sid; sid=$(new_session)
+	start_turn "$sid" "첫 말"
+	wait_events_has "$sid" ask_user 20
+	local code; code=$(turn_code "$sid" "대기 둘째")
+	check "도는 턴에 보낸 말은 대기열(202)에 들어간다" "$([[ $code == 202 ]]; echo $?)" "HTTP $code $(head -c 120 "$ROOT/turn2.out")"
+	check "대기열이 세션 폴더에 남는다" "$([[ -f "$ROOT/home/sessions/$sid/queue.json" ]]; echo $?)" "$(ls "$ROOT/home/sessions/$sid")"
+	restart_daemon
+	local st; st=$(api GET "/v1/sessions/$sid" 5)
+	check "재시작 뒤에도 대기열이 살아 있다(멈춤 아님)" "$(jq_ 'sys.exit(0 if [q["input"] for q in v.get("queue") or []]==["대기 둘째"] and v.get("held") is False else 1)' <<<"$st"; echo $?)" "$st"
+	local ans; ans=$(api POST "/v1/sessions/$sid/answer" 5 '{"id":"q1","answers":[{"selected":["A"]}]}')
+	check "살아 있는 워커 턴에 답이 닿는다" "$(grep -q '"answered":true' <<<"$ans"; echo $?)" "$ans"
+	check "재시작 뒤 데몬이 대기열의 말을 이어서 돈다" "$(wait_busy_false "$sid" 60; echo $?)" "busy=$(busy "$sid")"
+	local st2; st2=$(api GET "/v1/sessions/$sid")
+	check "대화에 첫 말·대기 둘째 순으로 남는다" "$(jq_ 'sys.exit(0 if [i.get("text") for i in v.get("items") or [] if i.get("role")=="user"]==["첫 말","대기 둘째"] else 1)' <<<"$st2"; echo $?)" "$st2"
+	check "빈 대기열 파일은 지워진다" "$([[ ! -f "$ROOT/home/sessions/$sid/queue.json" ]]; echo $?)" "$(ls "$ROOT/home/sessions/$sid")"
+	teardown
+}
+
 echo "restart-matrix · xitad=$XITAD · xita=$CLI"
-for n in "${@:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15}"; do
+for n in "${@:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18}"; do
 	for m in $n; do "s$m"; done
 done
 echo "── PASS $PASS · FAIL $FAIL"

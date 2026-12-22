@@ -3910,9 +3910,19 @@ class Workspace {
     this.images = []
     // 붙인 파일 (그림이 아닌 것): 데몬이 작업 폴더 `.xita/attachments/` 에 저장한 경로
     this.files = []
-    // 응답 중에 보낸 말: 기본은 queue(응답이 끝나면 차례로 보냄), 대기열의 '즉시' 는 steer(지금 턴에 끼워 넣고 반영되면 뺀다)
+    // 응답 중에 보낸 말: 기본은 queue, 대기열의 '즉시' 는 steer(지금 턴에 끼워 넣고 반영되면 뺀다)
     this.steering = []
+    /* 대기열은 데몬이 가진다 (변경, 2026-12-21)
+     * 변경 전 정책: 응답 중에 보낸 말을 `queued` 에 페이지 메모리로 쌓아 두고, 화면이 턴 끝을 받으면(`afterTurn`) 차례로 보냈다.
+     *   탭이 숨거나 다른 메뉴로 가면 끝을 못 받아 대기열이 실행되지 않았다.
+     * 변경 후 정책: 응답 중에 보낸 말은 바로 데몬에 보낸다(`POST /turn` 이 202 로 대기열에 넣는다). `queued` 는 데몬 대기열의 거울로,
+     *   `queue` 지켜보기 이벤트로 맞춘다 — 턴이 끝나면 데몬이 순서대로 돌린다. 카드의 빼기·고치기·지금 반영·계속·비우기는 `POST /queue` 로 한다.
+     *   취소·오류로 턴이 끝나면 데몬이 대기열을 멈추고(`held`) 알린다 — '계속'을 눌러야 진행한다.
+     * 변경 이유: 페이지가 숨어도 작업이 끝나면 다음 메시지가 자동으로 실행되게 (소유자 2026-12-21).
+     * 영향 범위: xita 웹 채팅의 대기열. steer 는 그대로. */
     this.queued = []
+    // 데몬이 대기열을 멈춰 둔 상태(앞 턴이 취소·오류로 끝남)
+    this.queueHeld = false
     this.qseq = 0
     // 이 화면 id: 턴에 실어 보내 지켜보기 스트림에서 자기 턴을 거른다
     this.origin = crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -4562,7 +4572,7 @@ class Workspace {
   /** 쉬는 중인데 대기열이 남았으면 — 데몬에서도 도는 턴이 없을 때만 — 이어서 보낸다 (endWatched 주석).
    *  탭 복귀가 데몬이 내려가 있던 사이에 일어나 확인을 못 했어도, 다시 붙을 때(reload) 여기서 보낸다 */
   async drainIfIdle() {
-    if (this.busy || this.watching || !(this.queued.length || this.steering.length)) return
+    if (this.busy || this.watching || !this.steering.length) return
     if (await this.idleAfterGrace() && !this.busy && !this.watching) await this.afterTurn()
   }
 
@@ -4612,6 +4622,8 @@ class Workspace {
     if (v.origin && v.origin === this.origin && !this.adoptOwn) return
     // 이벤트를 놓쳤다 — 따라가던 턴은 끝날 때 대화를 다시 읽고, 쉬는 중이면 지금 다시 읽는다 (감사 W2, 2026-12-05)
     if (name === 'watch/lagged') { if (!this.watching && !this.busy) guard(() => this.reload()); return }
+    // 데몬 대기열 상태 (2026-12-21) — 쌓인 말과 멈춤 여부를 카드로 그린다
+    if (name === 'queue') { this.setQueue(v); return }
     if (name === 'watch/turn') {
       // 도는 턴 머리를 받은 시각 — 끝을 놓쳤는지 볼 때 아직 도는 턴으로 가린다 (idleAfterGrace)
       this.turnHeadAt = performance.now()
@@ -4665,7 +4677,7 @@ class Workspace {
       await this.apply(r, 'sync')
       // 다른 화면 턴에서 생긴 서브에이전트 하위 세션도 대화 꼭대기 목록에 반영한다
       this.renderSubsIndex()
-      if (this.queued.length || this.steering.length) { await this.afterTurn(); return }
+      if (this.steering.length) { await this.afterTurn(); return }
       await this.refreshSessions()
       loadWorkspace().then(() => renderNav(route())).catch(() => {})
       this.refreshOwner()
@@ -4910,9 +4922,15 @@ class Workspace {
     this.renderSuggest()
     const q = this.el.querySelector('.ws-queue')
     q.hidden = !this.queued.length
-    q.innerHTML = this.queued.map((m) => {
+    // 멈춘 대기열 (2026-12-21) — 앞 턴이 취소·오류로 끝나 데몬이 멈춰 둔 상태: 계속·비우기
+    const heldBar = this.queueHeld
+      ? `<div class="ws-q ws-q-held"><span class="ws-q-text">대기열이 멈춰 있습니다 <span class="small muted">· 앞 작업이 취소·오류·재시작으로 끝났습니다</span></span>
+        <button type="button" class="btn sm primary" data-q="continue">계속</button>
+        <button type="button" class="btn sm ghost" data-q="clear">비우기</button></div>`
+      : ''
+    q.innerHTML = heldBar + this.queued.map((m) => {
       const extra = [m.images.length ? `그림 ${m.images.length}` : '', m.files?.length ? `파일 ${m.files.length}` : ''].filter(Boolean).join(' · ')
-      const canSteer = this.busy && !m.images.length && !m.files?.length
+      const canSteer = this.busy && !m.images.length && !m.files?.length && !this.queueHeld
       return `<div class="ws-q">
         <span class="ws-q-text ellipsis" title="${esc(m.input)}">${esc(m.input)}</span>${extra ? `<span class="small muted">${esc(extra)}</span>` : ''}
         <button type="button" class="icon-btn sm" data-q="steer" data-id="${m.id}" title="${canSteer ? '지금 반영 (지금 응답의 다음 단계에 끼워 넣기)' : '그림·파일이 붙은 말은 응답이 끝난 뒤 보냅니다'}" ${canSteer ? '' : 'disabled'}>${icon('bolt', '')}</button>
@@ -4922,30 +4940,49 @@ class Workspace {
     }).join('')
   }
 
-  /** 대기열 한 줄: steer(지금 반영) · edit(입력창으로 되돌려 고치기) · drop(빼기) */
+  /** 데몬 대기열 상태(`queue` 이벤트·`GET /v1/sessions/{id}`)를 거울에 넣는다. 멈춤으로 바뀌면 알린다 */
+  setQueue(v) {
+    const held = !!v?.held
+    this.queued = (v?.queue || []).map((m) => ({ id: m.id, input: m.input, images: Array.from({ length: m.images || 0 }, () => ({})), files: [], shown: false, server: true }))
+    if (held && !this.queueHeld) this.add('notice', '앞 작업이 멈춰서(취소·오류·재시작) 남은 대기열이 멈춰 있습니다 · 대기열의 \'계속\'을 누르면 이어서 보냅니다')
+    this.queueHeld = held
+    this.renderComposer()
+  }
+
+  /** 대기열 카드 하나 조작: steer(지금 반영) · edit(입력창으로 되돌려 고치기) · drop(빼기) · continue(멈춤 풀기) · clear(모두 비우기) */
   async queueAction(what, id) {
-    const i = this.queued.findIndex((m) => m.id === id)
-    if (i < 0) return
-    const [m] = this.queued.splice(i, 1)
+    const qpath = `/v1/sessions/${enc(this.sid)}/queue`
+    if (what === 'continue') { await post(qpath, { action: 'continue' }); return }
+    if (what === 'clear') { await post(qpath, { action: 'clear' }); return }
+    const m = this.queued.find((x) => x.id === id)
+    if (!m) return
     if (what === 'steer') {
-      if (!this.busy) { this.queued.splice(i, 0, m); return }
+      if (!this.busy) return
+      // 데몬 대기열에서 먼저 빼고 지금 턴에 끼워 넣는다 — 끼우지 못하면(턴이 막 끝남) 다시 대기열에 넣는다
+      await post(qpath, { action: 'remove', id })
+      try {
+        await post(`/v1/sessions/${enc(this.sid)}/steer`, { text: m.input })
+      } catch (e) {
+        this.enqueue(m.input)
+        throw e
+      }
       this.suggestion = null
       this.steering.push(m.input)
       this.add('user', m.input)
       this.toBottom()
-      this.renderComposer()
-      await post(`/v1/sessions/${enc(this.sid)}/steer`, { text: m.input })
       return
     }
+    // 빼기·고치기: 데몬 대기열에서 지운다 (고치기는 입력창에 되돌린다 — 그림은 되돌리지 못하고 개수만 표시했었다)
+    const r = await post(qpath, { action: 'remove', id })
+    this.queued = this.queued.filter((x) => x.id !== id)
     if (what === 'edit') {
       this.input.value = [m.input === '(image)' ? '' : m.input, this.input.value].filter(Boolean).join('\n')
-      this.images.push(...m.images)
-      this.files.push(...(m.files || []))
+      if (m.images.length) this.add('notice', `그림 ${m.images.length}장은 대기열에서 빠졌습니다 — 다시 붙여 주세요`)
       this.autosize()
       this.renderAttach()
       this.input.focus()
     }
-    this.renderComposer()
+    this.setQueue(r)
   }
 
   /** 지금 바닥(48px 안)인가 — 사람이 스크롤했을 때만 따라가기를 정하는 데 쓴다 */
@@ -5540,42 +5577,40 @@ class Workspace {
     this.images = []
     this.files = []
     this.renderAttach()
-    this.queued.push({ id: ++this.qseq, input: input || (images.length ? '(image)' : '첨부한 파일을 봐 주세요.'), images, files, shown: false })
-    this.renderComposer()
+    // 데몬 대기열에 바로 넣는다 (2026-12-21) — 턴이 끝나면 데몬이 순서대로 돌린다
+    const full = withFiles(input || (images.length ? '(image)' : '첨부한 파일을 봐 주세요.'), files)
+    guard(async () => {
+      let res
+      try {
+        res = await openStream('POST', `/v1/sessions/${enc(this.sid)}/turn`, { input: full, images, origin: this.origin })
+      } catch (e) {
+        // 넣지 못했다 — 칸에 그대로 되돌려 잃지 않게
+        this.input.value = [full, this.input.value].filter(Boolean).join('\n')
+        this.autosize()
+        throw e
+      }
+      if (res.status === 202) return // 대기열에 들어갔다 — 카드는 queue 이벤트로 그린다
+      // 보내는 사이 앞 턴이 끝나 이 요청이 바로 돌았다 — 응답 스트림을 내 턴으로 그린다
+      await this.stream(full, images, res)
+    })
   }
 
-  /** 응답이 끝난 뒤: 반영 못 한 steer 는 queue 앞으로, 멈췄으면 queue 를 입력창으로, 아니면 다음 말을 보낸다 */
+  /** 응답이 끝난 뒤: 반영 못 한 steer 는 다시 보낸다 — 세션이 쉬고 있으면 바로 돌고, 다음 대기열 턴이 이미 도는 중이면 데몬 대기열에 쌓인다.
+   *  대기열 자체는 데몬이 가지고 이어 보내므로(2026-12-21) 여기서 보내지 않는다 */
   async afterTurn() {
-    this.queued.unshift(...this.steering.map((input) => ({ id: ++this.qseq, input, images: [], files: [], shown: true })))
+    const leftover = this.steering
     this.steering = []
-    if (!this.queued.length) return
-    if (this.lastReason === 'Cancelled') {
-      const back = this.queued.map((m) => (m.input === '(image)' ? '' : m.input))
-      this.images.push(...this.queued.flatMap((m) => m.images))
-      this.files.push(...this.queued.flatMap((m) => m.files || []))
-      this.queued = []
-      this.input.value = [...back, this.input.value].filter(Boolean).join('\n')
-      this.autosize()
-      this.renderAttach()
-      this.renderComposer()
-      this.add('notice', '멈춰서 대기열을 입력창으로 돌려놓았습니다')
-      return
-    }
-    const next = this.queued.shift()
-    this.renderComposer()
-    const full = withFiles(next.input, next.files || [])
-    if (!next.shown) this.add('user', next.images.length ? `${full}\n[그림 ${next.images.length}장]` : full)
-    this.toBottom()
-    await this.stream(full, next.images)
+    for (const input of leftover) this.enqueue(input)
   }
 
-  async stream(input, images) {
+  /** `opened` 가 있으면(대기열에 넣으려 보낸 요청이 바로 돌아온 스트림) 연결 없이 그것을 그린다 */
+  async stream(input, images, opened) {
     this.lastReason = ''
     this.turn = newTurn()
     this.setBusy(true)
     let lost = false
     try {
-      const res = await openStream('POST', `/v1/sessions/${enc(this.sid)}/turn`, { input, images, origin: this.origin })
+      const res = opened ?? await openStream('POST', `/v1/sessions/${enc(this.sid)}/turn`, { input, images, origin: this.origin })
       await readSse(res, (name, data) => this.handle(name, data))
     } catch (e) {
       // HTTP 응답이 아닌 실패(연결 끊김)면 데몬에서 턴이 아직 돌 수 있다
@@ -5593,8 +5628,10 @@ class Workspace {
        * 변경 이유: 사용자 2026-12-05 — 데몬 재시작 뒤 409 로 진행이 안 됨, 화면 전체 근본 점검 (감사 W1).
        * 영향 범위: xita 웹 채팅 보내기가 409 일 때만. */
       if (e.status === 409) {
-        this.queued.unshift({ input, images: images || [], files: [], shown: true })
-        this.add('notice', '이 대화에서 응답이 이미 진행 중입니다 · 끝나면 이어서 보냅니다')
+        // 데몬이 아는 도는 턴이 없는데 세션이 잠겨 있다(멈춘 워커) — 대기열에도 못 넣는 상태라 글을 칸에 되돌린다 (2026-12-21)
+        this.input.value = [input, this.input.value].filter(Boolean).join('\n')
+        this.autosize()
+        this.add('notice', '이 대화에서 응답이 이미 진행 중입니다 · 멈춤 뒤 다시 보내 주세요')
         lost = true
       } else if (lost) this.dropNotice = this.add('notice', '연결이 끊겼다가 다시 붙는 중 — 대화를 다시 맞추고 있습니다')
       else this.add('error', e.message || String(e))
@@ -5608,7 +5645,7 @@ class Workspace {
     }
     if (lost) { await this.adopt(); return }
     this.notify(this.turnErr ? '오류로 멈췄습니다' : '응답을 마쳤습니다')
-    if (this.queued.length || this.steering.length) { await this.afterTurn(); return }
+    if (this.steering.length) { await this.afterTurn(); return }
     await this.refreshSessions().catch(() => {})
     // 대화로 바뀐 할 일·현황·승인 요청을 따라간다
     loadWorkspace().then(() => renderNav(route())).catch(() => {})
@@ -5786,7 +5823,7 @@ class Workspace {
       return
     }
     await this.reload()
-    if (this.queued.length || this.steering.length) await this.afterTurn()
+    if (this.steering.length) await this.afterTurn()
   }
 
   /* 알림 (새, 2026-11-14)

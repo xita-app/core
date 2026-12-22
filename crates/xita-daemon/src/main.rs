@@ -38,6 +38,7 @@ mod memory;
 mod planning;
 mod portfolio;
 mod providers;
+mod queue;
 mod runs;
 mod update_channel;
 mod usage;
@@ -93,6 +94,8 @@ struct Live {
     stream: std::sync::Mutex<Option<(mpsc::UnboundedSender<Event>, Option<String>)>>,
     /// 워커 모드([turn] worker)에서 도는 별도 턴 프로세스의 손잡이. 없으면 in-daemon 턴.
     worker: std::sync::Mutex<Option<worker::WorkerHandle>>,
+    /// 도는 턴이 있을 때 보낸 말을 가진 세션 대기열 (`queue`)
+    queue: std::sync::Mutex<queue::QueueState>,
 }
 
 /* 열린 카드 다시 보내기 (새, 2026-11-16)
@@ -451,6 +454,7 @@ fn router(state: Shared) -> Router {
         .route("/v1/sessions/{id}/approve", post(approve))
         .route("/v1/sessions/{id}/answer", post(answer))
         .route("/v1/sessions/{id}/steer", post(steer))
+        .route("/v1/sessions/{id}/queue", post(queue::queue_req))
         .route("/v1/sessions/{id}/close", post(close))
         .route("/v1/sessions/{id}/suggest", post(suggest))
         .route("/v1/sessions/{id}/agents", get(list_subagents))
@@ -520,7 +524,7 @@ fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 struct Choice {
     provider: Option<String>,
     model: Option<String>,
@@ -563,7 +567,7 @@ fn choose_in(layers: &Layers, c: &Choice) -> ApiResult<(config::Config, Selectio
 
 impl AppState {
     /// 열린 세션을 찾거나 로그에서 연다 (기록된 작업 폴더). `local` 은 요청이 같은 맥에서 왔는지
-    fn live(&self, id: Option<&str>, c: &Choice, local: bool) -> ApiResult<(String, Arc<Live>)> {
+    fn live(self: &Shared, id: Option<&str>, c: &Choice, local: bool) -> ApiResult<(String, Arc<Live>)> {
         let open = Open {
             choice: Choice { provider: c.provider.clone(), model: c.model.clone(), effort: c.effort.clone() },
             id: id.map(str::to_string),
@@ -581,10 +585,10 @@ impl AppState {
      * 변경 이유: 데몬 재시작 뒤 질문 답·취소가 워커에 닿지 않을 수 있었다 (사용자 2026-12-05 "남은 것 모두 처리" 중 발견).
      * 영향 범위: POST answer·approve·cancel·steer 의 세션 찾기. 워커가 없는 세션은 전과 같다.
      */
-    fn find(&self, id: &str, local: bool) -> Option<Arc<Live>> {
+    fn find(self: &Shared, id: &str, local: bool) -> Option<Arc<Live>> {
         let got = self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned();
         if let Some(l) = got {
-            adopt_session_worker(&self.home, &self.live, id, &l);
+            adopt_session_worker(self, id, &l);
             return Some(l);
         }
         if worker::registry_path(&self.home, id).is_file() {
@@ -622,13 +626,13 @@ impl AppState {
      * 변경 이유: CLI 가 턴을 데몬에 맡겨도 지금처럼 그 폴더에서 파일·셸 도구를 쓸 수 있어야 한다.
      * 영향 범위: 데몬 세션의 도구 목록(shell)과 파일 도구 기준 폴더.
      */
-    fn open(&self, o: &Open, local: bool) -> ApiResult<(String, Arc<Live>)> {
+    fn open(self: &Shared, o: &Open, local: bool) -> ApiResult<(String, Arc<Live>)> {
         // 이미 열린 세션이어도, 새로 열어도 그 세션의 살아 있는 워커에 붙는다 (`adopt_session_worker` 정책 주석)
         let existing =
             o.id.as_ref()
                 .and_then(|id| self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned());
         if let (Some(id), Some(l)) = (&o.id, existing) {
-            adopt_session_worker(&self.home, &self.live, id, &l);
+            adopt_session_worker(self, id, &l);
             return Ok((id.clone(), l));
         }
         if let Some(id) = &o.id
@@ -700,9 +704,12 @@ impl AppState {
             cards: OpenCards::default(),
             stream: std::sync::Mutex::new(None),
             worker: std::sync::Mutex::new(None),
+            queue: std::sync::Mutex::new(queue::load(&self.home, &sid)),
         });
         self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sid.clone(), live.clone());
-        adopt_session_worker(&self.home, &self.live, &sid, &live);
+        adopt_session_worker(self, &sid, &live);
+        // 세션 폴더에 남은 대기열이 있으면(데몬 재시작 뒤) 멈춰 있지 않은 것을 이어서 돈다 (`queue` 모듈 주석)
+        queue::resume(self.clone(), live.clone());
         Ok((sid, live))
     }
 }
@@ -1007,9 +1014,10 @@ async fn get_session(
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Json<Value>> {
     let (_, live) = st.live(Some(&id), &Choice::default(), addr.ip().is_loopback())?;
-    // 턴이 도는 중이면 기다리지 않고 바쁘다고만 알린다
+    // 턴이 도는 중이면 기다리지 않고 바쁘다고만 알린다 — 대기열도 함께 (화면은 쌓인 말을 보여 준다)
     let Ok(r) = live.runner.try_lock() else {
-        return Ok(Json(json!({"id": id, "busy": true})));
+        let q = queue::snapshot(&live);
+        return Ok(Json(json!({"id": id, "busy": true, "queue": q["queue"], "held": q["held"]})));
     };
     let mut items = Vec::new();
     for rec in r.session.records() {
@@ -1037,6 +1045,8 @@ async fn get_session(
         // 메모리 표시가 없어도 세션 잠금(flock)이 잡혀 있으면 턴이 도는 것이다 — 화면은 보내지 말고 기다린다 (409 대신)
         "busy": live.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
             || worker::turn_lock_held(&st.home.join("sessions").join(&id)),
+        "queue": queue::snapshot(&live)["queue"],
+        "held": queue::snapshot(&live)["held"],
         "items": items,
     })))
 }
@@ -1064,20 +1074,47 @@ struct TurnReq {
  *   시작할 때 `watch/turn` {origin, input, images} 를 먼저 보낸다. 지켜보는 화면은 `GET /v1/sessions/{id}/events` 로 받는다.
  * 변경 이유: xita cli·웹에서 돌리는 대화가 xita 데스크탑 채팅에 실시간으로 보이지 않았다 (소유자 요청 2026-11-03).
  * 영향 범위: 턴을 보낸 화면의 응답은 그대로. 지켜보는 화면이 없으면 보내는 일만 버려진다.
+ *
+ * 도는 턴이 있을 때 (변경, 2026-12-21 — `queue` 모듈 주석): 데몬이 아는 도는 턴이면 거절하지 않고 대기열에 넣고
+ *   `202 {ok, queued, id, position}` 로 답한다(SSE 가 아닌 JSON). 턴이 정상 종료하면 데몬이 순서대로 띄운다.
+ *   이 요청의 모델 선택(provider·model·effort)·터미널 환경은 그 말이 돌 때 적용된다(보통 턴과 같다).
+ *   멈춘 워커가 세션 flock 을 쥐고 있는 상태(데몬이 아는 도는 턴이 없음)는 전처럼 409 로 거절한다.
  */
 async fn turn(
     State(st): State<Shared>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<TurnReq>,
-) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
+) -> ApiResult<Response> {
     if body.input.trim().is_empty() && body.images.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "input is empty"));
     }
     let (_, live) = st.live(Some(&id), &Choice::default(), addr.ip().is_loopback())?;
-    // 진행 중인 턴이 있으면 거절 (세션은 한 번에 한 턴)
-    let Ok(mut guard) = live.runner.clone().try_lock_owned() else {
-        return Err(err(StatusCode::CONFLICT, "a turn is already running in this session"));
+    // 진행 중인 턴이 있으면 — 데몬이 아는 턴이면 대기열에, 아니면(멈춘 워커의 flock) 거절 (세션은 한 번에 한 턴)
+    let mut guard = match live.runner.clone().try_lock_owned() {
+        Ok(g) => g,
+        Err(_) => {
+            if !queue::turn_tracked(&live) {
+                return Err(err(StatusCode::CONFLICT, "a turn is already running in this session"));
+            }
+            let pick = queue::Pick {
+                provider: body.choice.provider.clone(),
+                model: body.choice.model.clone(),
+                effort: body.choice.effort.clone(),
+                terminal: body.terminal.clone(),
+            };
+            return match queue::push(&live, body.input, body.images, Some(pick)) {
+                Ok((qid, position)) => {
+                    let held = live.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held;
+                    Ok((
+                        StatusCode::ACCEPTED,
+                        Json(json!({"ok": true, "queued": true, "id": qid, "position": position, "held": held })),
+                    )
+                        .into_response())
+                }
+                Err(e) => Err(err(StatusCode::TOO_MANY_REQUESTS, e)),
+            };
+        }
     };
     /*
      * 변경 전 정책: 데몬이 추적하는 턴(러너 잠금)만 확인했다. 재시작 뒤 추적 못 하는 멈춘 워커가 세션 flock을 쥐고 있으면
@@ -1106,8 +1143,9 @@ async fn turn(
     // 턴마다 덮어쓴다: 터미널 없는 화면(웹·데스크탑)의 턴은 빈 값이라 지난 xita cli 턴의 터미널이 남지 않는다 (kit.rs 주석)
     guard.approvals.set_client_env(body.terminal);
     let (rx, _) = start_turn_auto(st.clone(), live, guard, body.input, body.images, body.origin, None);
-    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (Ok(e), rx)) });
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    let stream =
+        futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (Ok::<Event, Infallible>(e), rx)) });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
 }
 
 /// 뒤에서 돈 턴의 끝 (보고함 즉시 처리가 보고를 만든다)
@@ -1144,6 +1182,8 @@ fn rekey_handoff(map: &LiveMap, live: &Arc<Live>, name: &str, v: &Value) {
         && let Some(to) = v["to"].as_str()
     {
         map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(to.to_string(), live.clone());
+        // 대기열 파일도 새 세션 폴더로 옮긴다 (`queue::rekey`)
+        queue::rekey(live, to);
         // 이후 기록은 새 세션 폴더에 쌓인다 — 턴 도중 열기·보기가 그 로그를 읽게 (`view_now`)
         if let Some((_, dir)) = live.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
             && let Some(next) = dir.parent().map(|p| p.join(to))
@@ -1205,6 +1245,7 @@ pub(crate) fn start_turn(
     take_snapshot(&live, &guard);
     let cancel = Cancel::default();
     *live.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.clone());
+    queue::persist(&live);
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
     *live.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((tx.clone(), origin.clone()));
     /* 턴 시작 이벤트에 서버 시작 시각 t(epoch ms) (변경, 2026-11-16)
@@ -1270,10 +1311,15 @@ pub(crate) fn start_turn(
         if let Some(f) = on_end {
             f();
         }
+        // 대기열: 정상 종료면 멈춤 없이 그대로, 취소·오류면 멈추고 알린다 (`queue` 모듈 주석)
+        queue::on_turn_end(&live, end.ok);
         // 지켜보는 화면에는 턴 잠금을 푼 뒤에 끝을 알린다 (받자마자 다음 턴을 보내도 409 가 나지 않게)
         drop(guard);
         v["origin"] = json!(origin);
         let _ = live.watch.send((name.into(), v.to_string()));
+        if end.ok {
+            tokio::spawn(queue::drain(st, live));
+        }
         end
     });
     (rx, handle)
@@ -1294,6 +1340,7 @@ pub(crate) fn start_turn_worker(
     take_snapshot(&live, &guard);
     let cancel = Cancel::default();
     *live.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.clone());
+    queue::persist(&live);
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
     *live.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((tx.clone(), origin.clone()));
     let t_ms =
@@ -1372,9 +1419,13 @@ pub(crate) fn start_turn_worker(
         if let Some(f) = on_end {
             f();
         }
+        queue::on_turn_end(&open, end.ok);
         drop(guard);
         v["origin"] = json!(origin);
         let _ = open.watch.send((name, v.to_string()));
+        if end.ok {
+            tokio::spawn(queue::drain(map_st, open));
+        }
         end
     });
     (rx, handle)
@@ -1426,6 +1477,16 @@ fn spawn_recovery(st: Shared) {
         for e in worker::live_registrations(&st.home) {
             let _ = st.live(Some(&e.sid), &Choice::default(), true);
         }
+        // 세션 폴더에 대기열이 남은 세션도 연다 — 열면(`AppState::open`) 멈춰 있지 않은 대기열을 이어서 돈다 (`queue` 모듈 주석)
+        if let Ok(dirs) = std::fs::read_dir(st.home.join("sessions")) {
+            for dir in dirs.flatten() {
+                if dir.path().join("queue.json").is_file()
+                    && let Some(sid) = dir.file_name().to_str()
+                {
+                    let _ = st.live(Some(sid), &Choice::default(), true);
+                }
+            }
+        }
     });
 }
 
@@ -1437,14 +1498,14 @@ fn worker_adopted(map: &LiveMap, pid: u32) -> bool {
 }
 
 /// 이 세션의 생존 워커에 아무 열린 세션도 붙어 있지 않으면 `live` 로 붙는다 (`AppState::open` 이 부른다)
-fn adopt_session_worker(home: &Path, map: &LiveMap, sid: &str, live: &Arc<Live>) {
+fn adopt_session_worker(st: &Shared, sid: &str, live: &Arc<Live>) {
     // 런타임 밖(동기 테스트)에서는 붙을 수 없다 — 붙는 작업은 tail 을 띄운다
-    if tokio::runtime::Handle::try_current().is_err() || !worker::registry_path(home, sid).is_file() {
+    if tokio::runtime::Handle::try_current().is_err() || !worker::registry_path(&st.home, sid).is_file() {
         return;
     }
-    for e in worker::live_registrations(home) {
-        if e.sid == sid && !worker_adopted(map, e.handle.pid) {
-            attach_worker(home.to_path_buf(), map.clone(), sid.to_string(), live.clone(), e);
+    for e in worker::live_registrations(&st.home) {
+        if e.sid == sid && !worker_adopted(&st.live, e.handle.pid) {
+            attach_worker(st.clone(), sid.to_string(), live.clone(), e);
         }
     }
 }
@@ -1459,7 +1520,7 @@ fn adopt_session_worker(home: &Path, map: &LiveMap, sid: &str, live: &Arc<Live>)
  */
 /// 살아 있는 워커의 턴에 붙는다: 턴 잠금·스냅샷·busy·카드 다시 보내기, 이벤트 파일 tail, 끝나면 워커가 남긴 로그 다시 읽기.
 /// 데몬 안 턴이 잠금을 쥐고 있으면 붙지 않는다.
-fn attach_worker(home: PathBuf, map: LiveMap, sid: String, live: Arc<Live>, e: worker::RegistryEntry) {
+fn attach_worker(st: Shared, sid: String, live: Arc<Live>, e: worker::RegistryEntry) {
     let guard = match live.runner.clone().try_lock_owned() {
         Ok(g) => g,
         Err(_) => {
@@ -1479,28 +1540,29 @@ fn attach_worker(home: PathBuf, map: LiveMap, sid: String, live: Arc<Live>, e: w
                 };
                 let pid = e.handle.pid;
                 let already = live.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
-                    || worker_adopted(&map, pid);
-                let running = worker::live_registrations(&home).iter().any(|r| r.handle.pid == pid);
+                    || worker_adopted(&st.live, pid);
+                let running = worker::live_registrations(&st.home).iter().any(|r| r.handle.pid == pid);
                 if already || !running {
                     return;
                 }
-                attach_with(home, map, sid, live, e, g);
+                attach_with(st, sid, live, e, g);
             });
             return;
         }
     };
-    attach_with(home, map, sid, live, e, guard);
+    attach_with(st, sid, live, e, guard);
 }
 
 /// [`attach_worker`] 의 본문: Runner 잠금을 쥔 채로 붙는다
 fn attach_with(
-    home: PathBuf,
-    map: LiveMap,
+    st: Shared,
     sid: String,
     live: Arc<Live>,
     e: worker::RegistryEntry,
     mut guard: tokio::sync::OwnedMutexGuard<Runner>,
 ) {
+    let home = st.home.clone();
+    let map = st.live.clone();
     worker::log(&format!("worker attached: session {sid} pid {}", e.handle.pid));
     {
         {
@@ -1516,6 +1578,7 @@ fn attach_with(
             take_snapshot(&live, &guard);
             let cancel = Cancel::default();
             *live.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.clone());
+            queue::persist(&live);
             /* 복구는 앞부분을 다시 방송하지 않는다 (변경, 2026-12-05)
              * 변경 전 정책: tail 이 이벤트 파일을 처음부터 읽어 지난 이벤트 전부를 지켜보기로 다시 보냈다(중복·lagged).
              *   이미 답한 카드도 도구 결과가 없으면 다시 열렸고, origin 은 null·그림 0 이었다.
@@ -1551,6 +1614,7 @@ fn attach_with(
             let (tx, _rx) = mpsc::unbounded_channel::<Event>();
             let open = live.clone();
             let map_st = map;
+            let st_for_drain = st.clone();
             let handle = e.handle.clone();
             // 워커가 handoff(세션 교체)하면 대상 id를 기억했다가 그 세션에서 다시 읽는다 (start_turn_worker와 같다).
             let handoff_to: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(handoff_seen));
@@ -1589,10 +1653,15 @@ fn attach_with(
                 // handoff 로 두 id 에 적힌 레지스트리도 같이 (같은 워커 pid 전부)
                 worker::clear_registry(&home, &sid);
                 worker::clear_registry_pid(&home, handle.pid);
+                let ok = name == "summary" && v["reason"] == "Completed";
+                queue::on_turn_end(&open, ok);
                 drop(guard);
                 let mut v = v;
                 v["origin"] = json!(origin);
                 let _ = open.watch.send((name, v.to_string()));
+                if ok {
+                    tokio::spawn(queue::drain(st_for_drain.clone(), open.clone()));
+                }
             });
         }
     }
@@ -1611,10 +1680,13 @@ async fn watch_events(
     let rx = l.watch.subscribe();
     let first = l.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let replay = if first.is_some() { l.cards.replay() } else { vec![] };
+    // 처음 붙은 화면에는 늘 대기열 상태를 보낸다 (`queue`) — 비어 있어도 보내야 떠나기 전 카드를 기억한 화면이 비운다
+    let queued = Some(queue::snapshot(&l).to_string());
     let head = futures::stream::iter(
         first
             .map(|d| ("watch/turn".to_string(), d))
             .into_iter()
+            .chain(queued.map(|d| ("queue".to_string(), d)))
             .chain(replay)
             .map(|(name, data)| Ok(Event::default().event(name).data(data))),
     );
@@ -2462,34 +2534,40 @@ mod cards_tests {
         assert_eq!(c.waiting(), (0, None), "질문·승인만 센다");
     }
 
-    /// 첫 요청엔 `ask_user` 를 부르고, 도구 결과가 오면 "got: <결과>" 로 답한다 (OpenAI chat 스트림)
+    /// 첫 요청엔 `ask_user` 를 부르고, 도구 결과가 오면 "got: <결과>" 로 답한다 (OpenAI chat 스트림).
+    /// 질문의 도구 호출 id 는 이 목 모델에서 `q1`·`q2`… 로 하나씩 다르다 — 같은 세션에서 턴이 여러 번 돌아도
+    /// 앞 턴에 답한 질문의 답을 뒤 턴이 그대로 받지 않게 (승인 저장소는 id 로 답을 찾는다).
     async fn mock_llm() -> u16 {
-        let handler = |Json(body): Json<Value>| async move {
-            let result = body["messages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .rev()
-                .find(|m| m["role"] == "tool")
-                .and_then(|m| m["content"].as_str())
-                .map(str::to_string);
-            let chunks = match result {
-                None => {
-                    let args = json!({"questions": [{"question": "어느 쪽으로 할까요?", "options": [{"label": "A"}, {"label": "B"}]}]});
-                    let call = json!({"index": 0, "id": "q1", "type": "function", "function": {"name": "ask_user", "arguments": args.to_string()}});
-                    vec![
-                        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}}]}),
-                        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
-                    ]
-                }
-                Some(r) => vec![
-                    json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": format!("got: {r}")}}]}),
-                    json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
-                ],
-            };
-            let mut out: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
-            out.push_str("data: [DONE]\n\n");
-            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], out)
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = move |Json(body): Json<Value>| {
+            let n = n.clone();
+            async move {
+                // 마지막 메시지가 도구 결과일 때만 답한다 — 앞 턴이 남긴 도구 결과는 새 턴의 요청이 아니다
+                let result = body["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .filter(|m| m["role"] == "tool")
+                    .and_then(|m| m["content"].as_str())
+                    .map(str::to_string);
+                let chunks = match result {
+                    None => {
+                        let id = format!("q{}", n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+                        let args = json!({"questions": [{"question": "어느 쪽으로 할까요?", "options": [{"label": "A"}, {"label": "B"}]}]});
+                        let call = json!({"index": 0, "id": id, "type": "function", "function": {"name": "ask_user", "arguments": args.to_string()}});
+                        vec![
+                            json!({"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}}]}),
+                            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+                        ]
+                    }
+                    Some(r) => vec![
+                        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": format!("got: {r}")}}]}),
+                        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+                    ],
+                };
+                let mut out: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+                out.push_str("data: [DONE]\n\n");
+                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], out)
+            }
         };
         let app = Router::new().route("/v1/chat/completions", post(handler));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2608,7 +2686,8 @@ mod cards_tests {
         let mut w = c.get(format!("{base}/v1/sessions/{sid}/events")).bearer_auth("tok").send().await.unwrap();
         let mut buf = String::new();
         read_until(&mut w, &mut buf, "event: tool/call").await;
-        let ev = parse(&buf);
+        // 대기열 상태(`queue`)도 머리에 실려 온다 (2026-12-21) — 이 테스트가 보는 것은 턴 머리·다시 보낸 카드뿐이라 뺀다
+        let ev: Vec<(String, Value)> = parse(&buf).into_iter().filter(|e| e.0 != "queue").collect();
         assert_eq!(ev.first().map(|e| e.0.as_str()), Some("watch/turn"), "{buf}");
         let t = ev[0].1["t"].as_u64().expect("watch/turn carries the server start time (epoch ms)");
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -2661,6 +2740,411 @@ mod cards_tests {
         assert!(live().cards.replay().is_empty(), "턴이 끝나면 다시 보낼 카드가 없다");
         let a: Value = answer(json!({"id": "q1", "dismiss": true})).await.unwrap().json().await.unwrap();
         assert_eq!(a["answered"], false, "끝난 질문");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 조건이 참될 때까지 최대 5초 기다린다
+    async fn wait_for(mut f: impl FnMut() -> bool) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while !f() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+    }
+
+    /// `needle` 턴이 앞 턴의 질문(`prev`)과 다른 질문을 기다리기 시작하면 그 id 를 돌려준다 (최대 10초, 못 기다리면 빈 문자열).
+    /// 대기 목록은 잠깐 비었다가 다시 차릴 수 있어 조건이 맞을 때까지 폴링한다
+    async fn next_question(live: impl Fn() -> Arc<Live>, prev: &str, needle: &str) -> String {
+        let mut id = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let l = live();
+                let running = l.current.lock().unwrap().as_deref().is_some_and(|c| c.contains(needle));
+                if running && let Some(q) = l.approvals.questions.waiting().into_iter().find(|q| q != prev) {
+                    id = q;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        id
+    }
+
+    /* 대기열은 데몬이 가진다 (새, 2026-12-21)
+     * 변경 전 정책: 도는 턴이 있으면 새 턴은 409 였고 대기열은 웹 페이지 메모리에만 있었다.
+     * 변경 후 정책: 도는 턴이 있을 때 보낸 말은 202 로 대기열에 들어가고, 턴이 정상 종료하면 데몬이 순서대로 띄운다.
+     * 변경 이유: 페이지가 숨어도 작업이 끝나면 다음 메시지가 자동으로 실행되게 (소유자 2026-12-21).
+     * 영향 범위: 테스트만. */
+    /// 정상 종료 뒤: 보낸 화면이 없어도(요청은 202 만 받고 끝) 데몬이 대기열의 다음 턴을 차례로 돌린다
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_turns_are_run_by_the_daemon_after_a_normal_end() {
+        let root = std::env::temp_dir().join(format!("xita-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let port = mock_llm().await;
+        let cfg = format!(
+            "default_provider = \"mock\"\n\n[[providers]]\nid = \"mock\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodels = [\"m\"]\ntimeout_secs = 10\n\n[retry]\nattempts = 1\nbase_ms = 1\nmax_ms = 1\n\n[turn]\nworker = false\n"
+        );
+        std::fs::write(root.join("home/config.toml"), cfg).unwrap();
+        let st = Arc::new(AppState {
+            home: root.join("home"),
+            token: "tok".into(),
+            ws: Workspace::open(&root),
+            live: Default::default(),
+            portfolio: Default::default(),
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let app = router(st.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+        let c = reqwest::Client::new();
+        let v: Value =
+            c.post(format!("{base}/v1/sessions")).bearer_auth("tok").send().await.unwrap().json().await.unwrap();
+        let sid = v["id"].as_str().unwrap().to_string();
+        let live = || st.live.lock().unwrap().get(&sid).cloned().unwrap();
+        let session = || {
+            let (c, url) = (c.clone(), format!("{base}/v1/sessions/{sid}"));
+            async move { c.get(url).bearer_auth("tok").send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let answer = |body: Value| {
+            let (c, url) = (c.clone(), format!("{base}/v1/sessions/{sid}/answer"));
+            async move { c.post(url).bearer_auth("tok").json(&body).send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let turn = tokio::spawn({
+            let (c, url) = (c.clone(), format!("{base}/v1/sessions/{sid}/turn"));
+            async move {
+                c.post(url)
+                    .bearer_auth("tok")
+                    .json(&json!({"input": "첫째", "origin": "screen-a"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
+        });
+        wait_for(|| live().approvals.questions.waiting() == ["q1"]).await;
+
+        // 도는 턴에 보낸 말은 409 가 아니라 대기열(202) — SSE 응답이 아니라 JSON 이다
+        for (i, text) in ["둘째", "셋째"].iter().enumerate() {
+            let resp = c
+                .post(format!("{base}/v1/sessions/{sid}/turn"))
+                .bearer_auth("tok")
+                .json(&json!({"input": text, "origin": "screen-a"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::ACCEPTED, "도는 턴이 있으면 대기열에 넣는다");
+            let q: Value = resp.json().await.unwrap();
+            assert_eq!((q["queued"].as_bool(), q["position"].as_u64()), (Some(true), Some(i as u64 + 1)), "{q}");
+        }
+        let s = session().await;
+        assert_eq!(s["busy"], true, "{s}");
+        assert_eq!(s["queue"].as_array().unwrap().len(), 2, "조회에 대기열이 보인다");
+
+        // 첫 턴이 질문에 답해 정상 종료하면 — 보낸 화면이 없어도 — 데몬이 '둘째' 를 띄운다
+        assert_eq!(answer(json!({"id": "q1", "answers": [{"selected": ["B"]}]})).await["answered"], true);
+        let first = tokio::time::timeout(Duration::from_secs(10), turn).await.expect("first turn ends").unwrap();
+        assert!(first.contains("event: summary"), "{first}");
+        wait_for(|| live().current.lock().unwrap().as_deref().is_some_and(|c| c.contains("둘째"))).await;
+        let s = session().await;
+        assert_eq!(s["queue"].as_array().unwrap().len(), 1, "'둘째' 가 대기열에서 빠져 돈다: {s}");
+        assert_eq!(s["queue"][0]["input"], "셋째");
+
+        // 그 턴이 끝나면 '셋째' 까지 이어 간다
+        let q2 = next_question(&live, "q1", "둘째").await;
+        assert!(!q2.is_empty(), "둘째 턴이 자기 질문을 기다린다: {}", session().await);
+        answer(json!({"id": q2, "answers": [{"selected": ["B"]}]})).await;
+        let q3 = next_question(&live, &q2, "셋째").await;
+        assert!(!q3.is_empty(), "셋째 턴이 이어서 돈다: {}", session().await);
+        let s = session().await;
+        assert!(s["queue"].as_array().unwrap().is_empty() && s["held"] == false, "대기열이 비었다: {s}");
+        answer(json!({"id": q3, "answers": [{"selected": ["B"]}]})).await;
+        wait_for(|| live().cancel.lock().unwrap().is_none() && live().current.lock().unwrap().is_none()).await;
+        // 대기열 턴도 세션 기록에 남는다
+        let s = session().await;
+        let said: Vec<&str> = s["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["role"] == "user")
+            .filter_map(|i| i["text"].as_str())
+            .collect();
+        assert_eq!(said, ["첫째", "둘째", "셋째"], "순서대로 기록에 남는다: {said:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 취소로 끝나면: 남은 대기열은 멈추고(held) 보내지 않는다 — `continue` 로 풀고 `remove` 로 뺄 수 있다
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_turn_holds_the_queue_until_continued() {
+        let root = std::env::temp_dir().join(format!("xita-queue-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let port = mock_llm().await;
+        let cfg = format!(
+            "default_provider = \"mock\"\n\n[[providers]]\nid = \"mock\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodels = [\"m\"]\ntimeout_secs = 10\n\n[retry]\nattempts = 1\nbase_ms = 1\nmax_ms = 1\n\n[turn]\nworker = false\n"
+        );
+        std::fs::write(root.join("home/config.toml"), cfg).unwrap();
+        let st = Arc::new(AppState {
+            home: root.join("home"),
+            token: "tok".into(),
+            ws: Workspace::open(&root),
+            live: Default::default(),
+            portfolio: Default::default(),
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let app = router(st.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+        let c = reqwest::Client::new();
+        let v: Value =
+            c.post(format!("{base}/v1/sessions")).bearer_auth("tok").send().await.unwrap().json().await.unwrap();
+        let sid = v["id"].as_str().unwrap().to_string();
+        let live = || st.live.lock().unwrap().get(&sid).cloned().unwrap();
+        let session = || {
+            let (c, url) = (c.clone(), format!("{base}/v1/sessions/{sid}"));
+            async move { c.get(url).bearer_auth("tok").send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let queue = |body: Value| {
+            let (c, url) = (c.clone(), format!("{base}/v1/sessions/{sid}/queue"));
+            async move { c.post(url).bearer_auth("tok").json(&body).send().await.unwrap() }
+        };
+        let turn = tokio::spawn({
+            let (c, url) = (c.clone(), format!("{base}/v1/sessions/{sid}/turn"));
+            async move {
+                c.post(url)
+                    .bearer_auth("tok")
+                    .json(&json!({"input": "첫째", "origin": "screen-a"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
+        });
+        wait_for(|| live().approvals.questions.waiting() == ["q1"]).await;
+        for text in ["둘째", "셋째"] {
+            let resp = c
+                .post(format!("{base}/v1/sessions/{sid}/turn"))
+                .bearer_auth("tok")
+                .json(&json!({"input": text}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        }
+        // 멈추면 대기열은 보내지 않고 멈춘다
+        let k: Value = c
+            .post(format!("{base}/v1/sessions/{sid}/cancel"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(k["cancelled"], true);
+        let body = tokio::time::timeout(Duration::from_secs(10), turn).await.expect("turn ends").unwrap();
+        assert!(body.contains("event: summary") && body.contains("Cancelled"), "{body}");
+        let s = session().await;
+        assert_eq!(
+            (s["busy"].as_bool(), s["held"].as_bool(), s["queue"].as_array().map(|q| q.len())),
+            (Some(false), Some(true), Some(2)),
+            "멈추고 알린다: {s}"
+        );
+        wait_for(|| live().current.lock().unwrap().is_none()).await;
+        assert!(live().approvals.questions.waiting().is_empty(), "멈춘 동안 다음 말을 보내지 않는다");
+
+        // 없는 id 로 빼기는 거절, 한 개를 빼면 남은 것만, 계속하면 풀려 다음 턴이 돈다
+        let bad = queue(json!({"action": "remove", "id": 99})).await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let first_id = session().await["queue"][0]["id"].as_u64().unwrap();
+        let r: Value = queue(json!({"action": "remove", "id": first_id})).await.json().await.unwrap();
+        assert_eq!((r["queue"].as_array().unwrap().len(), r["held"].as_bool()), (1, Some(true)), "{r}");
+        let go: Value = queue(json!({"action": "continue"})).await.json().await.unwrap();
+        assert_eq!(go["held"], false);
+        wait_for(|| {
+            live().current.lock().unwrap().as_deref().is_some_and(|c| c.contains("셋째"))
+                && live().approvals.questions.waiting().len() == 1
+        })
+        .await;
+        assert!(session().await["queue"].as_array().unwrap().is_empty(), "'셋째' 가 돌고 대기열이 비었다");
+        // 비우면 돌지 않는 채 끝난다
+        let k: Value = c
+            .post(format!("{base}/v1/sessions/{sid}/cancel"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(k["cancelled"], true);
+        wait_for(|| live().current.lock().unwrap().is_none()).await;
+        let clear: Value = queue(json!({"action": "clear"})).await.json().await.unwrap();
+        assert_eq!((clear["queue"].as_array().unwrap().len(), clear["held"].as_bool()), (0, Some(false)), "{clear}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 라우터를 임의 포트에 띄우고 주소를 돌려준다 (같은 홈을 쓰는 새 데몬 상태를 만들 때마다 부른다)
+    async fn serve(st: Shared) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let app = router(st.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+        base
+    }
+
+    fn queue_home(root: &Path, port: u16) {
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let cfg = format!(
+            "default_provider = \"mock\"\n\n[[providers]]\nid = \"mock\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodels = [\"m\"]\ntimeout_secs = 10\n\n[retry]\nattempts = 1\nbase_ms = 1\nmax_ms = 1\n\n[turn]\nworker = false\n"
+        );
+        std::fs::write(root.join("home/config.toml"), cfg).unwrap();
+    }
+
+    /* 대기열은 세션 폴더에 남는다 (보강, 2026-12-21)
+     * 변경 전 정책: 대기열은 데몬 메모리에만 있어 데몬이 재시작하면 사라졌다.
+     * 변경 후 정책: 세션 폴더 `queue.json` 에 남아 새 데몬이 열면 되살아난다. 쉬던 세션에 남은 것은 바로 이어서 돌고,
+     *   도는 중이던 데몬 안 턴과 함께 끊긴 것은 멈춘 상태로 돌아온다('계속' 필요). 넣을 때 함께 온 추론 선택은 그 턴에 적용된다.
+     * 변경 이유: 업데이트로 데몬이 재시작해도 보내 둔 말이 사라지지 않게 (소유자 2026-12-21).
+     * 영향 범위: 테스트만. */
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queue_survives_a_daemon_restart_and_the_queued_choice_is_applied() {
+        let root = std::env::temp_dir().join(format!("xita-queue-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let port = mock_llm().await;
+        queue_home(&root, port);
+        let mk = || {
+            Arc::new(AppState {
+                home: root.join("home"),
+                token: "tok".into(),
+                ws: Workspace::open(&root),
+                live: Default::default(),
+                portfolio: Default::default(),
+            })
+        };
+        let a = mk();
+        let base_a = serve(a.clone()).await;
+        let c = reqwest::Client::new();
+        let v: Value =
+            c.post(format!("{base_a}/v1/sessions")).bearer_auth("tok").send().await.unwrap().json().await.unwrap();
+        let sid = v["id"].as_str().unwrap().to_string();
+        let turn = tokio::spawn({
+            let (c, url) = (c.clone(), format!("{base_a}/v1/sessions/{sid}/turn"));
+            async move {
+                c.post(url)
+                    .bearer_auth("tok")
+                    .json(&json!({"input": "첫째"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
+        });
+        let live_a = || a.live.lock().unwrap().get(&sid).cloned().unwrap();
+        wait_for(|| live_a().approvals.questions.waiting().len() == 1).await;
+
+        // 도는 턴에 추론 선택을 실어 보낸다 — 202 로 대기열에 들어가고 세션 폴더에 파일이 생긴다
+        let resp = c
+            .post(format!("{base_a}/v1/sessions/{sid}/turn"))
+            .bearer_auth("tok")
+            .json(&json!({"input": "둘째", "effort": "low"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let file = root.join("home/sessions").join(&sid).join("queue.json");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("둘째") && saved.contains("\"low\"") && saved.contains("\"running\": true"), "{saved}");
+
+        // 데몬 재시작: 같은 홈의 새 데몬 상태가 그 세션을 연다. (실제로는 옛 데몬이 사라져 도는 중이던 데몬 안 턴이 세션 잠금과 함께
+        //   풀린다 — 같은 프로세스에서는 옛 턴이 잠금을 쥐고 있어 새 데몬의 턴이 못 나가므로, 여기서는 취소로 그 자리를 만든다.
+        //   취소로 끝난 턴 뒤의 대기열은 멈춘 상태로 저장되고, '재시작으로 끊긴 턴' 의 멈춤 되살리기는 queue::tests 가 따로 확인한다)
+        let k: Value = c
+            .post(format!("{base_a}/v1/sessions/{sid}/cancel"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(k["cancelled"], true);
+        let _ = tokio::time::timeout(Duration::from_secs(10), turn).await.expect("old turn ends").unwrap();
+        let b = mk();
+        let base_b = serve(b.clone()).await;
+        b.live(Some(&sid), &Choice::default(), true).unwrap();
+        let live_b = || b.live.lock().unwrap().get(&sid).cloned().unwrap();
+        assert!(live_b().cancel.lock().unwrap().is_none(), "새 데몬에는 도는 턴이 없다");
+        let s: Value =
+            c.get(format!("{base_b}/v1/sessions/{sid}")).bearer_auth("tok").send().await.unwrap().json().await.unwrap();
+        assert_eq!(
+            (s["busy"].as_bool(), s["held"].as_bool(), s["queue"].as_array().map(|q| q.len())),
+            (Some(false), Some(true), Some(1)),
+            "{s}"
+        );
+
+        // '계속' — 데몬이 '둘째' 를 돌리고 그 턴은 넣을 때 온 추론(low)으로 돈다
+        let go: Value = c
+            .post(format!("{base_b}/v1/sessions/{sid}/queue"))
+            .bearer_auth("tok")
+            .json(&json!({"action": "continue"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(go["held"], false, "{go}");
+        let q = next_question(&live_b, "q1", "둘째").await;
+        assert!(!q.is_empty(), "둘째 턴이 자기 질문을 기다린다: {}", {
+            c.get(format!("{base_b}/v1/sessions/{sid}")).bearer_auth("tok").send().await.unwrap().text().await.unwrap()
+        });
+        c.post(format!("{base_b}/v1/sessions/{sid}/answer"))
+            .bearer_auth("tok")
+            .json(&json!({"id": q, "answers": [{"selected": ["B"]}]}))
+            .send()
+            .await
+            .unwrap();
+        wait_for(|| live_b().cancel.lock().unwrap().is_none() && live_b().current.lock().unwrap().is_none()).await;
+        let s: Value =
+            c.get(format!("{base_b}/v1/sessions/{sid}")).bearer_auth("tok").send().await.unwrap().json().await.unwrap();
+        assert_eq!(s["effort"], "low", "넣을 때 보낸 추론이 그 턴에 적용된다: {s}");
+        assert!(s["queue"].as_array().unwrap().is_empty() && s["held"] == false, "{s}");
+        assert!(!file.exists(), "비면 파일을 지운다");
+        let said: Vec<&str> = s["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["role"] == "user")
+            .filter_map(|i| i["text"].as_str())
+            .collect();
+        assert_eq!(said, ["첫째", "둘째"], "{said:?}");
+
+        // 쉬던 세션에 남은 대기열은 멈추지 않고 바로 이어서 돈다
+        let v: Value =
+            c.post(format!("{base_b}/v1/sessions")).bearer_auth("tok").send().await.unwrap().json().await.unwrap();
+        let sid2 = v["id"].as_str().unwrap().to_string();
+        let file2 = root.join("home/sessions").join(&sid2).join("queue.json");
+        std::fs::write(&file2, r#"{"queue":[{"id":1,"input":"혼자 도는 말","images":[]}],"seq":1}"#).unwrap();
+        let d = mk();
+        d.live(Some(&sid2), &Choice::default(), true).unwrap();
+        let live_d = || d.live.lock().unwrap().get(&sid2).cloned().unwrap();
+        let q = next_question(&live_d, "", "혼자 도는 말").await;
+        assert!(!q.is_empty(), "파일에서 되살아난 대기열이 요청 없이 돈다");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3061,13 +3545,13 @@ mod remote_cwd_tests {
         p.set("name", "MyApp");
         p.set("repo_path", repo.display().to_string());
         ws.upsert("product", "myapp", p).unwrap();
-        let st = AppState {
+        let st = Arc::new(AppState {
             home: root.join("home"),
             token: "tok".into(),
             ws,
             live: Default::default(),
             portfolio: Default::default(),
-        };
+        });
         let cwd_of =
             |id: &str| PathBuf::from(std::fs::read_to_string(root.join("home/sessions").join(id).join("cwd")).unwrap());
 

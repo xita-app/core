@@ -79,6 +79,8 @@ pub struct Remote {
     attended: AtomicBool,
     /// 지난 턴 도중 스트림이 끊겨 다시 붙었다 — 화면이 놓친 출력이 있을 수 있어 대화를 다시 읽어야 한다
     resynced: AtomicBool,
+    /// 방금 보낸 턴이 데몬 대기열에 들어갔다(202) — 화면이 그 사용자 줄을 이미 그렸으므로 데몬이 그 턴을 시작할 때 다시 그리지 않게 한다
+    queued: AtomicBool,
 }
 
 impl Backend {
@@ -139,6 +141,15 @@ impl Backend {
     pub fn take_resync(&self) -> bool {
         match self {
             Self::Remote(r) => r.resynced.swap(false, Ordering::SeqCst),
+            _ => false,
+        }
+    }
+
+    /// 방금 보낸 턴이 데몬 대기열에 들어갔다(202) (한 번 읽으면 지운다). 화면은 이때 마지막 사용자 줄을 '이미 그린 말'로
+    /// 기억해 뒀다가 데몬이 그 턴을 시작할 때 다시 그리지 않는다 (2026-12-21)
+    pub fn take_queued(&self) -> bool {
+        match self {
+            Self::Remote(r) => r.queued.swap(false, Ordering::SeqCst),
             _ => false,
         }
     }
@@ -408,6 +419,7 @@ impl Remote {
             session: StdMutex::new(String::new()),
             attended: AtomicBool::new(false),
             resynced: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
         };
         match r.post("/v1/sessions", &body).await {
             Ok(v) => {
@@ -480,6 +492,21 @@ impl Remote {
             .await?;
         if !res.status().is_success() {
             return Err(Self::json(res).await.err().unwrap_or_else(|| "turn failed".into()));
+        }
+        /* 데몬 대기열 (202) (새, 2026-12-21)
+         * 변경 전 정책: 다른 화면의 턴이 도는 중이면 409 만 왔다.
+         * 변경 후 정책: 데몬이 이 말을 대기열에 넣고 `202 {queued, position}` 으로 답한다 — 스트림이 아니다. 안내 한 줄로 이 턴을 끝낸다.
+         *   앞 턴이 끝나면 데몬이 순서대로 돌리고, 쉬는 동안 지켜보기(`watch_turns`)가 그 턴을 받아 그린다.
+         * 변경 이유: 화면이 숨어도 대기열이 실행되게 (소유자 2026-12-21).
+         * 영향 범위: xita cli 가 데몬 세션에 턴을 보낼 때 다른 턴이 도는 경우만. */
+        if res.status() == reqwest::StatusCode::ACCEPTED {
+            self.queued.store(true, Ordering::SeqCst);
+            return Err(xita_harness::i18n::t(
+                "다른 턴이 진행 중이라 데몬 대기열에 넣었습니다 · 앞 턴이 끝나면 이어서 돕니다",
+                "queued on xitad behind the running turn · it runs when that turn ends",
+            )
+            .to_string()
+            .into());
         }
         /*
          * 변경 전 정책: 턴 스트림이 끊기면(데몬 재시작·업데이트) 바로 "xitad 와 연결이 끊겼다" 오류로 턴을 끝냈다.
@@ -738,6 +765,9 @@ impl Remote {
                     match event.as_str() {
                         // keep-alive 주석 줄
                         "message" if data.is_empty() => continue,
+                        // 데몬 대기열 상태(2026-12-21) — 턴 이벤트가 아닌 상태 알림이다. 머리를 기다리는 동안에는 keep-alive 처럼 건너뛴다
+                        //   (워커 붙기가 늦어 watch/turn 이 아직 없을 때 이것이 첫 이벤트로 와서 '다른 턴' 으로 보면 늦게 붙기를 포기한다)
+                        "queue" => continue,
                         "watch/turn" => {
                             let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
                             if v["input"].as_str() != Some(input) {
@@ -941,6 +971,7 @@ mod tests {
             session: StdMutex::new("s1".into()),
             attended: AtomicBool::new(true),
             resynced: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
         }
     }
 

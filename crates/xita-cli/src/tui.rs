@@ -331,6 +331,8 @@ struct App {
     wizard: Option<Wizard>,
     /// 실행 중인 도구 이름 (ToolCall 에 넣고 ToolResult 에 뺀다)
     running: Vec<String>,
+    /// 데몬 대기열에 넣은 내 말(202) — 화면에 이미 그렸다. 데몬이 그 턴을 시작할 때 다시 그리지 않는다 (`take_daemon_queued`)
+    daemon_queued: Vec<String>,
     /// 살아 있는 서브에이전트 하위 줄 (진행 이벤트마다 그 줄을 갱신한다)
     subs: Vec<SubLine>,
     /// 재시도 대기가 끝나는 시각
@@ -430,6 +432,7 @@ impl App {
             prompt: None,
             wizard: None,
             running: vec![],
+            daemon_queued: vec![],
             subs: vec![],
             retry_until: None,
             mark: 0,
@@ -3240,6 +3243,23 @@ fn turn_message_drawn(entries: &[Entry], input: &str, started: Option<u64>) -> b
     }
 }
 
+/* 데몬 대기열에 넣은 내 말은 이미 그렸다 (새, 2026-12-21)
+ * 변경 전 정책: 바쁠 때 보낸 말은 409 로 거절돼 화면에서 빠졌다.
+ * 변경 후 정책: 그 말은 데몬 대기열에 들어가고(202) 화면에는 보낸 때 그대로 그려져 있다. 데몬이 그 턴을 시작하면
+ *   `join_running` 이 사용자 줄을 또 그리지 않게, 이 말을 이미 그린 것으로 두고 턴 시작 시각에 맞춰 카드 시계를 고친다.
+ * 변경 이유: 화면이 숨어도 진행되는 데몬 대기열로 바꾸면서 같은 말이 두 번 보이지 않게 (소유자 2026-12-21).
+ * 영향 범위: xita cli 가 데몬 세션에 바쁠 때 말을 보낸 경우의 사용자 줄 하나. */
+fn take_daemon_queued(app: &mut App, input: &str) -> bool {
+    let Some(i) = app.daemon_queued.iter().position(|q| q == input) else { return false };
+    app.daemon_queued.remove(i);
+    let now = now_ms();
+    if let Some(e) = app.entries.iter_mut().rev().find(|e| e.kind == Kind::User && e.text == input) {
+        e.at = Some(now);
+        e.end = None;
+    }
+    true
+}
+
 /* 이미 도는 턴에 붙기 (새, 2026-12-05)
  * 변경 전 정책: 화면은 자기가 보낸 턴만 그렸다. 데몬 재시작 뒤 다시 연 화면은 도는 턴을 몰라 마지막 저장분에서 멈춘 것처럼 보였다.
  * 변경 후 정책: 쉬는 중이면 그 턴을 보낸 턴처럼 그린다 — 사용자 말(저장된 대화 끝에 없으면), 작업 중 표시, 이어지는 출력·질문 카드.
@@ -3256,7 +3276,8 @@ fn join_running(
     if app.busy.is_some() {
         return;
     }
-    if !turn_message_drawn(&app.entries, &input, started) {
+    // 내가 데몬 대기열에 넣은 말은 보낼 때 이미 그렸다 — 다시 그리지 않는다
+    if !take_daemon_queued(app, &input) && !turn_message_drawn(&app.entries, &input, started) {
         app.push(Kind::User, input.clone());
     }
     app.push(Kind::Notice, tr!("↻ 도는 중인 턴에 붙었습니다", "↻ joined the turn that is running"));
@@ -3550,6 +3571,12 @@ async fn on_ui_msg(app: &mut App, msg: UiMsg, runner: &Arc<Backend>, tx: &mpsc::
             }
             app.busy = None;
             app.running.clear();
+            // 데몬 대기열에 넣은 내 말(202)은 이미 화면에 있다 — 데몬이 그 턴을 시작할 때 다시 그리지 않게 기억한다 (2026-12-21)
+            if runner.take_queued()
+                && let Some(text) = app.entries.iter().rev().find(|e| e.kind == Kind::User).map(|e| e.text.clone())
+            {
+                app.daemon_queued.push(text);
+            }
             app.subs.clear();
             app.approvals.clear();
             app.approval_pick = 1;
@@ -5616,6 +5643,22 @@ mod tests {
         // 쉬는 중 다른 화면이 같은 말로 새 턴을 시작 — 기록에는 아직 없다
         assert!(!turn_message_drawn(&log, "계속", Some(400)), "지난 턴의 같은 말은 이 턴 것이 아니다");
         assert!(!turn_message_drawn(&log, "다른 말", None));
+    }
+
+    /* 데몬 대기열에 넣은 내 말은 턴이 시작돼도 두 번 그려지지 않는다 (2026-12-21) */
+    #[test]
+    fn a_message_queued_on_the_daemon_is_not_drawn_twice() {
+        let mut app = App::new(std::env::temp_dir());
+        app.push(Kind::User, "둘째");
+        app.push(Kind::Notice, "다른 턴이 진행 중이라 데몬 대기열에 넣었습니다");
+        assert!(!take_daemon_queued(&mut app, "둘째"), "기억하지 못한 말은 그린 것으로 보지 않는다");
+        app.daemon_queued.push("둘째".into());
+        let before = now_ms();
+        assert!(take_daemon_queued(&mut app, "둘째"), "대기열에 넣은 말은 이미 그려진 것");
+        let user = app.entries.iter().filter(|e| e.kind == Kind::User && e.text == "둘째").collect::<Vec<_>>();
+        assert_eq!(user.len(), 1, "사용자 줄은 하나다");
+        assert!(user[0].at.is_some_and(|at| at >= before), "카드 시계는 턴이 시작된 때로 맞춰진다");
+        assert!(!take_daemon_queued(&mut app, "둘째"), "한 번 쓰면 지운다");
     }
 
     fn kids(items: &[(&str, Kind, Option<&str>)]) -> Vec<Entry> {

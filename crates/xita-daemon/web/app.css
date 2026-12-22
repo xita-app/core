@@ -855,6 +855,8 @@ textarea[data-plan-input] { width: 100%; box-sizing: border-box; display: block;
 .ws-queue[hidden], .ws-attach[hidden], .ws-owner[hidden] { display: none; }
 .ws-q { display: flex; align-items: center; gap: 6px; padding: 4px 4px 4px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); box-shadow: 0 1px 2px rgba(0, 0, 0, .04); }
 .ws-q-text { flex: 1; min-width: 0; }
+/* 멈춘 대기열 안내 (2026-12-21) — 앞 턴이 취소·오류로 끝나 데몬이 멈춰 둔 상태: 주황 테두리와 계속·비우기 단추 */
+.ws-q-held { border-color: color-mix(in srgb, var(--orange) 45%, transparent); }
 /* 채팅 안 승인 카드 */
 .ws-owner { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 0; }
 .ws-owner-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--orange) 12%, var(--surface)); border: 1px solid color-mix(in srgb, var(--orange) 30%, transparent); }

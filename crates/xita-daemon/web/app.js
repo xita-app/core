@@ -596,6 +596,31 @@ function route() {
   return location.hash || '#/home'
 }
 
+/* 화면을 읽는 동안의 표시 (변경)
+ * 변경 전 정책: 읽는 화면(revenue·board·plan·desk·search·activity·usage·docs·settings)은 `main` 안을 '불러오는 중…' 글자로
+ *   통째로 바꿨다. 그래서 활동 탭·제품 필터를 바꿀 때마다 먼저 보던 목록이 사라졌다 돌아와 화면이 튀었고 표 위치도 매번 달라졌다.
+ * 변경 후 정책: 먼저 보던 화면은 그대로 두고 내용 영역 위에 스피너를 얹는다(`main.busy`, 사이드바는 계속 누를 수 있다).
+ *   0.15초 안에 끝나면 스피너를 보이지 않는다 — 빠른 전환에서 깜빡이지 않게.
+ * 변경 이유: 읽는 동안 페이지를 비우지 않게 (소유자 2026-12-21).
+ * 영향 범위: 라우팅 `render()` 의 읽는 화면. 채팅 화면(`main.full`)과 첫 열 때 `index.html` 자리 표시는 그대로다. */
+let pageDone = null
+function pageLoading(main) {
+  pageDone?.() // 먼저 화면을 읽던 것이 남긴 스피너는 거둔다
+  const timer = setTimeout(() => {
+    main.classList.add('busy')
+    main.setAttribute('aria-busy', 'true')
+  }, 150)
+  const done = () => {
+    clearTimeout(timer)
+    if (pageDone !== done) return // 이후 화면이 맡았다 — 스피너는 거기서 거둔다
+    pageDone = null
+    main.classList.remove('busy')
+    main.removeAttribute('aria-busy')
+  }
+  pageDone = done
+  return done
+}
+
 /* 화면 고르기 (변경)
  * 변경 전 정책: `#/advice` 는 제안 화면, 채팅은 `#/p/{제품}/chat` 하나로 그 폴더의 최근 대화를 열었다.
  * 변경 후 정책: `#/advice` 는 `#/desk`(보고함)로 바꿔 연다. `#/desk/{탭}` 은 보고함(열 때마다 다시 읽고, 처리 중이 있으면 5초마다).
@@ -605,9 +630,11 @@ function route() {
 async function render() {
   if (/^#\/advice(\/|$)/.test(route())) history.replaceState(null, '', '#/desk')
   const r = route()
+  releaseFileURLs() // 앞 화면의 에셋 미리보기 주소를 푼다
   document.body.classList.remove('nav-open')
   closeMenu()
   closeModal()
+  pageDone?.() // 읽던 중 채팅 등 다른 화면으로 가면 스피너를 거둔다
   renderNav(r)
   const main = $('#main')
   const parts = r.slice(2).split('/').map(decodeURIComponent)
@@ -626,31 +653,33 @@ async function render() {
     return
   }
   main.classList.remove('full')
+  const done = pageLoading(main)
   try {
     switch (parts[0]) {
       case 'p': main.innerHTML = await productPage(parts[1], parts[2] || (wsMode.get(parts[1]) === 'building' ? 'building' : 'overview')); break
-      case 'revenue': main.innerHTML = '<div class="loading">불러오는 중…</div>'; main.innerHTML = await revenuePage(Number(parts[1]) || 30, parts[2] === 'sales' ? 'sales' : 'ads'); break
+      case 'revenue': main.innerHTML = await revenuePage(Number(parts[1]) || 30, parts[2] === 'sales' ? 'sales' : 'ads'); break
       case 'tasks': main.innerHTML = tasksPage(parts[1] || ''); break
-      case 'board': main.innerHTML = '<div class="loading">불러오는 중…</div>'; await loadRuns(); main.innerHTML = boardPage(parts[1] || ''); scheduleBoardRefresh(); break
-      case 'plan': main.innerHTML = '<div class="loading">불러오는 중…</div>'; main.innerHTML = parts[1] ? await planPage(parts[1]) : await planListPage(); scrollPlan(); break
+      case 'board': await loadRuns(); main.innerHTML = boardPage(parts[1] || ''); scheduleBoardRefresh(); break
+      case 'plan': main.innerHTML = parts[1] ? await planPage(parts[1]) : await planListPage(); scrollPlan(); hydrateAssetThumbs(); break
       case 'desk':
-        if (!state.desk) main.innerHTML = '<div class="loading">불러오는 중…</div>'
         await loadDesk()
         renderNav(r)
         main.innerHTML = deskPage(parts[1])
         scheduleDeskPoll()
         break
       case 'inbox': main.innerHTML = await inboxPage(); break
-      case 'search': main.innerHTML = '<div class="loading">불러오는 중…</div>'; main.innerHTML = await searchPage(parts[1] || ''); break
-      case 'activity': main.innerHTML = '<div class="loading">불러오는 중…</div>'; main.innerHTML = await activityPage(parts[1], parts[2] || ''); break
-      case 'usage': main.innerHTML = '<div class="loading">불러오는 중…</div>'; await loadUsage(); main.innerHTML = usagePage(); scheduleUsagePoll(); break
-      case 'docs': main.innerHTML = '<div class="loading">불러오는 중…</div>'; main.innerHTML = parts[1] ? await docPage(parts[1]) : await docsPage(); break
-      case 'settings': main.innerHTML = '<div class="loading">불러오는 중…</div>'; main.innerHTML = await settingsPage(); { const f = $('form[data-act="prov-add"]'); if (f) syncPresetForm(f) } break
+      case 'search': main.innerHTML = await searchPage(parts[1] || ''); break
+      case 'activity': main.innerHTML = await activityPage(parts[1], parts[2] || ''); break
+      case 'usage': await loadUsage(); main.innerHTML = usagePage(); scheduleUsagePoll(); break
+      case 'docs': main.innerHTML = parts[1] ? await docPage(parts[1]) : await docsPage(); hydrateAssetThumbs(); break
+      case 'settings': main.innerHTML = await settingsPage(); { const f = $('form[data-act="prov-add"]'); if (f) syncPresetForm(f) } break
       default: main.innerHTML = homePage()
     }
   } catch (e) {
     main.innerHTML = `<div class="empty">화면을 그리지 못했습니다.</div>`
     toast(e.message || String(e), 'error')
+  } finally {
+    done()
   }
   window.scrollTo(0, 0)
 }

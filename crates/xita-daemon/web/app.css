@@ -391,7 +391,7 @@ th.num, td.num { text-align: right; }
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; font-size: 13px; }
 .kv dt { color: var(--text-2); }
 .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
-.commit { display: flex; gap: 10px; font-size: 13px; padding: 6px 0; border-top: 1px solid var(--border); }
+.commit { display: flex; align-items: center; gap: 10px; font-size: 13px; padding: 6px 0; border-top: 1px solid var(--border); }
 .commit:first-child { border-top: 0; }
 .commit code { font: 12px ui-monospace, "SF Mono", Menlo, monospace; color: var(--text-3); flex: none; }
 .commit-group + .commit-group { margin-top: 14px; }
@@ -422,6 +422,17 @@ th.num, td.num { text-align: right; }
 .gate code { background: var(--surface-2); padding: 2px 6px; border-radius: 5px; }
 .loading { color: var(--text-3); padding: 40px 0; }
 
+/* 화면을 읽는 동안 내용 영역 위에 얹는 스피너 (변경)
+ * 변경 전 정책: 읽는 화면은 내용을 '불러오는 중…' 글자로 통째로 바꿨다.
+ * 변경 후 정책: 먼저 보던 내용은 그대로 두고(`main.busy`) 반투명한 막(`::before`)과 가운데 스피너(`::after`)를 얹는다.
+ *   막이 내용을 가려 먼저 화면의 버튼을 누르지 못하게 하고, 사이드바·메뉴 버튼·모달·토스트는 그 위에 있다.
+ * 변경 이유: 탭·필터를 바꿀 때마다 페이지가 사라졌다 돌아와 튀었다 — 읽는 동안 페이지를 비우지 않게 (소유자 2026-12-21).
+ * 영향 범위: 읽는 화면을 여는 동안의 `main` 뿐. 채팅 화면(`main.full`)에는 붙지 않는다. */
+main.busy { position: relative; cursor: progress; }
+main.busy::before { content: ""; position: absolute; inset: 0; z-index: 20; background: color-mix(in srgb, var(--bg) 72%, transparent); }
+main.busy::after { content: ""; position: fixed; top: calc(50% - 18px); left: 248px; right: 0; margin: 0 auto; z-index: 21; width: 36px; height: 36px; border: 3px solid var(--border-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { main.busy::after { animation-duration: 2s; } }
+
 /* ---- 반응형 ---- */
 @media (max-width: 1100px) {
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -434,6 +445,7 @@ th.num, td.num { text-align: right; }
   /* 사이드바가 열리면 뒤를 덮는 막 — 누르면 닫힌다 */
   body.nav-open::after { content: ''; position: fixed; inset: 0; z-index: 35; background: rgba(0,0,0,.25); }
   main { padding: 64px 16px 48px; }
+  main.busy::after { left: 0; }
   .btn.menu-btn { display: inline-flex; position: fixed; top: 12px; left: 12px; z-index: 30; }
   .grid-2, .grid-3, .board, .form-grid { grid-template-columns: 1fr; }
   h1 { font-size: 22px; }

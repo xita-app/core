@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::dates;
 
-pub const KINDS: &[&str] = &["revenue", "feature", "error", "release", "work"];
+pub const KINDS: &[&str] = &["revenue", "marketing", "store", "pricing", "feature", "error", "release", "work"];
 const IMPACTS: &[&str] = &["high", "medium", "low"];
 
 /// 할 일·마일스톤 한 줄 (규칙 입력)
@@ -32,6 +32,11 @@ pub struct WorkRow {
 
 /// xita cli 가 시작한 할 일이 이 날수를 넘게 그대로면 멈춘 것으로 본다 (14일 넘으면 `stale` 이 맡는다)
 const AGENT_STALL_DAYS: i64 = 3;
+/// 28일 스토어 방문이 이보다 적으면 사용자가 들어오지 않는 것으로 본다
+const NO_TRAFFIC: u64 = 20;
+/// 전환율을 말할 수 있는 최소 방문자와, 낮다고 보는 기준
+const CONVERSION_MIN_VISITORS: u64 = 50;
+const LOW_CONVERSION: f64 = 0.15;
 /// 이슈가 닫혔을 때 알릴 할 일 상태 (검토·출시 단계는 이슈가 먼저 닫히는 게 자연스러워 뺀다)
 pub const ISSUE_OPEN_WORK: &[&str] = &["IDEA", "PLAN", "BUILD", "PAUSED"];
 
@@ -75,6 +80,8 @@ pub fn rule_signals(products: &[Value], changes: &[WorkRow], milestones: &[WorkR
         let un = &p["unreleased"];
         if let (Some(ahead), Some(prod)) = (un["builds_ahead"].as_i64(), p["store"]["tracks"]["production"].as_u64())
             && ahead > 0
+            // 사용자에게 닿는 변경이 없으면(문서·빌드 설정만) 배포하라고 하지 않는다. 모르면(null) 전처럼 알린다
+            && un["user_facing"].as_u64() != Some(0)
         {
             let local = p["local"]["version_code"].as_u64().unwrap_or(prod + ahead as u64);
             out.push(signal(
@@ -98,7 +105,51 @@ pub fn rule_signals(products: &[Value], changes: &[WorkRow], milestones: &[WorkR
                 format!("{} → {}. 광고 노출·크래시·순위 변화를 확인하세요.", usd(prev), usd(d7)),
             ));
         }
-        if live && android && p["test_ads"] != true && r["impressions14"].as_u64() == Some(0) {
+        /* 판매·유입 신호 (새, 2026-12-22)
+         * 변경 전 정책: 수익 신호는 광고 수익 감소와 노출 0 뿐이었다. 판매가 끊기거나 스토어 방문이 없어도 알 수 없었고,
+         *   사용자가 없는 앱에도 광고 상태를 점검하라고 했다.
+         * 변경 후 정책: 주문이 끊김(orders-drop) · 스토어 방문이 거의 없음(no-traffic) · 방문은 있는데 설치가 적음(low-conv)을 더한다.
+         *   방문이 거의 없다고 확인된 앱은 노출 0 신호 대신 no-traffic 하나만 낸다. 유입 기록이 없으면(모름) 전과 같다.
+         * 변경 이유: 광고 점검보다 사용자를 데려오는 일이 먼저인 앱을 가려낸다 (사용자 요청 2026-12-22).
+         * 영향 범위: 신호·규칙 조언 목록과 signals_hash. */
+        let o = &p["orders"];
+        if let (Some(0), Some(prev)) = (o["d7"].as_i64(), o["prev7"].as_i64())
+            && prev >= 3
+        {
+            out.push(signal(
+                format!("orders-drop:{id}"),
+                Some(id),
+                "high",
+                format!("{name}: 이번 주 판매 0건"),
+                format!("지난주에는 {prev}건 팔렸습니다. 결제 흐름·스토어 노출·최근 변경을 확인하세요."),
+            ));
+        }
+        let acq = &p["acquisition"];
+        let visitors = acq["visitors28"].as_u64();
+        let no_traffic = live && visitors.is_some_and(|v| v < NO_TRAFFIC);
+        if no_traffic {
+            out.push(signal(
+                format!("no-traffic:{id}"),
+                Some(id),
+                "medium",
+                format!("{name}: 28일 스토어 방문 {}명", visitors.unwrap_or(0)),
+                "사용자가 들어오지 않고 있습니다. 광고·기능보다 검색 노출과 외부 유입이 먼저입니다.".into(),
+            ));
+        }
+        if live
+            && let (Some(v), Some(c)) = (visitors, acq["conversion"].as_f64())
+            && v >= CONVERSION_MIN_VISITORS
+            && c < LOW_CONVERSION
+        {
+            out.push(signal(
+                format!("low-conv:{id}"),
+                Some(id),
+                "medium",
+                format!("{name}: 스토어 방문자 중 {:.0}%만 설치", c * 100.0),
+                format!("28일 방문 {v}명. 아이콘·첫 스크린샷·짧은 설명이 기대와 맞는지 보세요."),
+            ));
+        }
+        if live && android && !no_traffic && p["test_ads"] != true && r["impressions14"].as_u64() == Some(0) {
             out.push(signal(
                 format!("no-impr:{id}"),
                 Some(id),
@@ -218,7 +269,9 @@ pub fn rule_signals(products: &[Value], changes: &[WorkRow], milestones: &[WorkR
 
 fn kind_of(key: &str) -> &'static str {
     match key.split(':').next().unwrap_or_default() {
-        "test-ads" | "rev-drop" | "no-impr" => "revenue",
+        "test-ads" | "rev-drop" | "no-impr" | "orders-drop" => "revenue",
+        "no-traffic" => "marketing",
+        "low-conv" => "store",
         "pending" | "ship-wait" | "assets" => "release",
         "crash" | "anr" => "error",
         "reviews" => "feature",
@@ -259,6 +312,9 @@ fn action_for(key: &str) -> &'static str {
         "assets" => "스토어 이미지·문서를 만들어 저장소에 두기",
         "pending" | "ship-wait" => "프로덕션으로 배포",
         "rev-drop" | "no-impr" => "광고 노출·크래시·순위 확인",
+        "orders-drop" => "결제 흐름과 스토어 노출 확인",
+        "no-traffic" => "검색 키워드에 맞춰 스토어 제목·설명을 고치고 외부 유입 채널 하나를 시작",
+        "low-conv" => "첫 스크린샷과 짧은 설명을 바꿔 전환율 비교",
         "crash" | "anr" => "주요 오류 수정 후 배포",
         "reviews" => "리뷰 내용을 할 일로 정리",
         "overdue" => "기한 다시 잡기",
@@ -282,26 +338,37 @@ macro_rules! desk_rules {
         "
 추가 규칙 (사용자의 지난 결정):
 - 입력의 declined 는 사용자가 지운 제안이다. 같거나 비슷한 제안은 다시 하지 않는다. reason: already=이미 했음, wrong=그 방향은 틀림, unneeded=필요 없음. note 가 있으면 그 말을 따른다.
-- 입력의 in_progress 는 이미 논의·처리·할 일로 넘어간 제안의 제목이다. 이것과 겹치는 제안도 하지 않는다."
+- 입력의 in_progress 는 이미 논의·처리·할 일로 넘어간 제안의 제목이다. 이것과 겹치는 제안도 하지 않는다.
+- 제품의 owner_decisions 는 사용자가 확정한 결정이다. 어긋나는 제안은 하지 않는다.
+- 제품의 about 이 그 앱이 하는 일이다. 이름만 보고 기능을 짐작하지 않는다. about 이 없으면 기능·결제 화면을 지어내지 말고 수치로 말할 수 있는 제안만 한다."
     };
 }
 
-pub const PORTFOLIO_SYSTEM: &str = concat!("너는 앱 여러 개를 혼자 운영하는 개발자의 제품 코치다. 주어진 포트폴리오 수치와 신호만 근거로 이번 주에 할 일을 우선순위대로 제안한다.
+/* 성장 책임자 관점 (변경, 2026-12-22)
+ * 변경 전 정책: '이번 주에 할 일'을 물어 배포 정리·진행 관리 조언이 절반을 넘었다. 판매·유입은 입력에 없었다.
+ * 변경 후 정책: 매출을 키울 일을 묻는다. 앱별 주문·스토어 방문·전환율·검색어를 입력에 더하고, 마케팅·스토어·가격 종류를 연다.
+ *   배포 정리·일정 관리·'확인하세요'로 끝나는 제안은 내지 않게 한다.
+ * 변경 이유: 실제 성장하는 분석과 제안을 받는다 (사용자 요청 2026-12-22).
+ * 영향 범위: 포트폴리오·제품 분석 AI 프롬프트와 입력. 응답 모양은 종류 셋이 늘어난 것 말고 같다. */
+pub const PORTFOLIO_SYSTEM: &str = concat!("너는 앱 여러 개를 운영하는 1인 회사의 성장 책임자다. 목표는 매출이다. 주어진 수치와 신호만 근거로 매출을 가장 크게 키울 일을 우선순위대로 제안한다.
 규칙:
-- 한국어, 짧고 구체적으로. 수익·사용자에 영향이 큰 것부터. 최대 8개.
+- 한국어, 짧고 구체적으로. 매출 효과가 큰 것부터. 최대 5개. 좋은 제안이 없으면 적게 낸다.
+- 먼저 병목을 가른다: 스토어 방문이 적으면 유입(marketing·store), 방문은 있는데 설치가 적으면 store, 설치는 있는데 돈이 안 되면 pricing·revenue. 사용자가 거의 없는 앱의 광고 위치 조정은 제안하지 않는다.
+- 이미 팔리는 앱(orders)과 유입이 있는 앱을 먼저 키운다. 가망이 낮은 앱에 일을 늘리지 않는다.
+- 배포 정리, 일정·보류 정리, '확인하세요·점검하세요'로 끝나는 제안은 하지 않는다. action 은 바로 만들거나 바꿀 수 있는 일이어야 한다.
 - 근거 없는 추측·지어낸 수치 금지. 데이터에 없는 사실은 \"확인 필요\"라고 쓴다.
 - 사람이 읽는 문장으로 쓴다. 입력 JSON 의 키 이름(d7·daily_users·crash_rate 같은)이나 null 을 그대로 쓰지 않는다 (예: \"최근 7일 수익\", \"크래시율\", \"값 없음\").
 - 값이 없는 지표에 note 가 있으면 그 이유를 따른다 (예: 사용자가 적어 Play 가 바이탈을 주지 않으면 '모니터링 연결 확인'을 제안하지 않는다).
-- kind: revenue(수익 개선) | feature(기능 제안) | error(오류 개선) | release(출시·배포) | work(진행 관리)
+- kind: revenue(광고·수익화) | marketing(유입·홍보) | store(스토어 문구·이미지·키워드) | pricing(가격·유료화) | feature(기능 제안) | error(오류 개선) | release(사용자에게 닿을 변경의 배포)
 - 각 항목: title(한 줄), why(숫자 근거), action(바로 할 일 한 줄), impact(high|medium|low), kind, product(관련 제품 id, 없으면 null).
 출력은 JSON 하나만: {\"advice\":[{\"title\":\"\",\"why\":\"\",\"action\":\"\",\"impact\":\"high\",\"kind\":\"revenue\",\"product\":null}]}", desk_rules!());
 
 pub const PRODUCT_SYSTEM: &str = concat!("너는 1인 앱 개발자의 제품 코치다. 앱 하나의 수익·리뷰·오류·미배포 변경·진행 중 작업을 보고, 수익 개선·기능 제안·오류 개선·출시 측면에서 할 일을 제안한다.
 규칙:
-- 한국어, 짧고 구체적으로. 효과가 큰 것부터. 최대 6개. 가능하면 revenue·feature·error 를 하나 이상씩.
+- 한국어, 짧고 구체적으로. 매출 효과가 큰 것부터. 최대 6개. 유입·전환·결제 중 어디가 막혔는지 먼저 가르고 그 병목을 푸는 제안부터 낸다.
 - 리뷰 문장·오류 원인·수치를 근거로 든다. 데이터에 없는 사실은 지어내지 않고 \"확인 필요\"라고 쓴다.
 - 사람이 읽는 문장으로 쓴다. 입력 JSON 의 키 이름이나 null 을 그대로 쓰지 않는다. 값이 없는 지표에 note 가 있으면 그 이유를 따른다.
-- kind: revenue | feature | error | release | work
+- kind: revenue | marketing(유입·홍보) | store(스토어 문구·이미지·키워드) | pricing(가격·유료화) | feature | error | release
 - 각 항목: title(한 줄), why(근거), action(바로 할 일 한 줄), impact(high|medium|low), kind.
 출력은 JSON 하나만: {\"advice\":[{\"title\":\"\",\"why\":\"\",\"action\":\"\",\"impact\":\"high\",\"kind\":\"feature\"}]}", desk_rules!());
 
@@ -312,10 +379,11 @@ pub fn product_facts(p: &Value, deep: bool) -> Value {
         "local_version": p["local"]["version_name"], "local_code": p["local"]["version_code"],
         "store": p["store"]["tracks"], "store_version": p["store"]["version"],
         "revenue_usd": {"d7": p["revenue"]["d7"], "prev7": p["revenue"]["prev7"], "d30": p["revenue"]["d30"], "impressions7": p["revenue"]["impressions7"]},
+        "orders": p["orders"], "store_traffic": p["acquisition"],
         "crash_rate": p["vitals"]["crash_rate"], "anr_rate": p["vitals"]["anr_rate"], "daily_users": p["vitals"]["users"],
         "vitals_note": p["vitals"]["note"],
         "review_avg_recent": p["reviews"]["avg_recent"],
-        "unreleased_commits": p["unreleased"]["count"], "builds_ahead": p["unreleased"]["builds_ahead"],
+        "unreleased_user_facing_commits": p["unreleased"]["user_facing"],
         "work": p["work"],
     });
     if deep {
@@ -545,6 +613,43 @@ mod tests {
                 && kinds.contains(&"release")
                 && kinds.contains(&"feature")
         );
+    }
+
+    #[test]
+    fn growth_signals_find_the_bottleneck() {
+        let today = dates::days_from_civil(2026, 10, 28);
+        let keys = |extra: Value| -> Vec<String> {
+            rule_signals(&[product(extra)], &[], &[], today)
+                .iter()
+                .map(|s| s["key"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // 방문이 거의 없으면 광고 노출 0 대신 유입 문제로 알린다
+        let quiet = json!({"revenue": {"impressions14": 0}, "acquisition": {"visitors28": 4, "conversion": 0.5}});
+        assert_eq!(keys(quiet), ["no-traffic:app"]);
+        // 유입 기록이 없으면(모름) 전처럼 노출 0
+        assert_eq!(keys(json!({"revenue": {"impressions14": 0}})), ["no-impr:app"]);
+        assert_eq!(keys(json!({"acquisition": {"visitors28": 200, "conversion": 0.08}})), ["low-conv:app"]);
+        assert!(keys(json!({"acquisition": {"visitors28": 200, "conversion": 0.3}})).is_empty());
+        assert_eq!(keys(json!({"orders": {"d7": 0, "prev7": 4}})), ["orders-drop:app"]);
+        assert!(keys(json!({"orders": {"d7": 0, "prev7": 1}})).is_empty(), "한두 건은 우연");
+        assert_eq!(kind_of("no-traffic:app"), "marketing");
+        // 조언 AI 가 앱별 판매와 유입을 본다
+        let f = product_facts(&product(json!({"orders": {"d30": 11}, "acquisition": {"visitors28": 9}})), false);
+        assert_eq!((f["orders"]["d30"].as_i64(), f["store_traffic"]["visitors28"].as_i64()), (Some(11), Some(9)));
+    }
+
+    #[test]
+    fn docs_only_builds_are_not_pending() {
+        let today = dates::days_from_civil(2026, 10, 28);
+        let build = |user_facing: Value| {
+            let p = product(json!({"local": {"version_code": 106}, "store": {"tracks": {"production": 104}},
+                "unreleased": {"builds_ahead": 2, "user_facing": user_facing}}));
+            rule_signals(&[p], &[], &[], today).len()
+        };
+        assert_eq!(build(json!(0)), 0, "문서만 바뀐 빌드");
+        assert_eq!(build(json!(1)), 1);
+        assert_eq!(build(Value::Null), 1, "모르면 전처럼 알린다");
     }
 
     #[test]

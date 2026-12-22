@@ -32,6 +32,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
         "GitHub·Linear 의 열린 이슈에서 중복·오래된 것·우선순위를 정리하고 중요한 것을 할 일로 (이슈는 읽기만)",
     ),
     ("research", "경쟁 앱 조사", "제품 문서로 성격을 파악하고, 찾은 경쟁 제품과 비교해 할 일 제안"),
+    ("growth", "성장 담당", "유입·전환·판매 수치로 병목을 진단하고 마케팅·스토어 문구·가격 제안을 바로 쓸 초안과 함께"),
     ("discover", "새 제품 발굴", "트렌드·스토어·경쟁 조사에서 새 제품 아이디어"),
     ("planning", "기획 위저드", "새 제품 기획 대화"),
     ("triage", "정리 담당", "조사원들의 제안을 모아 겹치는 것을 합치고, 이미 있는 할 일과 겹치면 뺀다"),
@@ -70,6 +71,11 @@ const RECOMMEND: &[(&str, &[&str], &str)] = &[
         "research",
         &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
         "문서로 제품 성격을 파악하고 후보를 가려야 해서 상위급",
+    ),
+    (
+        "growth",
+        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
+        "매출 제안과 스토어 문구의 질이 결과를 좌우해서 상위급",
     ),
     (
         "discover",
@@ -158,6 +164,9 @@ pub fn section_on(s: &settings::PortfolioSettings, section: &str) -> bool {
 
 pub const EFFORTS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultrabrowse"];
 
+/// 섹션에 고를 수 있는 생각 깊이 (모델이 지원하지 않으면 하네스가 한 단계씩 낮춘다)
+pub const SECTION_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
 pub fn routes() -> Router<Shared> {
     Router::new().route("/v1/portfolio/models", get(models_get).put(models_put))
 }
@@ -170,6 +179,16 @@ fn split(v: &str) -> Option<(String, String)> {
 /// 섹션에 정한 모델 (없으면 None — 분석 모델을 따른다)
 pub fn section_model(home: &Path, section: &str) -> Option<(String, String)> {
     settings::load(home).portfolio.models.get(section).and_then(|v| split(v))
+}
+
+/* 섹션별 생각 깊이 (새, 2026-12-23)
+ * 변경 전 정책: 섹션마다 모델만 정할 수 있고, 생각 깊이는 늘 마지막에 쓴 값(→ provider 기본)을 따랐다. 채팅에서 바꾼 값이 자동 조사까지 바꿨다.
+ * 변경 후 정책: `[portfolio.efforts]` 에 섹션마다 생각 깊이를 정할 수 있다. 정한 섹션은 섹션 모델·분석 모델·대체 모델 모두 그 값으로 묻는다.
+ *   호출자가 모델이나 effort 를 직접 고르면 그쪽이 먼저다.
+ * 변경 이유: 일마다 알맞은 깊이가 다르고, 상위 모델을 필요한 만큼만 쓰게 (사용자 요청 2026-12-23).
+ * 영향 범위: 값을 정한 섹션만. 없으면 전과 같다. */
+pub fn section_effort(home: &Path, section: &str) -> Option<xita_llm::Effort> {
+    settings::load(home).portfolio.efforts.get(section).and_then(|e| xita_llm::Effort::parse(e))
 }
 
 /// 섹션 모델 → 분석 모델(기본) → 모델 대체 순서. 같은 모델은 한 번만 묻는다
@@ -198,6 +217,7 @@ pub async fn ask_section_with(
     if let Some((p, m)) = picked {
         return ask_effort(home, Some(p), Some(m), e, system, user).await;
     }
+    let e = e.or_else(|| section_effort(home, section));
     let cfg = config::load(&layers(home)).map_err(|e| e.to_string())?;
     let mut targets: Vec<Option<(String, String)>> = Vec::new();
     if let Some(m) = section_model(home, section) {
@@ -318,7 +338,17 @@ pub async fn browse(home: &Path, task: &str, timeout_secs: u64) -> Result<(Value
         let tail: String = stderr.trim().chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
         return Err(format!("aside 가 실패했습니다: {tail}"));
     }
-    last_json(&stdout).map(|v| (v, session)).ok_or_else(|| "Aside 답에서 JSON 을 찾지 못했습니다".into())
+    if let Some(v) = last_json(&stdout) {
+        return Ok((v, session));
+    }
+    // 조사는 했는데 형식만 어긴 답은 버리지 않고 글 그대로 시장 메모로 넘긴다
+    let text = stdout.trim();
+    let n = text.chars().count();
+    if n < 200 {
+        return Err("Aside 답에서 JSON 을 찾지 못했습니다".into());
+    }
+    let tail: String = text.chars().skip(n.saturating_sub(6_000)).collect();
+    Ok((json!({"market_notes": tail}), session))
 }
 
 // ---- 화면 ------------------------------------------------------------------------
@@ -334,11 +364,13 @@ fn models_json(home: &Path) -> Value {
             let (recommended, why) = recommend(cfg.as_ref(), id);
             json!({"id": id, "label": label, "hint": hint, "value": s.models.get(*id).cloned().unwrap_or_default(),
                    "recommended": recommended, "why": why, "toggle": !ALWAYS_ON.contains(id),
+                   "effort": s.efforts.get(*id).cloned().unwrap_or_default(),
                    "enabled": !s.sections_off.iter().any(|x| x == id)})
         })
         .collect();
     json!({
         "ok": true,
+        "efforts": SECTION_EFFORTS,
         "base": base,
         "auto_research": s.auto_research != Some(false),
         "sections": sections,
@@ -352,7 +384,7 @@ async fn models_get(State(st): State<Shared>) -> Json<Value> {
     Json(models_json(&st.home))
 }
 
-/// `{section, value}` (빈 값은 분석 모델 따름), `{section, enabled}`, `{auto_research}` 또는 `{aside: {enabled?, model?, effort?}}`
+/// `{section, value}` (빈 값은 분석 모델 따름), `{section, effort}` (빈 값은 마지막에 쓴 값), `{section, enabled}`, `{auto_research}` 또는 `{aside: {enabled?, model?, effort?}}`
 pub fn apply(home: &Path, body: &Value) -> Result<(), String> {
     if let Some(on) = body["auto_research"].as_bool() {
         return settings::update(home, |s| s.portfolio.auto_research = (!on).then_some(false)).map(|_| ());
@@ -370,6 +402,19 @@ pub fn apply(home: &Path, body: &Value) -> Result<(), String> {
                 off.retain(|x| x != section);
                 if !on {
                     off.push(section.to_string());
+                }
+            })
+            .map(|_| ());
+        }
+        if let Some(e) = body["effort"].as_str().map(str::trim) {
+            if !e.is_empty() && !SECTION_EFFORTS.contains(&e) {
+                return Err(format!("unknown effort: {e}"));
+            }
+            return settings::update(home, |s| {
+                if e.is_empty() {
+                    s.portfolio.efforts.remove(section);
+                } else {
+                    s.portfolio.efforts.insert(section.to_string(), e.to_string());
                 }
             })
             .map(|_| ());
@@ -459,6 +504,16 @@ mod tests {
         assert_eq!(section_model(&home, "research"), None, "안 정한 섹션은 분석 모델");
         apply(&home, &json!({"section": "code_review", "value": ""})).unwrap();
         assert_eq!(section_model(&home, "code_review"), None);
+        // 섹션별 생각 깊이: 모델과 따로 정하고 지운다
+        assert!(apply(&home, &json!({"section": "growth", "effort": "turbo"})).is_err());
+        apply(&home, &json!({"section": "growth", "effort": "medium"})).unwrap();
+        assert_eq!(section_effort(&home, "growth"), Some(xita_llm::Effort::Medium));
+        assert_eq!((section_effort(&home, "research"), section_model(&home, "growth")), (None, None));
+        let growth = models_json(&home)["sections"].as_array().unwrap().iter().find(|s| s["id"] == "growth").cloned();
+        assert_eq!(growth.unwrap()["effort"], "medium");
+        apply(&home, &json!({"section": "growth", "effort": ""})).unwrap();
+        assert_eq!(section_effort(&home, "growth"), None);
+        assert!(SECTION_EFFORTS.iter().all(|e| xita_llm::Effort::parse(e).is_some()));
         assert!(apply(&home, &json!({"aside": {"effort": "turbo"}})).is_err());
         // 직접 입력: 모델 id · provider/모델 id 만, 틀리면 예시와 함께 거절 (2026-12-09)
         for ok in [

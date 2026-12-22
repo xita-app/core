@@ -134,8 +134,18 @@ pub fn routes() -> Router<Shared> {
         .route("/v1/desk/record/delete", post(post_record_delete))
 }
 
+/// 화면에 주는 보고함: 보기 + 제안 성적표 + 자동 분석이 꺼져 있는지
+fn page(st: &Shared) -> Value {
+    let root = st.ws.root();
+    let mut v = overview(root, dates::today(), dates::now_secs());
+    v["outcomes"] = json!(crate::portfolio::outcomes::view(root, dates::today()));
+    // 꺼 둔 채 잊으면 제안이 조용히 끊긴다 — 화면이 그 사실을 알린다
+    v["paused"] = json!(xita_harness::settings::load(&st.home).portfolio.auto_research == Some(false));
+    v
+}
+
 async fn get_desk(State(st): State<Shared>) -> Json<Value> {
-    Json(overview(st.ws.root(), dates::today(), dates::now_secs()))
+    Json(page(&st))
 }
 
 #[derive(Deserialize, Default)]
@@ -147,6 +157,9 @@ pub struct ActReq {
     pub until: Option<String>,
     /// 논의(discuss) 때 소유자가 먼저 적는 의견·지시 (예: "확인만 해줘", "이미 처리됐으니 정리해줘")
     pub message: Option<String>,
+    /// 즉시 처리(process) 때 스토어 문구 업로드·프로덕션 배포까지 승인한다. 없으면 로컬 커밋까지만
+    #[serde(default)]
+    pub ship: bool,
 }
 
 /// 동작은 한 번에 하나 (같은 제안에 두 번 눌러도 세션이 둘 생기지 않게)
@@ -163,10 +176,18 @@ fn executor(st: &Shared) -> Arc<exec::Exec> {
 
 async fn post_advice(
     State(st): State<Shared>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     UrlPath(id): UrlPath<String>,
     body: Option<Json<ActReq>>,
 ) -> Json<Value> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
+    // 스토어 반영·배포 승인은 승인 요청(approvals)과 같은 규칙: xita 웹을 꺼 두었으면 이 맥에서만
+    if req.ship && !addr.ip().is_loopback() && !crate::web::enabled(&st.home) {
+        return fail_json(&Fail::new(
+            "DESK_REMOTE",
+            "xita 웹이 꺼져 있어 스토어 반영·배포 승인은 이 맥에서만 할 수 있습니다",
+        ));
+    }
     let _g = actions().lock().await;
     match act(&st, &id, &req).await {
         Ok(v) => Json(v),
@@ -215,6 +236,12 @@ pub async fn act(st: &Shared, id: &str, req: &ActReq) -> Result<Value, Fail> {
         },
         "process" => {
             step(Step::Queue)?;
+            update(&root, |d| {
+                if let Some(e) = d.advice.get_mut(id) {
+                    e.ship = req.ship;
+                }
+                Ok(())
+            })?;
             executor(st).enqueue(&exec::lane(&item), id);
         }
         "todo" => {
@@ -270,7 +297,7 @@ async fn post_ack(State(st): State<Shared>, body: Option<Json<AckReq>>) -> Json<
     let _g = actions().lock().await;
     let root = st.ws.root();
     match ack(root, &req.keys, req.all, dates::now_secs()) {
-        Ok(()) => Json(overview(root, dates::today(), dates::now_secs())),
+        Ok(()) => Json(page(&st)),
         Err(f) => fail_json(&f),
     }
 }
@@ -303,7 +330,7 @@ async fn post_record_delete(State(st): State<Shared>, body: Option<Json<RecordDe
     let root = st.ws.root();
     match delete_records(root, &keys) {
         Ok(n) => {
-            let mut v = overview(root, dates::today(), dates::now_secs());
+            let mut v = page(&st);
             v["deleted"] = json!(n);
             Json(v)
         }
@@ -500,32 +527,35 @@ mod tests {
         let (today, now_secs) = fixture(&root);
         let v = overview(&root, today, now_secs);
         assert_eq!(v["ok"], true);
-        assert_eq!(ids(&v["decide"]), ["a1", "a2", "a4", "a7", "a13"], "새 것·기한 된 나중에·논의 (숨긴 a6·a14 제외)");
-        assert_eq!(v["decide"][0]["status"], "new");
-        assert_eq!(v["decide"][0]["session"], Value::Null);
-        assert_eq!(v["decide"][0]["type"], "advice");
-        assert_eq!(v["decide"][0]["title"], "제안 a1");
-        assert_eq!(v["decide"][1]["status"], "later");
-        assert_eq!(v["decide"][2]["session"], "s4");
+        assert_eq!(
+            ids(&v["decide"]),
+            ["a2", "a4", "a7", "a13", "a1"],
+            "이미 손댄 것 먼저, 그다음 새 것 (숨긴 a6·a14 제외)"
+        );
+        assert_eq!(v["decide"][4]["status"], "new");
+        assert_eq!(v["decide"][4]["session"], Value::Null);
+        assert_eq!(v["decide"][4]["type"], "advice");
+        assert_eq!(v["decide"][4]["title"], "제안 a1");
+        assert_eq!(v["decide"][0]["status"], "later");
+        assert_eq!(v["decide"][1]["session"], "s4");
         assert_eq!(ids(&v["working"]), ["a9", "a8"], "맡긴 순");
         assert_eq!(v["working"][0]["status"], "processing");
-        let reports = v["reports"].as_array().unwrap();
-        assert_eq!(reports.len(), 3, "{reports:?}");
-        assert_eq!((reports[0]["type"].as_str(), reports[0]["target"].as_str()), (Some("record"), Some("c1")));
-        assert_eq!(reports[0]["from"], "BUILD");
-        assert_eq!(reports[0]["op_id"], "op1");
-        assert!(reports[0]["key"].as_str().is_some_and(|k| k.len() == 12));
-        assert_eq!((reports[1]["type"].as_str(), reports[1]["id"].as_str()), (Some("advice"), Some("a10")));
-        assert_eq!(reports[1]["report"]["text"], "## 결과");
-        assert_eq!(reports[2]["kind"], "judge", "op_id 없는 기록도 보인다");
+        assert_eq!(ids(&v["reports"]), ["a10"], "처리 보고만");
+        assert_eq!(v["reports"][0]["report"]["text"], "## 결과");
+        // 자동 기록은 확인을 요구하지 않는 log 로만 온다 (전에 확인한 것도 그대로 보인다)
+        let log = v["log"].as_array().unwrap();
+        assert_eq!(ids(&v["log"]), ["move", "version", "judge"], "되돌린 것·14일 지난 것 제외");
+        assert_eq!((log[0]["type"].as_str(), log[0]["target"].as_str()), (Some("record"), Some("c1")));
+        assert_eq!((log[0]["from"].as_str(), log[0]["op_id"].as_str()), (Some("BUILD"), Some("op1")));
+        assert!(log[0]["key"].as_str().is_some_and(|k| k.len() == 12));
         assert_eq!(ids(&v["past"]), ["a11", "a12", "a5", "a3"], "할 일·확인·삭제·기한 전 나중에, 최근 순");
         assert_eq!(v["past"][2]["reason"], "wrong");
         assert_eq!(v["past"][0]["change"], "app-c");
-        assert_eq!(v["counts"], json!({"decide": 5, "working": 2, "reports": 2}), "처리 보고 1 + 내용 보고 묶음 1");
+        assert_eq!(v["counts"], json!({"decide": 5, "working": 2, "reports": 1}), "자동 기록은 세지 않는다");
         assert_eq!(v["analysis"]["at"], "2026-11-13T00:30:00.000Z");
         assert_eq!(v["analysis"]["errors"], json!(["x"]));
         // 같은 기록은 같은 열쇠
-        assert_eq!(overview(&root, today, now_secs)["reports"][0]["key"], reports[0]["key"]);
+        assert_eq!(overview(&root, today, now_secs)["log"][0]["key"], log[0]["key"]);
         // 다른 곳에서 쓰는 것: 옛 목록에서 뺄 것, 분석 입력
         let hidden = hidden(&root, today);
         for id in ["a3", "a5", "a8", "a9", "a10", "a11", "a12"] {
@@ -545,9 +575,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 자동 조사 제안은 결정할 것 카드로, 바뀐 것 없는 기록은 빼고, 나머지 내용 보고는 몇 줄이든 1건으로 센다
+    /// 매출에 가까운 제안부터 몇 개만 보이고, 한 제품이 독차지하지 않으며, 진행 관리 안내는 올리지 않는다
     #[test]
-    fn auto_proposals_become_cards_and_notes_count_once() {
+    fn decide_is_a_short_list_ranked_by_revenue() {
+        let root = tmp("rank");
+        let _ = load(&root);
+        let a = |id: &str, product: &str, kind: &str, impact: &str| json!({"id": id, "product": product, "kind": kind, "impact": impact, "title": id, "why": "", "action": ""});
+        let advice = json!([
+            a("work", "p1", "work", "medium"),
+            a("rel-low", "p1", "release", "low"),
+            a("rel", "p2", "release", "medium"),
+            a("feat", "p3", "feature", "medium"),
+            a("s1", "p1", "store", "high"),
+            a("s2", "p1", "pricing", "high"),
+            a("s3", "p1", "marketing", "high"),
+            a("광고 상태 점검", "p6", "revenue", "high"),
+            a("m1", "p4", "marketing", "medium"),
+            a("m2", "p4", "marketing", "low"),
+            a("err", "p5", "error", "high"),
+        ]);
+        advice::save_report(&root, &json!({"at": AT, "advice": advice})).unwrap();
+        let v = overview(&root, dates::parse_day("2026-11-13").unwrap(), iso_secs(AT).unwrap());
+        assert_eq!(ids(&v["decide"]), ["s1", "s2", "err", "m1", "feat"], "p1 은 둘까지");
+        assert_eq!(
+            ids(&v["backlog"]),
+            ["s3", "m2", "rel"],
+            "나머지는 뒤에(같은 제품·종류 m2 포함), 진행 관리·낮은 배포 안내·점검은 없음"
+        );
+        assert_eq!(v["counts"]["decide"], 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reports_without_owner_work_need_no_ack() {
+        use xita_domain::desk::needs_owner;
+        for t in [
+            "## 남은 일\n없음",
+            "## 결과\nx\n## 남은 일 (사용자 결정 필요)\n- 없습니다.\n",
+            "## 남은 일\n\n## 스토어 반영\n- 올림",
+        ] {
+            assert!(!needs_owner(t), "{t}");
+        }
+        for t in [
+            "## 결과\n끝",
+            "## 남은 일\n- 가격 정하기",
+            "## 남은 일\n없음\n## 남은 일 (스토어)\n- 심사 제출",
+            "## 남은 일\n없음\n- 가격 정하기",
+        ] {
+            assert!(needs_owner(t), "{t}");
+        }
+    }
+
+    /// 자동 조사 제안은 결정할 것 카드로, 바뀐 것 없는 기록은 빼고, 나머지 기록은 확인 없이 log 로만
+    #[test]
+    fn auto_proposals_become_cards_and_notes_need_no_ack() {
         let root = tmp("split");
         let _ = load(&root);
         let ws = Workspace::open(&root);
@@ -575,11 +656,11 @@ mod tests {
         std::fs::write(autopilot::log_path(&root), text).unwrap();
         let (today, secs) = (dates::parse_day("2026-11-13").unwrap(), iso_secs("2026-11-13T12:00:00.000Z").unwrap());
         let v = overview(&root, today, secs);
-        assert_eq!(v["counts"], json!({"decide": 1, "working": 0, "reports": 1}), "{v}");
-        assert_eq!(ids(&v["reports"]), ["judge", "triage", "research"], "바뀐 것 없는 판정·결함 없는 리뷰는 뺀다");
+        assert_eq!(v["counts"], json!({"decide": 1, "working": 0, "reports": 0}), "{v}");
+        assert_eq!(ids(&v["log"]), ["judge", "triage", "research"], "바뀐 것 없는 판정·결함 없는 리뷰는 뺀다");
         let card = &v["decide"][0];
         assert_eq!((card["title"].as_str(), card["action"].as_str()), (Some("자동 백업"), Some("백업 추가")));
-        // 모두 확인은 내용 보고만 닫는다. 제안은 결정할 때까지 남는다
+        // 모두 확인은 처리 보고만 닫는다. 제안은 결정할 때까지 남는다
         ack(&root, &[], true, secs).unwrap();
         assert_eq!(overview(&root, today, secs)["counts"], json!({"decide": 1, "working": 0, "reports": 0}));
         // 할 일로: 새로 만들지 않고 이미 있는 할 일을 소유자 것으로 올린다
@@ -600,10 +681,10 @@ mod tests {
     fn ack_closes_records_and_reports() {
         let root = tmp("ack");
         let (today, now_secs) = fixture(&root);
-        let key = overview(&root, today, now_secs)["reports"][0]["key"].as_str().unwrap().to_string();
+        let key = overview(&root, today, now_secs)["log"][0]["key"].as_str().unwrap().to_string();
         ack(&root, std::slice::from_ref(&key), false, now_secs).unwrap();
         let v = overview(&root, today, now_secs);
-        assert_eq!(v["counts"]["reports"], 2);
+        assert_eq!(v["counts"]["reports"], 1, "처리 보고는 그대로");
         assert!(load(&root).acked.contains_key(&key));
         ack(&root, &[], true, now_secs).unwrap();
         let v = overview(&root, today, now_secs);
@@ -611,7 +692,7 @@ mod tests {
         assert_eq!(load(&root).advice["a10"].status, "done", "처리 보고도 확인");
         assert_eq!(ids(&v["past"])[0], "a10");
         // 오래된 확인 표시는 지운다
-        assert_eq!(load(&root).acked.len(), 3);
+        assert_eq!(load(&root).acked.len(), 2);
         ack(&root, &[], false, now_secs + 40 * 86_400).unwrap();
         assert!(load(&root).acked.is_empty());
         let _ = std::fs::remove_dir_all(&root);
@@ -623,7 +704,7 @@ mod tests {
         let root = tmp("recdel");
         let (today, now_secs) = fixture(&root);
         let v = overview(&root, today, now_secs);
-        let key = v["reports"][0]["key"].as_str().unwrap().to_string();
+        let key = v["log"][0]["key"].as_str().unwrap().to_string();
         let log_file = autopilot::log_path(&root);
         let lines = std::fs::read_to_string(&log_file).unwrap().lines().count();
         // 저널(되돌리기 거리)은 기록 삭제와 무관하게 남아야 한다
@@ -635,14 +716,14 @@ mod tests {
         assert_eq!(delete_records(&root, std::slice::from_ref(&key)).unwrap(), 1);
         assert_eq!(std::fs::read_to_string(&log_file).unwrap().lines().count(), lines - 1, "그 줄만 사라진다");
         let v2 = overview(&root, today, now_secs);
-        assert_eq!(v2["counts"]["reports"], 2, "기록 하나가 줄었다: {}", v2["reports"]);
-        assert!(v2["reports"].as_array().unwrap().iter().all(|r| r["key"] != key));
+        assert_eq!(v2["log"].as_array().unwrap().len(), 2, "기록 하나가 줄었다: {}", v2["log"]);
+        assert!(v2["log"].as_array().unwrap().iter().all(|r| r["key"] != key));
         assert_eq!(ids(&v2["decide"]), ids(&v["decide"]), "제안 카드는 그대로");
         assert_eq!(std::fs::read_to_string(&journal).unwrap(), journal_text, "저널은 그대로");
 
         // 확인 표시가 남아 있어도 되살아나지 않는다 (로그에서 지웠으므로)
         ack(&root, std::slice::from_ref(&key), false, now_secs).unwrap();
-        assert!(overview(&root, today, now_secs)["reports"].as_array().unwrap().iter().all(|r| r["key"] != key));
+        assert!(overview(&root, today, now_secs)["log"].as_array().unwrap().iter().all(|r| r["key"] != key));
         // 없는 열쇠는 0, 빈 열쇠는 거절
         assert_eq!(delete_records(&root, &["없는열쇠".into()]).unwrap(), 0);
         assert!(delete_records(&root, &[]).is_err());
@@ -654,7 +735,7 @@ mod tests {
     async fn record_delete_route_removes_the_record() {
         let root = tmp("recdelhttp");
         let (today, now_secs) = fixture(&root);
-        let key = overview(&root, today, now_secs)["reports"][0]["key"].as_str().unwrap().to_string();
+        let key = overview(&root, today, now_secs)["log"][0]["key"].as_str().unwrap().to_string();
         let st = Arc::new(crate::AppState {
             home: root.join("home"),
             token: "tok".into(),
@@ -674,7 +755,7 @@ mod tests {
         let v: Value =
             c.post(&url).bearer_auth("tok").json(&json!({"key": key})).send().await.unwrap().json().await.unwrap();
         assert_eq!((v["ok"].clone(), v["deleted"].clone()), (json!(true), json!(1)), "{v}");
-        assert!(v["reports"].as_array().unwrap().iter().all(|r| r["key"] != key));
+        assert!(v["log"].as_array().unwrap().iter().all(|r| r["key"] != key));
         // 열쇠가 없으면 거절
         let bad: Value = c.post(&url).bearer_auth("tok").json(&json!({})).send().await.unwrap().json().await.unwrap();
         assert_eq!((bad["ok"].clone(), bad["code"].clone()), (json!(false), json!("DESK_KEY")));
@@ -852,7 +933,8 @@ mod tests {
                         () = cancel.cancelled() => false,
                     };
                     *running.lock().unwrap().get_mut(&lane).unwrap() -= 1;
-                    exec::Outcome { ok, text: format!("## 결과\n{id}"), session: Some(format!("s-{id}")) }
+                    let rest = if id == "quiet" { "\n## 남은 일\n없음" } else { "" };
+                    exec::Outcome { ok, text: format!("## 결과\n{id}{rest}"), session: Some(format!("s-{id}")) }
                 })
             })
         };
@@ -879,6 +961,12 @@ mod tests {
         let r = a1.report.unwrap();
         assert!(r.ok && r.text == "## 결과\na1" && r.session.as_deref() == Some("s-a1"));
         assert_eq!(a1.history.last().unwrap().by, "xita");
+
+        // 성공했고 정할 것이 없으면 확인을 기다리지 않고 닫힌다. 보고는 남는다
+        gate("quiet").notify_one();
+        queue("quiet", Some("r"));
+        wait_until("스스로 닫힘", || status("quiet") == "done").await;
+        assert!(load(&root).advice["quiet"].report.as_ref().unwrap().ok);
 
         // 기다리는 것을 멈추면 줄에서 빠지고 돌지 않는다
         queue("a3", Some("p"));

@@ -43,6 +43,7 @@ const CAP_DEFECTS: usize = 6;
 const CAP_COMPETITOR: usize = 8;
 const CAP_ADVICE: usize = 4;
 const CAP_ISSUES: usize = 6;
+const CAP_GROWTH: usize = 6;
 /// 할 일 정리를 다시 묻는 간격
 const JUDGE_HOURS: u64 = 24;
 
@@ -605,12 +606,63 @@ struct NewTask {
     source: String,
     key: String,
     url: String,
+    extra: Extra,
+}
+
+/// 매출 제안에 붙는 것: 종류·영향·예상 효과·볼 지표 (비면 적지 않는다)
+#[derive(Debug, Clone, Default)]
+struct Extra {
+    kind: String,
+    impact: String,
+    expected: String,
+    metric: String,
+}
+
+impl Extra {
+    /// 모델 답의 한 항목에서. 모르는 종류·영향은 버린다
+    fn from_reply(t: &Value) -> Self {
+        let s = |k: &str| t[k].as_str().unwrap_or_default().trim().to_string();
+        let one_of =
+            |k: &str, allowed: &[&str]| Some(s(k)).filter(|v| allowed.contains(&v.as_str())).unwrap_or_default();
+        Self {
+            kind: one_of("kind", advice::KINDS),
+            impact: one_of("impact", &["high", "medium", "low"]),
+            expected: s("expected"),
+            metric: s("metric"),
+        }
+    }
+
+    /// 만든 할 일에 적는다 (보고함 카드와 성적표가 읽는다)
+    fn write(&self, ws: &Workspace, id: &str) {
+        let fields = [
+            ("proposal_kind", &self.kind),
+            ("proposal_impact", &self.impact),
+            ("expected", &self.expected),
+            ("metric", &self.metric),
+        ];
+        if fields.iter().all(|(_, v)| v.is_empty()) {
+            return;
+        }
+        if let Ok(Some(mut d)) = ws.read("change", id) {
+            for (k, v) in fields.into_iter().filter(|(_, v)| !v.is_empty()) {
+                d.set(k, v.as_str());
+            }
+            if let Err(e) = ws.upsert("change", id, d) {
+                eprintln!("xitad autopilot: {id}: {e}");
+            }
+        }
+    }
 }
 
 impl Outbox {
     /// 새 할 일 제안 (언제나 담긴다 — 걸러 내기는 정리 담당이)
     fn task(&mut self, t: Proposal<'_>) -> bool {
+        self.task_with(t, Extra::default())
+    }
+
+    fn task_with(&mut self, t: Proposal<'_>, extra: Extra) -> bool {
         self.tasks.push(NewTask {
+            extra,
             product: t.product.into(),
             title: t.title.into(),
             intent: t.intent.into(),
@@ -732,7 +784,7 @@ fn advice_tasks(ws: &Workspace, state: &Value, budget: &mut usize, out: &mut Out
         if a["impact"] != "high" || !known.contains(pid) || !state["dismissed"][id].is_null() {
             continue;
         }
-        if !["revenue", "error", "feature", "release"].contains(&a["kind"].as_str().unwrap_or_default()) {
+        if a["kind"] == "work" || !advice::KINDS.contains(&a["kind"].as_str().unwrap_or_default()) {
             continue;
         }
         let key = format!("advice:{id}");
@@ -1297,7 +1349,7 @@ const DOCS_TOTAL: usize = 14_000;
 
 const PROFILE_SYSTEM: &str = "You read a product's own documents (README, specs, planning notes, store text) and describe what the product really is, so competitors can be found by what they do, not by their name. Reply with JSON only: {\"category\":\"<Korean, e.g. 화면 미러링 수신 앱>\",\"job\":\"<Korean: the job users hire it for>\",\"users\":\"<Korean: who>\",\"features\":[\"<Korean>\"],\"differentiators\":[\"<Korean>\"],\"platforms\":[\"android|ios|mac|web|windows\"],\"queries\":{\"android\":[\"...\"],\"ios\":[\"...\"],\"mac\":[\"...\"],\"web\":[\"...\"]},\"known_competitors\":[\"<names you are sure of>\"]}. platforms = every platform where people look for this kind of product (including ones we do not ship yet). queries = 2-3 store search terms per platform that describe the function (Korean for android/ios when the product targets Korea, English otherwise; e.g. 'screen mirroring receiver'), never our own brand name.";
 
-const RESEARCH_SYSTEM: &str = "You are a product strategist. You get our product (profile from its documents, store text) and competitor candidates found on several platforms (Google Play, App Store, Mac App Store, the web via a browsing agent), each with a ref like \"c3\". First drop candidates that do not do the same job for the same users. Then compare: features users expect, pricing and monetization, store messaging, ratings and complaints, platforms we are missing. Propose only things that fit our product. Reply with JSON only: {\"summary\":\"<Korean, 3-6 sentences: how we compare across platforms>\",\"relevant\":[\"<refs of the candidates you kept, e.g. c1>\"],\"tasks\":[{\"title\":\"<short Korean task title>\",\"why\":\"<Korean: which competitor on which platform does what, numbers>\",\"action\":\"<Korean: what to build or change>\",\"from\":\"<competitor name (platform)>\"}]} — at most 3 tasks.";
+const RESEARCH_SYSTEM: &str = "You are a product strategist. You get our product (profile from its documents, store text) and competitor candidates found on several platforms (Google Play, App Store, Mac App Store, the web via a browsing agent), each with a ref like \"c3\". First drop candidates that do not do the same job for the same users. Then compare: features users expect, pricing and monetization, store messaging, ratings and complaints, platforms we are missing. Propose only things that fit our product. Reply with JSON only: {\"summary\":\"<Korean, 3-6 sentences: how we compare across platforms>\",\"relevant\":[\"<refs of the candidates you kept, e.g. c1>\"],\"tasks\":[{\"title\":\"<short Korean task title>\",\"why\":\"<Korean: which competitor on which platform does what, numbers>\",\"action\":\"<Korean: what to build or change>\",\"from\":\"<competitor name (platform)>\",\"kind\":\"marketing|store|pricing|revenue|feature\",\"impact\":\"high|medium|low (effect on revenue for a solo developer, honest about effort)\",\"expected\":\"<Korean: which number should move and why>\",\"metric\":\"<Korean: the number to watch>\"}]} — at most 3 tasks, the ones most likely to earn money first. Prefer changes that fit the current app over new platforms.";
 
 /// 한 파일 읽기 (상한까지)
 fn read_doc(path: &Path) -> Option<String> {
@@ -1824,7 +1876,7 @@ async fn research(
                 t["why"].as_str().unwrap_or_default(),
                 t["from"].as_str().unwrap_or("경쟁 제품")
             );
-            if out.task(Proposal {
+            let p = Proposal {
                 product: &pid,
                 title,
                 intent: &why,
@@ -1832,13 +1884,172 @@ async fn research(
                 source: "autopilot:competitor",
                 key: &key,
                 url: "",
-            }) {
+            };
+            if out.task_with(p, Extra::from_reply(t)) {
                 *budget -= 1;
                 n += 1;
             }
         }
     }
     (n, errors)
+}
+
+// ---- 성장 담당 ----------------------------------------------------------------------
+
+/// 제품마다 성장 진단 간격(일)과 한 바퀴에 보는 제품 수
+const GROWTH_DAYS: u64 = 7;
+const GROWTH_PER_RUN: usize = 3;
+/// 입력에 싣는 경쟁 조사 글자 수, 지난 성적 수
+const GROWTH_RESEARCH_CHARS: usize = 3_500;
+const GROWTH_RESULTS: usize = 15;
+
+const GROWTH_SYSTEM: &str = "You are the head of growth at a one-person app company. Your only goal is revenue. From the numbers given (store visitors, conversion, search terms, orders, ad revenue, reviews), the live store text, competitor research and the results of past actions, find the one bottleneck that limits revenue for this product: traffic (few store visitors), conversion (visitors do not install), monetization (users but no money), retention, or unknown. Then propose at most 3 actions that remove it. Rules: every action must be something we can do ourselves this week without buying ads; each needs ready-to-use material in draft (for store: the final title within 30 characters, short description within 80, and the full-description sentences that carry the keywords; Google Play forbids price, promotion, ranking or ad claims such as free, no ads, sale or #1 in the title, and forbids keyword lists anywhere; for marketing: the finished post and exactly where to publish it; for pricing: the exact price, what is free and what is paid). Use only numbers from the input and quote them in plain Korean words, never as input key names; when data is missing say so and lower the impact. The numbers are small, so never promise a precise uplift: expected describes which number should move and why. Repeat what got better in past_results and drop what got worse. Never propose checking, monitoring, tidying or merely deploying. When asking users for a store review, never ask first whether they like the app, never route unhappy users elsewhere, and never reward a review (Google Play rules). owner_decisions are final: never propose anything that contradicts them. Skip anything similar to open_tasks, declined or in_progress. If the product has no realistic upside, return no tasks. Reply with JSON only: {\"bottleneck\":\"traffic|conversion|monetization|retention|unknown\",\"diagnosis\":\"<Korean, 2-4 sentences with numbers>\",\"tasks\":[{\"title\":\"<short Korean>\",\"kind\":\"marketing|store|pricing|revenue|feature\",\"impact\":\"high|medium|low\",\"why\":\"<Korean with numbers>\",\"action\":\"<Korean: the steps>\",\"draft\":\"<ready-to-use text, Korean unless the target market needs another language>\",\"expected\":\"<Korean>\",\"metric\":\"<Korean>\"}]}";
+
+/* 7. 성장 담당 (새, 2026-12-22)
+ * 변경 전 정책: 자동 조사는 경쟁 제품·코드·리뷰·이슈·새 제품뿐이었다. 출시한 앱의 유입·스토어 문구·가격을 맡은 조사원이 없었다.
+ * 변경 후 정책: 운영 중인 제품을 주 1회, 한 바퀴에 3개까지(팔리거나 방문이 많은 것부터) 진단한다. 병목 하나를 고르고,
+ *   바로 쓸 초안·예상 효과·볼 지표가 붙은 제안을 최대 3개 낸다. 지난 제안의 성적표와 소유자의 지난 결정을 함께 본다.
+ *   진단은 인사이트(`<id>-i-growth-<날짜>`)로 남긴다.
+ * 변경 이유: 매출을 키우는 분석과 제안을 스스로 하게 (사용자 요청 2026-12-22).
+ * 영향 범위: 새 할 일(source autopilot:growth)·인사이트·state.json 의 `grown`. 섹션 `growth` 로 끌 수 있다. */
+async fn growth(
+    st: &Shared,
+    products: &[Value],
+    state: &mut Value,
+    budget: &mut usize,
+    out: &mut Outbox,
+) -> Vec<String> {
+    let ws = &st.ws;
+    let root = ws.root().to_path_buf();
+    let http = super::google::client();
+    let mut errors = Vec::new();
+    let mut due: Vec<&Value> = products
+        .iter()
+        .filter(|p| p["archived"] != true && p["status"] == "PRODUCTION")
+        .filter(|p| {
+            let pid = p["id"].as_str().unwrap_or_default();
+            !pid.is_empty() && days_since(&state["grown"][pid]).is_none_or(|d| d >= GROWTH_DAYS)
+        })
+        .collect();
+    let traction =
+        |p: &Value| (p["orders"]["d30"].as_i64().unwrap_or(0), p["acquisition"]["visitors28"].as_u64().unwrap_or(0));
+    due.sort_by_key(|p| std::cmp::Reverse(traction(p)));
+    if due.is_empty() {
+        return errors;
+    }
+    let results: Vec<Value> =
+        super::outcomes::view(&root, super::dates::today()).into_iter().take(GROWTH_RESULTS).collect();
+    let insights = ws.list("insight").unwrap_or_default();
+    let changes = ws.list("change").unwrap_or_default();
+    let decisions = ws.list("decision").unwrap_or_default();
+    for p in due.into_iter().take(GROWTH_PER_RUN) {
+        if *budget == 0 {
+            break;
+        }
+        let pid = p["id"].as_str().unwrap_or_default();
+        let store = match p["package"].as_str() {
+            Some(pkg) => listing(&http, pkg).await,
+            None => None,
+        };
+        let prefix = format!("{pid}-i-competitors-");
+        let research = insights.iter().filter(|d| d.id().starts_with(&prefix)).max_by(|a, b| a.id().cmp(b.id()));
+        let open: Vec<&str> = changes
+            .iter()
+            .filter(|c| c.get_str("product") == Some(pid))
+            .filter(|c| OPEN.contains(&c.get_str("status").unwrap_or("IDEA").to_ascii_uppercase().as_str()))
+            .filter_map(|c| c.get_str("name"))
+            .take(40)
+            .collect();
+        // 소유자가 이미 정한 것 (예: 유료 유지)을 거스르는 제안을 내지 않게
+        let decided: Vec<Value> = decisions
+            .iter()
+            .filter(|d| d.get_str("product") == Some(pid) && d.get_str("status") != Some("SUPERSEDED"))
+            .take(20)
+            .map(|d| json!({"title": d.get_str("name"), "decision": d.get_str("decision").map(|t| short(t, 300))}))
+            .collect();
+        let facts = json!({
+            "owner_decisions": decided,
+            "product": advice::product_facts(p, true), "profile": state["profiles"][pid]["profile"],
+            "store_title": store.as_ref().map(|l| &l.title), "store_description": store.as_ref().map(|l| &l.description),
+            "store_rating": store.as_ref().and_then(|l| l.rating), "downloads": store.as_ref().and_then(|l| l.downloads.clone()),
+            "competitor_research": research.map(|d| short(&d.body, GROWTH_RESEARCH_CHARS)),
+            "past_results": results, "open_tasks": open,
+            "declined": crate::desk::declined(&root, Some(pid)), "in_progress": crate::desk::in_progress(&root, Some(pid)),
+        });
+        // 빈 답·깨진 답이 가끔 온다: 한 번만 더 묻고, 그래도 안 되면 다음 바퀴에 다시 본다 (grown 을 적지 않는다)
+        let mut why = String::new();
+        for _ in 0..2 {
+            match models::ask_section(&st.home, "growth", GROWTH_SYSTEM, facts.to_string()).await {
+                Ok(reply) => {
+                    let (src, body) = reply.split_once('\n').unwrap_or(("", &reply));
+                    if let Some(v) = extract_json(body) {
+                        state["grown"][pid] = json!(super::dates::now_secs());
+                        growth_result(pid, &v, src, &changes, budget, out);
+                        why.clear();
+                        break;
+                    }
+                    why = "답을 읽지 못했습니다".into();
+                }
+                Err(e) => why = e,
+            }
+        }
+        if !why.is_empty() {
+            errors.push(format!("{pid} 성장 진단: {why}"));
+        }
+    }
+    errors
+}
+
+/// 성장 담당의 답 → 진단 인사이트와 제안 (쓰지 않고 담기만)
+fn growth_result(pid: &str, v: &Value, src: &str, changes: &[Doc], budget: &mut usize, out: &mut Outbox) {
+    let diagnosis = v["diagnosis"].as_str().unwrap_or_default().trim();
+    if !diagnosis.is_empty() {
+        let date: String = xita_domain::store::now_iso().chars().take(10).collect();
+        let iid = format!("{pid}-i-growth-{date}");
+        let label = match v["bottleneck"].as_str().unwrap_or_default() {
+            "traffic" => "유입",
+            "conversion" => "설치 전환",
+            "monetization" => "수익화",
+            "retention" => "재사용",
+            _ => "확인 필요",
+        };
+        let mut d = Doc::default();
+        for (k, x) in [("product", pid), ("kind", "DERIVED"), ("status", "OPEN"), ("source", "autopilot:growth")] {
+            d.set(k, x);
+        }
+        d.set("name", format!("성장 진단 {date}: {label}"));
+        d.body = format!("# 성장 진단 {date}\n\n병목: {label}\n\n{diagnosis}\n\n분석: {src}\n");
+        let entry = json!({"kind": "research", "product": pid, "target": iid, "name": format!("성장 진단: 병목은 {label}"),
+            "to": "", "by": src, "reason": short(diagnosis, 160)});
+        out.doc("insight", &iid, d, &format!("성장 진단: {pid}"), entry);
+    }
+    for t in v["tasks"].as_array().into_iter().flatten().take(3) {
+        if *budget == 0 {
+            return;
+        }
+        let s = |k: &str| t[k].as_str().unwrap_or_default().trim();
+        // 바로 쓸 초안이 없는 제안은 아직 제안이 아니다
+        if s("title").is_empty() || s("action").is_empty() || s("draft").is_empty() {
+            continue;
+        }
+        let key = format!("growth:{}", advice::advice_id(Some(pid), s("title")));
+        if has_source(changes, &key) {
+            continue;
+        }
+        let goal = format!("{}\n\n초안:\n{}", s("action"), s("draft"));
+        let p = Proposal {
+            product: pid,
+            title: s("title"),
+            intent: s("why"),
+            goal: &goal,
+            source: "autopilot:growth",
+            key: &key,
+            url: "",
+        };
+        if out.task_with(p, Extra::from_reply(t)) {
+            *budget -= 1;
+        }
+    }
 }
 
 fn urlencode(s: &str) -> String {
@@ -2315,6 +2526,7 @@ async fn triage(
         "autopilot:advice" => CAP_ADVICE,
         "autopilot:competitor" => CAP_COMPETITOR,
         "autopilot:issues" => CAP_ISSUES,
+        "autopilot:growth" => CAP_GROWTH,
         _ if title.starts_with("크래시") => CAP_CRASH,
         _ => CAP_DEFECTS,
     };
@@ -2369,7 +2581,7 @@ async fn run_inner(st: &Shared, t: &Tunables) -> Result<Value, String> {
     let ps = &products;
     let pset = xita_harness::settings::load(&st.home).portfolio;
     let on = |id: &str| models::section_on(&pset, id);
-    let (judge, reviews, code, issues_w, scout, ideas_w) = tokio::join!(
+    let (judge, reviews, code, issues_w, scout, ideas_w, grow) = tokio::join!(
         async {
             let (mut s, mut o) = (base.clone(), Outbox::default());
             if !on("judge") {
@@ -2420,6 +2632,14 @@ async fn run_inner(st: &Shared, t: &Tunables) -> Result<Value, String> {
             o.errors.extend(e);
             (s, o, n)
         },
+        async {
+            let (mut s, mut o, mut b) = (base.clone(), Outbox::default(), CAP_GROWTH);
+            if on("growth") {
+                let e = growth(st, ps, &mut s, &mut b, &mut o).await;
+                o.errors.extend(e);
+            }
+            (s, o)
+        },
     );
     // 크래시·조언 제안은 AI 없이 빠르다 (자동 조사 전체를 끄면 같이 쉰다)
     let mut quick = Outbox::default();
@@ -2438,8 +2658,9 @@ async fn run_inner(st: &Shared, t: &Tunables) -> Result<Value, String> {
         (&issues_w.0, &["issues_seen"]),
         (&scout.0, &["researched", "profiles"]),
         (&ideas_s, &["discovered"]),
+        (&grow.0, &["grown"]),
     ];
-    let boxes = [judge_o, reviews.1, code.1, issues_w.1, scout.1, ideas_o, quick];
+    let boxes = [judge_o, reviews.1, code.1, issues_w.1, scout.1, ideas_o, grow.1, quick];
     let mut errors: Vec<String> = Vec::new();
     let (mut tasks, mut moves, mut docs) = (Vec::new(), Vec::new(), Vec::new());
     for b in boxes {
@@ -2469,6 +2690,7 @@ async fn run_inner(st: &Shared, t: &Tunables) -> Result<Value, String> {
     );
     let crashes = tasks.iter().filter(|t| t.source == "autopilot:quality" && t.title.starts_with("크래시")).count();
     let defects = count("autopilot:quality") - crashes;
+    let from_growth = count("autopilot:growth");
     let mut made = 0;
     for t in &tasks {
         let Some(cid) = new_task(
@@ -2487,6 +2709,7 @@ async fn run_inner(st: &Shared, t: &Tunables) -> Result<Value, String> {
             continue;
         };
         made += 1;
+        t.extra.write(&st.ws, &cid);
         // 조언으로 만든 할 일은 보고함에도 남긴다 (화면의 '할 일로'·다음 바퀴가 같은 할 일을 또 만들지 않게)
         if t.source == "autopilot:advice"
             && let Some(aid) = t.key.strip_prefix("advice:")
@@ -2507,6 +2730,10 @@ async fn run_inner(st: &Shared, t: &Tunables) -> Result<Value, String> {
     }
     // 보고함: 이번 바퀴에 끝난 할 일(규칙 정리·AI 판정)의 보고를 확인 처리 — 수동 정리와 같은 규칙
     let desk_done = settle_desk(&st.ws, &root);
+    // 새로 나간 제안을 성적표에 올린다
+    if let Err(e) = super::outcomes::sync(&st.ws, &products) {
+        errors.push(format!("성적표: {e}"));
+    }
     let mut state = advice::load_state(&root);
     for (s, keys) in patches {
         for k in keys {
@@ -2518,7 +2745,7 @@ async fn run_inner(st: &Shared, t: &Tunables) -> Result<Value, String> {
     advice::save_state(&root, &state)?;
     let out = json!({"enabled": true, "synced": synced, "closed": closed, "judged": moved, "desk_done": desk_done, "new_tasks": made,
         "from_advice": from_advice, "from_reviews": from_review, "crashes": crashes, "defects": defects,
-        "from_competitors": from_comp, "from_issues": from_issues, "product_ideas": ideas,
+        "from_competitors": from_comp, "from_growth": from_growth, "from_issues": from_issues, "product_ideas": ideas,
         "auto_research": pset.auto_research != Some(false), "sections_off": pset.sections_off, "errors": errors});
     if synced + closed + moved + desk_done + made + ideas > 0 {
         let _ = st.ws.record_event(
@@ -2664,6 +2891,34 @@ mod tests {
         undo(&ws, &op).unwrap();
         assert_eq!(status("own-ready").as_deref(), Some("SHIP_READY"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn growth_reply_becomes_a_diagnosis_and_ready_to_use_proposals() {
+        let ws = ws("growth");
+        let v = json!({"bottleneck": "traffic", "diagnosis": "28일 방문 12명뿐입니다.", "tasks": [
+            {"title": "검색 제목 바꾸기", "kind": "store", "impact": "high", "why": "방문 12명", "action": "제목 교체",
+             "draft": "버스 도착 알림", "expected": "검색 방문 증가", "metric": "스토어 방문"},
+            {"title": "초안 없는 말뿐인 제안", "kind": "marketing", "action": "홍보하기", "draft": " "},
+        ]});
+        let (mut out, mut budget) = (Outbox::default(), CAP_GROWTH);
+        growth_result("app", &v, "m", &[], &mut budget, &mut out);
+        assert_eq!((out.tasks.len(), out.docs.len(), budget), (1, 1, CAP_GROWTH - 1), "초안이 없으면 내지 않는다");
+        assert!(out.docs[0].2.body.contains("병목: 유입"));
+        let extra = out.tasks[0].extra.clone();
+        apply_tasks(&ws, out);
+        let c = ws.list("change").unwrap().remove(0);
+        extra.write(&ws, c.id());
+        let c = ws.read("change", c.id()).unwrap().unwrap();
+        assert_eq!((c.get_str("proposal_kind"), c.get_str("metric")), (Some("store"), Some("스토어 방문")));
+        assert!(c.get_str("goal").unwrap().ends_with("초안:\n버스 도착 알림"));
+        // 같은 제안은 다시 내지 않는다
+        let mut again = Outbox::default();
+        growth_result("app", &v, "m", &[c], &mut budget, &mut again);
+        assert!(again.tasks.is_empty());
+        let bad = Extra::from_reply(&json!({"kind": "??", "impact": "huge"}));
+        assert!(bad.kind.is_empty() && bad.impact.is_empty(), "모르는 값은 버린다");
+        let _ = std::fs::remove_dir_all(ws.root());
     }
 
     fn apply_tasks(ws: &Workspace, out: Outbox) {

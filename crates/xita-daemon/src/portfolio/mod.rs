@@ -23,6 +23,7 @@ use xita_harness::settings;
 
 use crate::Shared;
 
+pub mod acquisition;
 pub mod activity;
 pub mod adids;
 pub mod advice;
@@ -35,6 +36,7 @@ pub mod integrations;
 pub mod library;
 pub mod listing;
 pub mod models;
+pub mod outcomes;
 pub mod repo;
 pub mod revenue;
 pub mod sales;
@@ -442,6 +444,17 @@ fn build(ws: &Workspace, home: &Path, refreshing: bool) -> (Value, Docs) {
             p["sales"] = s;
         }
     }
+    // 제품별 주문 수와 스토어 유입 (기록이 있는 제품만)
+    let mut orders = sales::orders(root, &packages, today);
+    let traffic = acquisition::load(root);
+    for p in &mut products {
+        if let Some(o) = p["id"].as_str().and_then(|id| orders.remove(id)) {
+            p["orders"] = o;
+        }
+        if let Some(a) = p["package"].as_str().and_then(|pkg| acquisition::summary(&traffic, pkg)) {
+            p["acquisition"] = a;
+        }
+    }
     let sales_7d = sales::totals_7d(&sales_r);
     let live: Vec<&Value> = products.iter().filter(|p| p["archived"] != true).collect();
     let k = keys(home);
@@ -493,8 +506,9 @@ fn build(ws: &Workspace, home: &Path, refreshing: bool) -> (Value, Docs) {
         .iter()
         .filter(|p| {
             let u = &p["unreleased"];
-            u["count"].as_u64().unwrap_or(0) > 0
-                || u["builds_ahead"].as_i64().unwrap_or(0) > 0
+            // 문서·빌드 설정만 바뀐 것은 미배포로 세지 않는다 (repo::user_facing_path)
+            let reaches_users = u["user_facing"].as_u64() != Some(0);
+            (reaches_users && (u["count"].as_u64().unwrap_or(0) > 0 || u["builds_ahead"].as_i64().unwrap_or(0) > 0))
                 || u["ready_changes"].as_array().is_some_and(|a| !a.is_empty())
         })
         .count();
@@ -664,6 +678,7 @@ async fn collect_inner(st: &Shared) -> Result<(), String> {
     let token = play.as_ref().and_then(|r| r.as_ref().ok()).cloned();
     let play_err = play.as_ref().and_then(|r| r.as_ref().err()).cloned();
 
+    let packages: std::collections::BTreeSet<String> = list.iter().filter_map(|t| t.package.clone()).collect();
     let jobs = list.into_iter().map(|t| {
         let http = http.clone();
         let token = token.clone();
@@ -762,6 +777,7 @@ async fn collect_inner(st: &Shared) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .unwrap_or_else(|e| errors.push(format!("판매 기록 저장: {e}")));
         }
+        errors.extend(acquisition::collect(&http, tok, &b, &root, packages.into_iter().collect()).await);
     }
 
     /* 변경 전 정책: GitHub·Linear 연동은 xita 데스크탑이 환경변수 토큰으로 "연결 테스트"만 했다 (앱을 Finder 로 열면 환경변수가 없어 늘 미설정).
@@ -1027,6 +1043,29 @@ fn add_desk_facts(facts: &mut Value, root: &Path, product: Option<&str>) {
     facts["in_progress"] = json!(crate::desk::in_progress(root, product));
 }
 
+/* 제품이 하는 일과 확정된 결정 (새, 2026-12-22)
+ * 변경 전 정책: 분석은 제품 이름과 수치만 받아, 이름으로 기능을 짐작하거나 이미 정한 것(예: 유료 유지)을 뒤집는 제안을 냈다.
+ * 변경 후 정책: 제품마다 한 줄 설명(`about`: 제품 문서의 summary·description, 없으면 경쟁 조사가 정리한 하는 일)과
+ *   소유자의 결정 제목(`owner_decisions`, 대체된 것 제외, 최대 10개)을 함께 준다.
+ * 변경 이유: 앱에 맞고 결정을 지키는 제안을 받는다 (사용자 요청 2026-12-22).
+ * 영향 범위: AI 에 보내는 facts JSON. 규칙 조언·신호는 그대로. */
+fn add_product_context(f: &mut Value, products: &[Doc], state: &Value, decisions: &[Doc]) {
+    let Some(pid) = f["id"].as_str().map(str::to_string) else { return };
+    let doc = products.iter().find(|p| p.id() == pid);
+    let about = doc.and_then(|p| text(p, "summary").or_else(|| text(p, "description"))).or_else(|| {
+        let p = &state["profiles"][&pid]["profile"];
+        p["job"].as_str().map(|j| format!("{} — {j}", p["category"].as_str().unwrap_or_default()))
+    });
+    f["about"] = json!(about);
+    let decided: Vec<String> = decisions
+        .iter()
+        .filter(|d| text(d, "product").as_deref() == Some(&pid) && upper(d, "status") != "SUPERSEDED")
+        .filter_map(|d| text(d, "name"))
+        .take(10)
+        .collect();
+    f["owner_decisions"] = json!(decided);
+}
+
 /* 분석 (변경)
  * 변경 전 정책: AI 입력은 수치·신호뿐이었고, 끝에 분석 시작 때 읽은 state.json 을 그대로 다시 썼다 (분석 도중 숨긴 조언이 사라질 수 있었다).
  * 변경 후 정책: AI 입력에 보고함 결정(`add_desk_facts`)을 더하고, 끝에는 state.json 을 다시 읽어 `last_advice` 만 바꿔 쓴다.
@@ -1070,6 +1109,14 @@ async fn run_analysis(st: &Shared, a: Analysis, force: bool) -> Result<(), Strin
         }
     };
     add_desk_facts(&mut facts, &root, a.product.as_deref());
+    let decisions = st.ws.list("decision").unwrap_or_default();
+    if a.product.is_some() {
+        add_product_context(&mut facts["product"], &d.products, &state, &decisions);
+    } else {
+        for p in facts["products"].as_array_mut().into_iter().flatten() {
+            add_product_context(p, &d.products, &state, &decisions);
+        }
+    }
     let rule = |only: Option<&str>| -> Vec<Value> {
         let s: Vec<Value> = signals.iter().filter(|s| only.is_none_or(|p| s["product"] == p)).cloned().collect();
         advice::from_signals(&s)
@@ -1830,6 +1877,23 @@ mod tests {
         let (v8, _) = build(&w, &home, false);
         assert_eq!(v8["totals"]["needs_you"], 4, "결과가 없는 REVIEW 는 센다");
         let _ = std::fs::remove_dir_all(w.root());
+    }
+
+    #[test]
+    fn analysis_knows_what_each_app_does_and_what_was_decided() {
+        let mut p = doc(&[("name", "SampleApp"), ("summary", "화면 번역")]);
+        p.set("id", "app");
+        let old = doc(&[("product", "app"), ("name", "옛 결정"), ("status", "SUPERSEDED")]);
+        let now = doc(&[("product", "app"), ("name", "유료 유지"), ("status", "ACTIVE")]);
+        let other = doc(&[("product", "b"), ("name", "남의 결정")]);
+        let mut f = json!({"id": "app"});
+        add_product_context(&mut f, &[p], &json!({}), &[old, now, other]);
+        assert_eq!((f["about"].as_str(), &f["owner_decisions"]), (Some("화면 번역"), &json!(["유료 유지"])));
+        // 설명이 없으면 경쟁 조사가 정리한 하는 일
+        let mut f = json!({"id": "b"});
+        let state = json!({"profiles": {"b": {"profile": {"category": "도구", "job": "수평 재기"}}}});
+        add_product_context(&mut f, &[], &state, &[]);
+        assert_eq!(f["about"], "도구 — 수평 재기");
     }
 
     /// 나눠 돌려도 결과는 넣은 순서 그대로다 (늦게 끝나는 항목이 섞여도)

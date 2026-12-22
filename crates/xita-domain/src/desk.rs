@@ -37,7 +37,12 @@ const LATER_DAYS: i64 = 7;
 /// 확인 표시를 들고 있는 날수 (보이는 기록은 14일 안이라 넉넉히)
 const ACK_KEEP_DAYS: u64 = 30;
 
-const KINDS: &[&str] = &["revenue", "feature", "error", "release", "work"];
+/// 결정할 것에 한 번에 보이는 제안 수와, 그중 한 제품이 차지할 수 있는 수 (나머지는 `backlog`)
+const DECIDE_MAX: usize = 5;
+const DECIDE_PER_PRODUCT: usize = 2;
+
+/// 제안 종류. marketing·store·pricing 은 성장 담당이 낸다
+const KINDS: &[&str] = &["revenue", "marketing", "store", "pricing", "feature", "error", "release", "work"];
 const IMPACTS: &[&str] = &["high", "medium", "low"];
 
 // ---- 날짜 유틸 (외부 크레이트 없이) --------------------------------------------------
@@ -205,6 +210,8 @@ pub struct Entry {
     /// 첫 동작 때 보고서에서 떠 둔 조언 (다음 분석으로 보고서가 바뀌어도 남는다)
     pub item: Value,
     pub session: Option<String>,
+    /// 즉시 처리를 스토어 반영·배포까지 승인했다 (맡길 때마다 새로 정한다)
+    pub ship: bool,
     /// 삭제 이유: unneeded | already | wrong
     pub reason: Option<String>,
     pub note: String,
@@ -470,6 +477,7 @@ pub fn card(id: &str, item: &Value, e: Option<&Entry>) -> Value {
         "type": "advice", "id": id,
         "product": f("product"), "kind": f("kind"), "impact": f("impact"),
         "title": f("title"), "why": f("why"), "action": f("action"),
+        "expected": f("expected"), "metric": f("metric"),
         "status": e.map_or("new", |e| e.status.as_str()),
         "session": e.and_then(|e| e.session.clone()),
         "reason": e.and_then(|e| e.reason.clone()),
@@ -536,15 +544,93 @@ fn is_quiet(r: &Value) -> bool {
  * 변경 후 정책: 자동 조사가 만든 제안(is_proposal)은 '결정할 것'의 제안 카드로 올린다(이미 만든 할 일에 이어진다).
  *   알릴 것이 없는 기록(is_quiet)은 보이지 않는다. 나머지 기록은 내용 보고로, 화면이 한 묶음 글로 보이고 숫자도 묶음 하나로 센다.
  * 변경 이유: 내용만 알리는 보고는 한 번에 확인하고, 실제 진행이 필요한 것만 결정하게 (사용자 요청 2026-12-22).
- * 영향 범위: `/v1/desk` 의 decide·reports·counts 와 '모두 확인' 대상. 기록 파일(autopilot.jsonl)과 응답 모양은 그대로다. */
-fn open_records(root: &Path, d: &Desk, now_secs: u64) -> Vec<Value> {
+ * 영향 범위: `/v1/desk` 의 decide·reports·counts 와 '모두 확인' 대상. 기록 파일(autopilot.jsonl)과 응답 모양은 그대로다.
+ *
+ * (변경, 2026-12-22) 확인을 요구하지 않는 기록
+ * 변경 전 정책: 내용 보고를 한 묶음으로 모았지만 여전히 reports 에 넣어, 정할 것이 없어도 '확인'을 눌러야 숫자가 사라졌다.
+ * 변경 후 정책: 자동 기록은 reports 에 넣지 않고 세지도 않는다. 응답의 `log` 로만 주고, 확인 없이 14일 뒤 저절로 빠진다.
+ * 변경 이유: 정할 것이 없는 보고 때문에 확인만 누르게 하지 않는다 (사용자 요청 2026-12-22).
+ * 영향 범위: `/v1/desk` 의 reports·counts.reports(처리 보고만)와 새 칸 `log`. 되돌리기·기록 삭제는 그대로 된다. */
+fn log_records(root: &Path, now_secs: u64) -> Vec<Value> {
     recent_rows(root, now_secs)
         .iter()
         .filter(|r| !is_proposal(r) && !is_quiet(r))
-        .filter(|r| !d.acked.contains_key(&record_key(r)))
         .take(RECORD_MAX)
         .map(record)
         .collect()
+}
+
+/* 처리 보고에 소유자가 정할 것이 있나 (새, 2026-12-22)
+ * 변경 전 정책: 즉시 처리가 끝나면 결과와 상관없이 늘 '확인할 보고'에 남아 확인을 눌러야 닫혔다.
+ * 변경 후 정책: 성공했고 보고의 '남은 일' 칸이 비었거나 '없음'이면 정할 것이 없는 것으로 본다(부른 쪽이 스스로 닫는다).
+ *   '남은 일' 칸이 아예 없으면 판단할 수 없으므로 있는 것으로 본다. 실패한 처리는 여기서 보지 않는다(늘 남긴다).
+ * 변경 이유: 정할 것이 없는 보고는 확인을 요구하지 않는다 (사용자 요청 2026-12-22).
+ * 영향 범위: 보고함 즉시 처리의 끝 상태(reported 대신 done). 보고 전문은 '지난 것'에 그대로 남는다. */
+pub fn needs_owner(report: &str) -> bool {
+    let lines: Vec<&str> = report.lines().map(str::trim).collect();
+    let Some(at) = lines.iter().rposition(|l| l.starts_with('#') && l.contains("남은 일")) else { return true };
+    let body: Vec<&str> = lines[at + 1..].iter().take_while(|l| !l.starts_with('#')).copied().collect();
+    let Some(first) = body.iter().map(|l| l.trim_start_matches(['-', '*', '+', ' '])).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    let bare: String = first.chars().filter(|c| c.is_alphanumeric()).collect();
+    let none = matches!(bare.as_str(), "없음" | "없습니다" | "해당없음" | "none" | "None");
+    !(none && body.iter().filter(|l| !l.is_empty()).count() == 1)
+}
+
+/// 소유자가 정할 만한 제안인가: 진행 관리·낮은 영향의 배포 안내와, 할 일 없이 들여다보라는 제안은 올리지 않는다
+fn worth_deciding(a: &Value) -> bool {
+    let title = a["title"].as_str().unwrap_or_default().trim_end();
+    if ["점검", "확인", "모니터링"].iter().any(|w| title.ends_with(w)) {
+        return false;
+    }
+    match a["kind"].as_str().unwrap_or("work") {
+        "work" => a["impact"] == "high",
+        "release" => a["impact"] != "low",
+        _ => true,
+    }
+}
+
+/// 매출에 가까운 제안부터: 종류 + 영향 + 예상 효과를 적었는지
+fn score(a: &Value) -> u32 {
+    let kind = match a["kind"].as_str().unwrap_or("work") {
+        "revenue" | "marketing" | "store" | "pricing" => 40,
+        "error" => 30,
+        "feature" => 25,
+        "release" => 20,
+        _ => 5,
+    };
+    let impact = match a["impact"].as_str().unwrap_or("medium") {
+        "high" => 30,
+        "low" => 0,
+        _ => 15,
+    };
+    kind + impact + if a["expected"].as_str().is_some_and(|s| !s.trim().is_empty()) { 10 } else { 0 }
+}
+
+/* 결정할 것 추리기 (새, 2026-12-22)
+ * 변경 전 정책: 조언과 자동 조사 제안을 온 순서대로 모두 보였다. 배포 안내·진행 관리가 매출 제안과 같은 무게로 섞였다.
+ * 변경 후 정책: 대화 중·기한이 된 '나중에'는 늘 보인다. 새 제안은 score 가 높은 것부터 DECIDE_MAX 개까지, 한 제품은
+ *   DECIDE_PER_PRODUCT 개(종류마다 하나)까지만 보이고 나머지는 `backlog` 로 준다. worth_deciding 이 아닌 것은 어디에도 올리지 않는다.
+ * 변경 이유: 실제 성장에 도움이 되는 제안을 먼저 정하게 (사용자 요청 2026-12-22).
+ * 영향 범위: `/v1/desk` 의 decide 순서·개수, counts.decide(보이는 수), 새 칸 `backlog`. */
+fn shortlist(open: Vec<Value>, fresh: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let mut fresh: Vec<Value> = fresh.into_iter().filter(worth_deciding).collect();
+    fresh.sort_by_key(|a| std::cmp::Reverse(score(a)));
+    let (mut shown, mut rest) = (Vec::new(), Vec::new());
+    for a in fresh {
+        let same = shown.iter().filter(|x: &&Value| x["product"].is_string() && x["product"] == a["product"]).count();
+        // 같은 제품·같은 종류는 한 장만 (조언과 조사원이 비슷한 제안을 따로 낼 수 있다)
+        let twin = shown
+            .iter()
+            .any(|x: &Value| x["product"].is_string() && x["product"] == a["product"] && x["kind"] == a["kind"]);
+        if shown.len() < DECIDE_MAX && same < DECIDE_PER_PRODUCT && !twin {
+            shown.push(a);
+        } else {
+            rest.push(a);
+        }
+    }
+    (open.into_iter().chain(shown).collect(), rest)
 }
 
 /// 기록 하나를 제안 내용으로. 이어진 할 일이 아이디어 단계가 아니면(이미 시작·취소·삭제) None
@@ -562,10 +648,15 @@ fn proposal_item(ws: &Workspace, d: &Desk, r: &Value) -> Option<Value> {
         "autopilot:issues" | "autopilot:advice" => ("work", "medium"),
         _ => ("feature", "medium"),
     };
+    // 조사원이 할 일에 적어 둔 종류·영향이 먼저다
+    let own = |k: &str, allowed: &[&str]| doc.get_str(k).filter(|v| allowed.contains(v)).map(str::to_string);
     let from = |k: &str, or: &str| origin.and_then(|o| o[k].as_str()).unwrap_or(or).to_string();
     Some(json!({
-        "id": record_key(r), "product": r["product"], "kind": from("kind", kind), "impact": from("impact", impact),
+        "id": record_key(r), "product": r["product"],
+        "kind": own("proposal_kind", KINDS).unwrap_or_else(|| from("kind", kind)),
+        "impact": own("proposal_impact", IMPACTS).unwrap_or_else(|| from("impact", impact)),
         "title": r["name"], "why": r["reason"], "action": doc.get_str("goal").unwrap_or_default(), "change": target,
+        "expected": doc.get_str("expected"), "metric": doc.get_str("metric"),
     }))
 }
 
@@ -605,7 +696,8 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
     let (analysis, list) = report_advice(root);
     let state = load_state(root);
     let dismissed = |id: &str| state["dismissed"].get(id).is_some();
-    let mut decide = Vec::new();
+    // open = 소유자가 이미 손댄 것(대화 중·기한이 된 '나중에'), fresh = 새 제안
+    let (mut open, mut fresh) = (Vec::new(), Vec::new());
     let mut seen: HashSet<String> = HashSet::new();
     for a in &list {
         let Some(id) = a["id"].as_str() else { continue };
@@ -613,8 +705,8 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
             continue;
         }
         match d.advice.get(id) {
-            None => decide.push(card(id, a, None)),
-            Some(e) if in_decide(e, today) => decide.push(card(id, &e.item, Some(e))),
+            None => fresh.push(card(id, a, None)),
+            Some(e) if in_decide(e, today) => open.push(card(id, &e.item, Some(e))),
             Some(_) => {}
         }
     }
@@ -622,7 +714,7 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
         let Some(id) = a["id"].as_str() else { continue };
         // 이미 정한 것은 아래에서 상태대로 나간다
         if !dismissed(id) && !d.advice.contains_key(id) && seen.insert(id.to_string()) {
-            decide.push(card(id, &a, None));
+            fresh.push(card(id, &a, None));
         }
     }
     let mut rest: Vec<(&String, &Entry)> = d
@@ -631,7 +723,8 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
         .filter(|(id, e)| !seen.contains(id.as_str()) && !dismissed(id) && in_decide(e, today))
         .collect();
     rest.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
-    decide.extend(rest.into_iter().map(|(id, e)| card(id, &e.item, Some(e))));
+    open.extend(rest.into_iter().map(|(id, e)| card(id, &e.item, Some(e))));
+    let (decide, backlog) = shortlist(open, fresh);
 
     let mut working: Vec<(&String, &Entry)> = d.advice.iter().filter(|(_, e)| e.working()).collect();
     working.sort_by(|a, b| a.1.queued_at().cmp(b.1.queued_at()));
@@ -646,10 +739,6 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
             (at, card(id, &e.item, Some(e)))
         })
         .collect();
-    let records = open_records(root, d, now_secs);
-    // 내용 보고는 몇 줄이든 한 묶음이라 1건으로 센다
-    let report_count = reports.len() + usize::from(!records.is_empty());
-    reports.extend(records.into_iter().map(|r| (r["at"].as_str().unwrap_or_default().to_string(), r)));
     reports.sort_by(|a, b| b.0.cmp(&a.0));
     let reports: Vec<Value> = reports.into_iter().map(|(_, v)| v).collect();
 
@@ -665,8 +754,9 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
 
     json!({
         "ok": true,
-        "counts": {"decide": decide.len(), "working": working.len(), "reports": report_count},
-        "decide": decide, "working": working, "reports": reports, "past": past,
+        "counts": {"decide": decide.len(), "working": working.len(), "reports": reports.len()},
+        "decide": decide, "backlog": backlog, "working": working, "reports": reports, "past": past,
+        "log": log_records(root, now_secs),
         "analysis": analysis,
     })
 }
@@ -804,13 +894,9 @@ pub fn make_todo(ws: &Workspace, id: &str, item: &Value) -> Result<String, Fail>
     Ok(cid)
 }
 
-/// 기록 확인(ack). `all` 은 보이는 기록 전부와 처리 보고 전부를 확인(done)
+/// 확인(ack). `keys` 는 제안 기록 열쇠(확인하면 결정할 것에서 빠진다), `all` 은 처리 보고 전부를 확인(done)
 pub fn ack_raw(root: &Path, keys: &[String], all: bool, now_secs: u64) -> Result<(), Fail> {
-    let mut keys: Vec<String> = keys.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
-    if all {
-        let d = load_raw(root);
-        keys.extend(open_records(root, &d, now_secs).iter().filter_map(|r| r["key"].as_str().map(str::to_string)));
-    }
+    let keys: Vec<String> = keys.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
     let at = iso_from_millis(now_secs.saturating_mul(1000));
     update_raw(root, |d| {
         for k in keys {

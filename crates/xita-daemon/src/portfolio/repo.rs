@@ -621,7 +621,80 @@ pub fn choose_basis(
     Basis::None
 }
 
-/// `{builds_ahead, basis, since, commits, count}` (ready_changes 는 부르는 쪽이 붙인다)
+/// 바뀐 줄까지 읽는 최대 커밋 수
+const DEEP_COMMITS: usize = 10;
+
+/// 커밋 하나의 patch 가 사용자에게 닿는가: 앱에 들어가는 파일에서 주석·빈 줄이 아닌 줄이 바뀌었거나 이진 파일이 바뀌었다
+fn patch_reaches_users(patch: &str) -> bool {
+    let mut inside = false;
+    for l in patch.lines() {
+        if let Some(names) = l.strip_prefix("diff --git ") {
+            inside = names.rsplit_once(" b/").is_some_and(|(_, p)| user_facing_path(p));
+            continue;
+        }
+        if !inside || l.starts_with("+++ ") || l.starts_with("--- ") {
+            continue;
+        }
+        if l.starts_with("Binary files ") {
+            return true;
+        }
+        if let Some(code) = l.strip_prefix(['+', '-']) {
+            let code = code.trim();
+            let comment = ["//", "/*", "*", "<!--"].iter().any(|c| code.starts_with(c));
+            if !code.is_empty() && !comment {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 앱 사용자에게 닿을 수 있는 파일인가. 문서·테스트·빌드 설정·스크립트·스토어 자료는 아니다 (`src/main` 안은 모두 닿는다)
+pub fn user_facing_path(path: &str) -> bool {
+    let p = path.trim().trim_matches('"').to_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if p.starts_with("src/main/") || p.contains("/src/main/") {
+        return true;
+    }
+    const DIRS: &[&str] = &[
+        "docs",
+        "doc",
+        ".github",
+        ".agents",
+        ".claude",
+        "test",
+        "tests",
+        "androidtest",
+        "fastlane",
+        "scripts",
+        "tools",
+        "store",
+        "gradle",
+    ];
+    const EXTS: &[&str] = &[
+        "md",
+        "txt",
+        "kts",
+        "gradle",
+        "properties",
+        "toml",
+        "lock",
+        "yml",
+        "yaml",
+        "gitignore",
+        "gitattributes",
+        "sh",
+    ];
+    let mut parts: Vec<&str> = p.split('/').collect();
+    let file = parts.pop().unwrap_or_default();
+    !parts.iter().any(|d| DIRS.contains(d))
+        && !file.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e))
+        && !matches!(file, "license" | "notice" | "gradlew" | "readme")
+}
+
+/// `{user_facing, builds_ahead, basis, since, commits, count}` (ready_changes 는 부르는 쪽이 붙인다)
 pub fn unreleased(
     dir: &Path,
     a: &Android,
@@ -698,8 +771,39 @@ pub fn unreleased(
         }
         Basis::None => ("none", None, 0, None),
     };
+    /* 사용자에게 닿는 미배포 커밋 수 (새, 2026-12-22)
+     * 변경 전 정책: 미배포는 커밋 수·빌드 번호 차이만 셌다. versionCode 가 커밋 수라 문서만 커밋해도 '새 빌드'가 됐다.
+     * 변경 후 정책: 기준 이후 커밋 중 앱에 들어가는 파일(user_facing_path)을 고친 커밋 수를 `user_facing` 으로 함께 준다.
+     *   git 이 답하지 않으면 null (모름).
+     * 변경 이유: 배포할 것이 없는데 배포하라는 제안이 되풀이됐다 (사용자 요청 2026-12-22).
+     * 영향 범위: 현황 components[].unreleased 의 새 칸. 배포 신호(advice)와 미배포 제품 수가 이 값을 본다. */
+    let range: Option<Vec<String>> = match &basis {
+        Basis::VersionCode { ahead, .. } => Some(vec![format!("-{ahead}")]),
+        Basis::Commit(x) | Basis::Tag(x) => Some(vec![format!("{x}..HEAD")]),
+        Basis::Release(d) => Some(vec![format!("--since={d}")]),
+        Basis::None => None,
+    };
+    let user_facing = match range {
+        Some(_) if count == 0 => Some(0),
+        Some(r) => {
+            // 커밋이 적으면 바뀐 줄까지 봐서 주석만 고친 것을 거른다. 많으면 파일 이름만 본다 (큰 diff 를 읽지 않게)
+            let deep = count <= DEEP_COMMITS;
+            let mut args = if deep {
+                vec!["log", "-p", "-U0", "--no-color", "--no-ext-diff", "--format=%x01"]
+            } else {
+                vec!["log", "--name-only", "--format=%x01"]
+            };
+            args.extend(r.iter().map(String::as_str));
+            // VersionCode 기준의 count 는 저장소 전체 커밋 수라 폴더로 좁히지 않는다 (위 log 와 같다)
+            let out = if matches!(basis, Basis::VersionCode { .. }) { git(dir, &args) } else { git_here(dir, &args) };
+            let reaches = |c: &&str| if deep { patch_reaches_users(c) } else { c.lines().any(user_facing_path) };
+            out.map(|t| t.split('\u{1}').filter(reaches).count())
+        }
+        None => None,
+    };
     let commits: Vec<Value> = log.unwrap_or_default().lines().filter_map(commit_row).collect();
     json!({
+        "user_facing": user_facing,
         "builds_ahead": builds_ahead,
         "basis": name,
         "since": since,
@@ -722,6 +826,33 @@ android {
     }
 }
 "#;
+
+    #[test]
+    fn only_changes_that_reach_users_count() {
+        for p in ["app/src/main/res/raw/readme.md", "src/main/java/A.kt", "Sources/App/View.swift", "web/app.js"] {
+            assert!(user_facing_path(p), "{p}");
+        }
+        for p in [
+            "docs/SPEC.md",
+            "app/build.gradle.kts",
+            "app/src/test/java/ATest.kt",
+            "README.md",
+            ".github/workflows/ci.yml",
+            "",
+        ] {
+            assert!(!user_facing_path(p), "{p}");
+        }
+        let patch = |file: &str, line: &str| {
+            format!("\ndiff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n{line}\n")
+        };
+        let kt = "app/src/main/java/A.kt";
+        assert!(patch_reaches_users(&patch(kt, "+val x = 1")));
+        assert!(!patch_reaches_users(&patch(kt, "-// 옛 경로\n+// 새 경로\n+")), "주석만");
+        assert!(!patch_reaches_users(&patch("app/build.gradle.kts", "+val x = 1")), "빌드 설정");
+        assert!(patch_reaches_users(
+            "diff --git a/app/src/main/res/i.png b/app/src/main/res/i.png\nBinary files a/x and b/x differ\n"
+        ));
+    }
 
     #[test]
     fn parses_git_count_gradle_and_ignores_comment_lines() {

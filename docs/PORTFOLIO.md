@@ -65,6 +65,9 @@ advice_model = "glm-5.3"
 [portfolio.models]                     # 자가 관리 섹션별 모델 (없는 섹션은 위 분석 모델)
 code_review = "claude/claude-opus-5-5" # judge · reviews · code_review · research · discover · planning
 
+[portfolio.efforts]                    # 섹션별 생각 깊이 low|medium|high|xhigh|max (없는 섹션은 마지막에 쓴 값)
+growth = "medium"
+
 [portfolio.aside]                      # 웹 조사(경쟁 제품·새 제품)를 Aside 브라우저 에이전트에게 (aside CLI)
 enabled = false                        # 없으면 aside 가 설치돼 있을 때 켬
 model = "openai/gpt-5.6-sol"           # 비면 Aside 기본
@@ -76,6 +79,8 @@ effort = "high"                        # off|minimal|low|medium|high|xhigh|max|u
 | 파일 | 내용 |
 | --- | --- |
 | `revenue/admob-daily.json` | `{updated_at, days: {"YYYY-MM-DD": {"<admob app id>": {"e": USD, "i": 노출}}}}` (기존 형식 그대로, 날짜 단위 병합) |
+| `revenue/acquisition.json` | `{updated_at, days: {"<패키지>": {"YYYY-MM-DD": {visitors, acquisitions, installs, uninstalls, active}}}, sources: {"<패키지>": {"YYYY-MM": [{source, term, visitors, acquisitions}]}}}` (Play 스토어 유입, 받은 달은 통째로 바꾼다) |
+| `monitor/outcomes.json` | 나간 제안 `{"<할 일 id>": {product, title, kind, metric, shipped, package, admob_app_id}}` (성적표의 기준일) |
 | `monitor/facts.json` | 마지막 수집 결과 (아래 `products[]` 의 store·vitals·reviews 부분과 수집 시각·오류) + `issues: {"<이슈 주소>": {closed, state, checked_at, error}}` (열린 할 일이 가져온 GitHub·Linear 이슈 상태, 한 번에 최대 30개, 한 건 15초 제한, 실패하면 지난 값 + error) |
 | `monitor/latest.json` | 마지막 신호·조언 보고서 (+ 날짜별 사본 `monitor/YYYY-MM-DD.json`) |
 | `monitor/state.json` | `{dismissed: {"<advice id>": ts}, last_refresh, last_advice}` |
@@ -98,7 +103,7 @@ effort = "high"                        # off|minimal|low|medium|high|xhigh|max|u
     "products": 16, "live": 12,
     "revenue_7d": 0.42, "revenue_prev_7d": 0.31,      // USD, AdMob 없으면 null
     "sales_7d": [{ "currency": "KRW", "d7": 13000, "prev7": 9000 }],  // 판매(Play 판매 보고서·직접 적은 판매) 통화별, 없으면 []
-    "unreleased": 4,          // 미배포 변경이 있는 제품 수
+    "unreleased": 4,          // 사용자에게 닿는 미배포 변경이 있는 제품 수
     "in_progress": 7,         // BUILD·REVIEW·SHIP_READY 할 일 수
     "needs_you": 3            // REVIEW·SHIP_READY 할 일 + 충돌 + 대기 중 위임
   },
@@ -130,9 +135,17 @@ effort = "high"                        # off|minimal|low|medium|high|xhigh|max|u
       "since": "104" | "2026-10-01" | "v1.3.0" | null,
       "commits": [{ "hash": "…", "date": "2026-10-27", "title": "…" }],  // 최근 것 먼저, 최대 recent_commits
       "count": 12,                           // 전체 개수 (commits 는 잘릴 수 있다)
+      "user_facing": 3 | null,               // 그중 앱에 들어가는 파일을 고친 커밋 수 (문서·테스트·빌드 설정 제외, 10개 이하면 주석만 바뀐 것도 제외). null = 모름
       "ready_changes": [{ "id": "…", "name": "…", "status": "SHIP_READY" }]  // 출시 대기 할 일
     } | null,
     "sales": { "currency": "KRW", "d7": 13000, "prev7": 9000, "d30": 41000, "orders30": 12, "daily": [/* 30일 */] },  // 판매 기록이 있으면 (가장 큰 통화, 대표·구성 패키지 모두)
+    "orders": { "d7": 2, "prev7": 1, "d30": 6, "amounts30": { "KRW": 20000, "EUR": 2.00 } },  // 판매 기록이 있으면: 통화와 상관없는 주문 수, 30일 통화별 금액
+    "acquisition": {                         // 스토어 유입 기록이 있으면 (기록된 마지막 날 until 부터 28일)
+      "until": "2026-10-24", "visitors28": 200, "visitors_prev28": 100, "acquisitions28": 50, "acquisitions_prev28": 20,
+      "conversion": 0.25, "conversion_prev": 0.2, "installs28": 60, "uninstalls28": 10, "active_devices": 80,
+      "top_sources": [{ "source": "Google Play search", "term": "…", "visitors": 10, "acquisitions": 3 }],
+      "visitors_source_hidden": 30         // 방문이 적어 Google 이 경로를 가린 방문자 수 (최근 두 달)
+    },
     "revenue": {                             // admob_app_id 가 있고 기록이 있으면
       "d7": 0.12, "prev7": 0.08, "d30": 0.40, "impressions7": 140, "impressions14": 260,
       "daily": [0.01, 0.0, …]                // 최근 30일, 오래된 것부터
@@ -199,6 +212,10 @@ Google Play 판매 보고서(Cloud Storage 버킷의 `sales/salesreport_YYYYMM.z
 - `POST /v1/portfolio/sales` body `{date: "YYYY-MM-DD", product: "<제품 id>", amount, currency: "KRW", source?, note?}` → `{ok, entry}` (직접 적은 판매)
 - `DELETE /v1/portfolio/sales/{id}` → `{ok}` (직접 적은 것만)
 
+### 스토어 유입
+
+판매와 같은 버킷에서 앱마다 `stats/store_performance/store_performance_<패키지>_YYYYMM_traffic_source.csv`(방문·설치·유입 경로·검색어)와 `stats/installs/installs_<패키지>_YYYYMM_country.csv`(설치·삭제·활성 기기)를 수집 때 읽는다. 이번 달과 지난달은 매번, 그 전달은 기록이 없을 때만. 서비스 계정에 앱 정보 보기 권한이 있어야 하고, 없으면 수집 오류로 남는다. 보고서는 며칠 늦게 올라온다.
+
 ### `GET /v1/portfolio/advice`
 
 ```jsonc
@@ -207,14 +224,14 @@ Google Play 판매 보고서(Cloud Storage 버킷의 `sales/salesreport_YYYYMM.z
     "signals": [{ "key": "pending:sample-app:105", "product": "sample-app" | null,
                   "severity": "high" | "medium" | "low", "title": "…", "detail": "…" }],
     "advice": [{ "id": "a1b2c3d4e5f6", "product": "sample-app" | null,
-                 "kind": "revenue" | "feature" | "error" | "release" | "work",
+                 "kind": "revenue" | "marketing" | "store" | "pricing" | "feature" | "error" | "release" | "work",
                  "impact": "high" | "medium" | "low",
                  "title": "…", "why": "…", "action": "…" }],
     "errors": [] } | null }
 ```
 숨긴 조언은 빠진다.
 
-규칙 신호 (비용 0): 라이브인데 테스트 광고 ID · 라이브 Android 앱의 출시 준비물 누락(`assets`, 앱 폴더와 이름이 같은 위 폴더에서 `privacy` 가 든 html·md, `store-listing*` 또는 등록정보 기록·기본값, `feature-graphic*.png` 를 찾는다. `app`·빌드 폴더는 보지 않는다) · 새 빌드가 프로덕션에 안 나감 · 7일 수익 반토막 · 14일 노출 0 · 크래시율 1% 이상 / ANR 0.47% 이상 · 별점 3 이하 리뷰 · 14일 넘게 멈춘 진행 중 할 일 · 기한 지난 마일스톤 · 출시 대기 할 일 방치(7일+) · xita cli 가 시작(`xita_work_start`)하고 4~14일 그대로인 진행 중 할 일(`agent-stall`) · 가져온 이슈가 닫혔는데 아직 IDEA·PLAN·BUILD·PAUSED 인 할 일(`issue-closed`, GitHub 는 `GET /repos/{o}/{r}/issues/{n}`, Linear 는 토큰이 있을 때 `issue(id)`).
+규칙 신호 (비용 0): 라이브인데 테스트 광고 ID · 라이브 Android 앱의 출시 준비물 누락(`assets`, 앱 폴더와 이름이 같은 위 폴더에서 `privacy` 가 든 html·md, `store-listing*` 또는 등록정보 기록·기본값, `feature-graphic*.png` 를 찾는다. `app`·빌드 폴더는 보지 않는다) · 사용자에게 닿는 새 빌드가 프로덕션에 안 나감(`user_facing` 이 0 이면 내지 않는다) · 7일 수익 반토막 · 지난주 3건 이상 팔리다 이번 주 0건(`orders-drop`) · 28일 스토어 방문 20명 미만(`no-traffic`, 이때 노출 0 신호는 내지 않는다) · 방문 50명 이상인데 설치 15% 미만(`low-conv`) · 14일 노출 0 · 크래시율 1% 이상 / ANR 0.47% 이상 · 별점 3 이하 리뷰 · 14일 넘게 멈춘 진행 중 할 일 · 기한 지난 마일스톤 · 출시 대기 할 일 방치(7일+) · xita cli 가 시작(`xita_work_start`)하고 4~14일 그대로인 진행 중 할 일(`agent-stall`) · 가져온 이슈가 닫혔는데 아직 IDEA·PLAN·BUILD·PAUSED 인 할 일(`issue-closed`, GitHub 는 `GET /repos/{o}/{r}/issues/{n}`, Linear 는 토큰이 있을 때 `issue(id)`).
 
 ### `POST /v1/portfolio/analyze`
 
@@ -222,7 +239,7 @@ Google Play 판매 보고서(Cloud Storage 버킷의 `sales/salesreport_YYYYMM.z
 // body (모두 선택)
 { "product": "sample-app", "provider": "zai", "model": "glm-5.3" }
 ```
-AI 로 분석해 조언을 새로 만든다. `product` 를 주면 그 제품만 깊게(수익·기능·오류·출시 제안), 없으면 포트폴리오 전체 우선순위. provider/model 이 없으면 settings `[portfolio] advice_*`, 그것도 없으면 기본 선택. 모델에 보내는 것: 제품 이름·종류·상태·버전·수익 수치·바이탈·오류 이슈·최근 리뷰 문장·진행 중 작업·규칙 신호 (키·경로·코드는 보내지 않는다). AI 가 실패하면 규칙 신호로 만든 조언을 돌려주고 `source: "rule"`, `errors` 에 사유. 응답은 `GET /v1/portfolio/advice` 와 같다. 제품 분석 결과는 `report.advice` 에서 그 제품 조언을 바꿔 끼운다.
+AI 로 분석해 조언을 새로 만든다. `product` 를 주면 그 제품만 깊게(수익·기능·오류·출시 제안), 없으면 포트폴리오 전체 우선순위. provider/model 이 없으면 settings `[portfolio] advice_*`, 그것도 없으면 기본 선택. 모델에 보내는 것: 제품 이름·한 줄 설명·확정된 결정 제목·종류·상태·버전·수익 수치·주문 수와 금액·스토어 유입·바이탈·오류 이슈·최근 리뷰 문장·진행 중 작업·규칙 신호 (키·경로·코드는 보내지 않는다). AI 가 실패하면 규칙 신호로 만든 조언을 돌려주고 `source: "rule"`, `errors` 에 사유. 응답은 `GET /v1/portfolio/advice` 와 같다. 제품 분석 결과는 `report.advice` 에서 그 제품 조언을 바꿔 끼운다.
 
 ### `POST /v1/portfolio/advice/{id}/dismiss`
 
@@ -239,10 +256,11 @@ PUT body 는 `settings` 객체 또는 `{settings: {...}}` (보낸 키만 바꾼�
 
 ### 섹션별 모델 (`/v1/portfolio/models`)
 
-- `GET` → `{base: "provider/model"|null, auto_research, sections: [{id, label, hint, value, recommended, why, toggle, enabled}], aside: {installed, enabled, model, effort, efforts, models, recommended}}`
+- `GET` → `{base: "provider/model"|null, auto_research, efforts, sections: [{id, label, hint, value, effort, recommended, why, toggle, enabled}], aside: {installed, enabled, model, effort, efforts, models, recommended}}`
 - `recommended` 는 섹션마다 정한 선호 순서(예: 코드 리뷰 claude-opus-5-5 → claude-fable-5-2 → deepseek-v4-pro …)에서 연결된 provider 에 있는 첫 모델 (`provider/model`, 없으면 null), `why` 는 그 이유. 보여 주기만 하고 저절로 정하지 않는다.
 - `aside.models` 는 Aside 가 주는 모델(`aside/<id>`) 목록, `aside.recommended` 는 웹 조사 추천(`aside/claude-sonnet-5`). aside CLI 에 목록 명령이 없어 데몬이 목록을 든다.
 - `PUT {section, value}` → 그 섹션 모델 (`value` 는 있는 `provider/model`, 빈 값은 분석 모델 따름). `PUT {aside: {enabled?, model?, effort?}}` → Aside 설정. 응답은 GET 과 같다.
+- `PUT {section, effort}` → 그 섹션의 생각 깊이 (`low`·`medium`·`high`·`xhigh`·`max`, settings.toml `[portfolio.efforts]`). 빈 값은 마지막에 쓴 값. 섹션 모델·분석 모델·대체 모델에 모두 적용하고, 모델이 지원하지 않으면 한 단계씩 낮춘다.
 - `PUT {section, enabled}` → 섹션 켜기·끄기 (settings.toml `[portfolio] sections_off`, `toggle: false` 인 기획 위저드는 안 됨). `PUT {auto_research}` → 자동 조사 전체 (`auto_research = false` 면 섹션 전부와 크래시·조언 제안을 쉬고 출시·버전 맞추기만).
 - 섹션 모델 → 분석 모델 → 모델 대체 순서로 묻는다 (같은 모델은 한 번). 기획 위저드는 `planning` 섹션.
 
@@ -296,20 +314,25 @@ xita cli `xita connect` · `/models` 와 같은 코드(`xita_harness::connect`)�
 1. 출시 동기화: Play production versionCode ≥ 출시의 대상 빌드(`version_code` 필드 → notes 의 "versionCode N" → 이름이 로컬 버전이고 스토어가 로컬을 따라잡음)면 RELEASED(`complete_release`), 출시의 `change_ids` 할 일은 SHIPPED. 스토어 = 로컬 빌드면 제품 `version` 을 로컬 버전 이름으로.
 2. 할 일 정리: 제품마다 열린 할 일(최대 25)과 최근 90일 커밋·스토어/로컬 빌드를 분석 모델에 보내 끝남·불필요·유지를 받는다. 확신 `autopilot_confidence`(기본 0.8) 이상만: 끝남 → 스토어에 나갔으면 SHIPPED, 아니면 SHIP_READY / 불필요(+0.05) → CANCELLED. 할 일 목록이 같으면 24시간에 한 번. 한 바퀴 최대 20건.
 3. 리뷰: 별점 3 이하 새 리뷰를 묶어 할 일(IDEA, `source: autopilot:review`) 최대 3개/제품.
-4. 조언: 효과 큼(high)인 수익·오류·기능·출시 조언을 할 일(IDEA, `source: autopilot:advice`, `source_key` 로 한 번만, 숨긴 조언 제외).
+4. 조언: 효과 큼(high)인 조언(진행 관리 `work` 제외)을 할 일(IDEA, `source: autopilot:advice`, `source_key` 로 한 번만, 숨긴 조언 제외).
 5. 품질: Play 바이탈 이슈(보고 많은 순 2개/제품)를 "크래시 수정" 할 일로. 저장소에 새 커밋이 있으면(하루 한 번) 지난번 리뷰한 커밋부터(처음은 14일) 변경분(최대 24,000자, 잠금 파일·이미지·빌드 산출물 제외)을 AI 코드 리뷰 → 높음·중간 결함을 "결함:" 할 일로(`source: autopilot:quality`, 파일:줄 포함).
 6. 경쟁 제품(제품마다 주 1회, 한 바퀴에 오래 안 본 3개까지): 제품 문서(xita 제품 문서·workspace 문서(`product` 가 이 제품인 artifact, 등록정보 제외)·저장소 README·docs·이름이 같은 위 폴더의 README·docs·Play 설명)로 먼저 제품 성격(분류·하는 일·사용자·차별점·찾는 플랫폼·플랫폼별 기능 검색어)을 정리한다(문서가 바뀔 때만 다시, `monitor/state.json` 의 `profiles`). 그 검색어로 Google Play(4)·App Store(4)·Mac App Store(3)를 찾고, Aside 가 켜져 있으면 웹·데스크톱까지 실제 페이지를 열어 가격·평점·불만·강점을 모은다(한 바퀴의 제품들을 동시에, 하나당 최대 15분). 같은 제품은 Play 패키지·App Store id·주소로 하나로 합치고 번호(`c1`…)를 붙인다. 분석 모델이 같은 일을 하지 않는 후보를 번호로 버리고(`relevant`) 비교 → 할 일 최대 2개/제품(`source: autopilot:competitor`), 플랫폼별 표·불만·시장 메모는 인사이트(SECONDARY, `<id>-i-competitors-<날짜>`).
 6-1. 이슈 정리(섹션 `issues`): 제품마다 GitHub 저장소(토큰 없으면 공개 저장소만)와 Linear 프로젝트의 열린 이슈를 읽어, 목록이 바뀌었고 마지막 정리 뒤 하루가 지났으면 중복 묶음·오래된 이슈·우선순위를 인사이트(`<id>-i-issues-<날짜>`)로, 아직 할 일이 아닌 중요한 이슈를 할 일(최대 3개/제품, `source: autopilot:issues`, `source_url` 에 이슈 주소)로 제안한다. 이슈 쪽에는 아무것도 쓰지 않는다. 상태는 `monitor/state.json` 의 `issues_seen`.
 7. 새 제품(주 1회): GitHub 주간 트렌딩·Hacker News Show HN(최근 7일, 40점 이상)·App Store 한국 유료·무료 상위 25·Aside 웹 신호(Product Hunt·스토어 급상승·커뮤니티 요청)·경쟁 조사 기록과 포트폴리오를 보고 아이디어 최대 3개를 메모함(`kind: product-idea`)에 담는다. 메모의 "기획 시작"이 `POST /v1/plans {idea}` 로 기획 위저드를 연다.
+8. 성장 담당(섹션 `growth`, 2026-12-22): 운영 중(`PRODUCTION`) 제품마다 주 1회, 한 바퀴에 3개까지(팔리거나 방문이 많은 것부터). 유입·전환·주문·광고 수익·라이브 스토어 문구·최근 경쟁 조사·확정된 결정·지난 제안의 성적표를 보고 병목 하나(유입·설치 전환·수익화·재사용)를 진단해 인사이트(DERIVED, `<id>-i-growth-<날짜>`)로 남기고, 바로 쓸 초안이 있는 제안을 최대 3개 할 일(`source: autopilot:growth`)로 만든다. 초안이 없는 제안은 버린다. 시각은 `monitor/state.json` 의 `grown`.
 
-구조: 1(출시 동기화)을 먼저 한 뒤 2~7 은 조사원으로 동시에 돈다. 조사원은 쓰지 않고 결과(할 일 제안·이동·인사이트·아이디어·자기 상태 칸)만 돌려준다. 정리 담당이 제안을 모아 이미 있는 할 일·서로와 겹치는 것을 AI(섹션 `triage`)로 합치거나(살린 할 일 의도에 "함께 나온 제안"으로 남김) 빼고, 출처별 상한을 지킨 뒤 분석 잠금을 짧게 잡고 한 번에 쓴다. 합쳐지거나 빠진 제안 열쇠는 `monitor/state.json` 의 `triaged` 에 남아 다시 제안되지 않는다. 정리 AI 가 실패하면 제안을 그대로 쓴다. AI 분석은 웹 조사를 기다리지 않는다. 출처별 새 할 일 상한(한 바퀴): 리뷰 4 · 크래시 4 · 결함 6 · 이슈 6 · 경쟁 제품 8 · 조언 4. 꺼 둔 섹션(`sections_off`)은 빈 결과를 낸다(정리 담당을 끄면 AI 합치기 없이 같은 열쇠·상한만). 분석은 섹션별 모델(`judge`·`reviews`·`code_review`·`issues`·`research`·`discover`·`triage`) → 분석 모델 → 모델 대체 순서.
+성장 담당·경쟁 제품의 할 일에는 `proposal_kind`·`proposal_impact`·`expected`(기대 효과)·`metric`(볼 지표)이 붙고, 보고함 카드와 성적표가 이 값을 쓴다.
+
+구조: 1(출시 동기화)을 먼저 한 뒤 2~8 은 조사원으로 동시에 돈다. 조사원은 쓰지 않고 결과(할 일 제안·이동·인사이트·아이디어·자기 상태 칸)만 돌려준다. 정리 담당이 제안을 모아 이미 있는 할 일·서로와 겹치는 것을 AI(섹션 `triage`)로 합치거나(살린 할 일 의도에 "함께 나온 제안"으로 남김) 빼고, 출처별 상한을 지킨 뒤 분석 잠금을 짧게 잡고 한 번에 쓴다. 합쳐지거나 빠진 제안 열쇠는 `monitor/state.json` 의 `triaged` 에 남아 다시 제안되지 않는다. 정리 AI 가 실패하면 제안을 그대로 쓴다. AI 분석은 웹 조사를 기다리지 않는다. 출처별 새 할 일 상한(한 바퀴): 리뷰 4 · 크래시 4 · 결함 6 · 이슈 6 · 경쟁 제품 8 · 조언 4 · 성장 6. 꺼 둔 섹션(`sections_off`)은 빈 결과를 낸다(정리 담당을 끄면 AI 합치기 없이 같은 열쇠·상한만). 분석은 섹션별 모델(`judge`·`reviews`·`code_review`·`issues`·`research`·`growth`·`discover`·`triage`) → 분석 모델 → 모델 대체 순서.
 
 모든 쓰기는 journal 에 남는다. 증거 기반 출시·SHIPPED 는 정책표 승인을 거치지 않는다 (사실을 근거로).
 - `GET /v1/portfolio/autopilot` → `{enabled, running, last, result, recent: [{at, kind: release|move|version|new|judge|review|research|idea|triage|undo, product, target, name, from, to, reason, by, op_id}]}` (`monitor/autopilot.jsonl`)
 - 마친 일 규칙 정리(2026-12-09): 작업 결과(review 문서 `{할 일 id}-r{n}`, 필드 `change`)가 있는 REVIEW·SHIP_READY 할 일은 origin 과 상관없이 모델 판정 없이 SHIPPED 로 닫는다(`by: rule`, 근거에 가장 최근 review id, 한 번에 20개까지). 한 바퀴는 출시 동기화와 함께 매 바퀴(하루 제한 무관), 자동정리는 AI 판정 앞에 돈다. 수집 주기와 따로 `close_hours`(기본 1시간)마다도 이 정리만 돈다(`autopilot = false` 면 쉼, 상한 없이 남은 게 없을 때까지). AI 판정(2번)은 IDEA·PLAN·BUILD 만 본다. 둘 다 이동 뒤 보고함에서 연결 할 일이 끝난 처리 보고를 확인 처리한다. 닫히기 전에도 이런 할 일은 `totals.in_progress·needs_you` 와 앱·웹 할 일 목록에서 에이전트 기록처럼 기본 숨긴다.
-- `POST /v1/portfolio/autopilot` → 지금 한 바퀴를 뒤에서 시작 (수집 없이 마지막 값으로, 몇 분). 응답·`GET` 의 `running`, 끝나면 `result: {synced, closed, judged, desk_done, new_tasks, crashes, defects, from_competitors, from_advice, from_reviews, product_ideas, errors}`
+- `POST /v1/portfolio/autopilot` → 지금 한 바퀴를 뒤에서 시작 (수집 없이 마지막 값으로, 몇 분). 응답·`GET` 의 `running`, 끝나면 `result: {synced, closed, judged, desk_done, new_tasks, crashes, defects, from_competitors, from_growth, from_advice, from_reviews, product_ideas, errors}`
 - `POST /v1/portfolio/autopilot/undo` `{op_id}` → 그 쓰기를 되돌린다
-- 보고함(`GET /v1/desk`)이 이 기록을 나누는 법(2026-12-22): 자동 조사가 만든 제안(`kind: new` 이면서 `by: autopilot:*`, `kind: idea`)은 `decide` 의 제안 카드로 온다(할 일이 아이디어 단계인 동안, 최근 14일). 바뀐 것 없는 판정과 결함 없는 코드 리뷰는 빼고, 나머지는 `reports` 의 `type: record` 로 온다. 화면은 record 를 글 한 묶음으로 보이고 `counts.reports` 도 묶음을 1건으로 센다. 제안 카드의 '할 일로'는 이미 있는 할 일을 소유자 것으로 올리고, 삭제는 그 할 일을 취소, 다시 꺼내기는 되살린다
+- 보고함(`GET /v1/desk`)이 이 기록을 나누는 법(2026-12-22): 자동 조사가 만든 제안(`kind: new` 이면서 `by: autopilot:*`, `kind: idea`)은 `decide` 의 제안 카드로 온다(할 일이 아이디어 단계인 동안, 최근 14일). 바뀐 것 없는 판정과 결함 없는 코드 리뷰는 빼고, 나머지는 `log` 의 `type: record` 로 온다. `log` 는 확인을 요구하지 않고 어떤 숫자에도 세지 않으며 14일 뒤 저절로 빠진다. 새 제안은 매출에 가까운 종류·영향 순으로 5개(제품마다 2개, 같은 종류는 하나)까지만 `decide` 에, 나머지는 `backlog` 에 준다. 진행 관리(`work`, high 제외)·영향 낮은 배포 안내·제목이 '점검·확인·모니터링'으로 끝나는 제안은 올리지 않는다. `reports` 에는 실패했거나 보고의 '남은 일'에 소유자가 정할 것이 있는 처리만 남고, 나머지는 스스로 `done` 이 된다. 카드에는 `expected`·`metric` 이 붙는다. `outcomes: [{change, product, title, kind, metric, shipped, days, measure: visitors|acquisitions|orders|ad_usd, verdict: better|worse|same|unclear|measuring, before?, after?}]` 는 나간 제안의 앞뒤 같은 기간(7~28일) 수치, `paused` 는 자동 조사가 꺼져 있는지다.
+- 승인과 실행: `POST /v1/desk/advice/{id}` `{action: "process", ship: true}` 는 스토어 문구 업로드(이미지 제외)와 프로덕션 배포(심사 제출)까지 승인한다. 처리 세션은 바깥 작업이 막힌 채로 돌고, 보고 끝의 `ship` 블록에 적은 것만 턴이 성공했을 때 데몬이 올린다. 커밋하지 않은 변경이 있거나 앱 이름에 가격·홍보 문구가 있으면 올리지 않고 실패로 보고한다. 올리면 할 일에 `live_at` 을 적는다. `ship` 이 없으면 로컬 커밋까지만. xita 웹이 꺼져 있으면 `ship` 은 같은 맥에서만 받는다. 가격 변경·유료 광고·외부 게시는 하지 않고 초안을 남은 일에 적는다
+- 제안 카드의 '할 일로'는 이미 있는 할 일을 소유자 것으로 올리고, 삭제는 그 할 일을 취소, 다시 꺼내기는 되살린다
 - `POST /v1/portfolio/tidy` body `{provider, model, effort, instruction, product}` (모두 선택, 빈 값 = xita 기본값·전체 제품) → **할 일 정리만** 뒤에서 시작한다. 수집·리뷰·조사 없이 마지막 값으로 판정하되 하루 제한(`JUDGE_HOURS`)을 건너뛰고, 고른 모델·effort 와 추가 지시(`owner_instruction`)를 판정에 싣는다. `product` 를 주면 그 제품만. 응답은 `GET /v1/portfolio/autopilot` 과 같은 모양이고 `running` 도 같이 쓴다(한 바퀴와 겹치지 않는다). 이동은 같은 journal 경로라 `autopilot/undo` 로 되돌릴 수 있고 `recent` 에 `judge`·`move` 로 쌓인다. 설정 `[autopilot] enabled` 와 무관하게 돈다(사람이 누른 것). AI 판정 전에 위 마친 일 규칙 정리를 먼저 하므로 모델이 없어도 그 부분은 된다(결과에 `closed`). xita 데스크탑·xita 웹의 '할 일'·'보고함' 자동정리 버튼은 입력 시트 없이 빈 본문으로 부른다(2026-12-09).
 
 ### 배포 (`/v1/deploy/*`)

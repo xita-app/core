@@ -94,6 +94,27 @@ pub fn problems(l: &Listing) -> Vec<String> {
     out
 }
 
+/* 앱 이름의 가격·홍보·순위 문구 (새, 2026-12-22)
+ * 변경 전 정책: 빈칸·글자 수만 검사했다. 사람이 올리기 전에 문구를 읽는다고 보았다.
+ * 변경 후 정책: 앱 이름에 가격·홍보·순위를 나타내는 말이 있으면 언어별로 알려 준다. 저장과 사람이 직접 하는 업로드는 막지 않고,
+ *   보고함에서 승인한 처리가 자동으로 올릴 때만 막는다.
+ * 변경 이유: Google Play 메타데이터 정책이 앱 이름의 가격·홍보·순위 문구를 금지한다. 자동 업로드가 정책 위반을 내지 않게 한다.
+ * 영향 범위: 보고함 승인 처리의 스토어 문구 업로드. 단어로만 거르므로 정책 전체를 보장하지는 않는다. */
+pub fn title_claims(l: &Listing) -> Vec<String> {
+    const PARTS: &[&str] =
+        &["무료", "할인", "광고", "구독 없", "최저가", "1위", "인기", "無料", "広告", "₩", "$", "#1"];
+    const WORDS: &[&str] = &["free", "ads", "ad", "sale", "discount", "best", "top"];
+    l.iter()
+        .filter_map(|(lang, t)| {
+            let title = t.title.to_lowercase();
+            let part = PARTS.iter().find(|p| title.contains(**p));
+            let hit =
+                part.or_else(|| WORDS.iter().find(|w| title.split(|c: char| !c.is_alphanumeric()).any(|x| x == **w)))?;
+            Some(format!("{lang} 앱 이름에 Play 가 금지하는 가격·홍보 문구가 있습니다: {hit}"))
+        })
+        .collect()
+}
+
 /// 등록정보 전체를 제품 레코드로 저장한다
 pub fn save(ws: &Workspace, product: &str, listing: &Listing, summary: &str) -> Result<Written> {
     if ws.read("product", product)?.is_none() {
@@ -146,6 +167,21 @@ pub fn set_lang(ws: &Workspace, product: &str, lang: &str, patch: Patch) -> Resu
 mod tests {
     use super::*;
     use crate::store::tests::tmp_ws;
+
+    #[test]
+    fn price_and_promotion_words_in_the_title_are_found() {
+        let claims = |title: &str| {
+            let t = Text { title: title.into(), short: "광고 없음".into(), ..Text::default() };
+            title_claims(&Listing::from([("ko-KR".to_string(), t)])).len()
+        };
+        for bad in ["회전 잠금, 광고·구독 없음", "무료 번역", "Level Tool - No Ads", "FREE scanner", "메모 ₩1,400"]
+        {
+            assert_eq!(claims(bad), 1, "{bad}");
+        }
+        for ok in ["화면 회전 고정: 앱별 회전 잠금", "Freeze Frame", "Desktop Clock", "Shadow Reader"] {
+            assert_eq!(claims(ok), 0, "{ok}: 짧은 설명과 낱말 일부는 보지 않는다");
+        }
+    }
 
     fn with_product(id: &str) -> Workspace {
         let ws = tmp_ws();

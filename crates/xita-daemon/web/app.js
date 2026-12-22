@@ -130,7 +130,7 @@ const APP_TYPES = [
 ]
 const appTypeLabel = (t) => (APP_TYPES.find(([k]) => k === t) || [null, '종류 미정'])[1]
 
-const ADVICE_KIND = { revenue: '수익', feature: '기능', error: '오류', release: '출시', work: '작업' }
+const ADVICE_KIND = { revenue: '수익', marketing: '마케팅', store: '스토어', pricing: '가격', feature: '기능', error: '오류', release: '출시', work: '작업' }
 const IMPACT = { high: ['효과 큼', 'var(--red)'], medium: ['효과 중간', 'var(--orange)'], low: ['효과 작음', 'var(--gray)'] }
 
 const EVENT_LABEL = {
@@ -836,11 +836,19 @@ function analyzeButton(productId, label) {
  * 변경 이유: 소유자가 AI 팀의 팀장으로 제안·보고를 받고 결정하게 — 표시만 하던 제안 카드가 너무 단순했다 (소유자 2026-11-13).
  *   xita 데스크탑 보고함과 같은 구성·문구다.
  * 영향 범위: `/v1/desk*`·자동 정리 되돌리기·분석 API 를 부른다. 현황 요약 카드·제품 개요 '이 제품 제안'·채팅 위 제안 막대도 같은 카드를 쓴다. */
-const DESK_TABS = [['decide', '결정할 것'], ['working', '처리 중'], ['reports', '확인할 보고'], ['past', '지난 것']]
+/* 확인만 누르는 보고 없애기 (변경, 2026-12-22)
+ * 변경 전 정책: 자동 정리 기록이 '확인할 보고'에 쌓여 정할 것이 없어도 확인을 눌러야 했고, 처리 결과도 모두 확인을 기다렸다.
+ *   제안은 온 순서대로 전부 보였고, 즉시 처리는 로컬 커밋에서 멈췄다.
+ * 변경 후 정책: '답할 보고'에는 실패했거나 소유자가 정할 것이 남은 처리만 온다. 자동 정리 기록은 '지난 것' 안에 확인 단추 없이 접어 둔다.
+ *   결정할 것은 매출 효과순 몇 개만 보이고 나머지는 '다음 제안'에 접는다. 기대 효과·볼 지표를 보인다.
+ *   '승인'은 스토어 문구 반영·앱 배포까지, '로컬까지만'은 전처럼 로컬 커밋까지. 나간 제안의 앞뒤 수치는 '지난 것'의 성적표에.
+ * 변경 이유: 의미 없는 확인을 없애고 성장 제안에 집중 (사용자 요청 2026-12-22). xita 데스크탑과 같은 구성·문구.
+ * 영향 범위: 보고함 네 탭, 현황 요약, 제품 개요 '이 제품 제안', 채팅 위 제안 막대. */
+const DESK_TABS = [['decide', '결정할 것'], ['working', '처리 중'], ['reports', '답할 보고'], ['past', '지난 것']]
 const DESK_REASON = { unneeded: '필요 없음', already: '이미 함', wrong: '방향이 틀림' }
 const AP_ICON = { move: 'tasks', new: 'plus', release: 'board', version: 'branch', research: 'search', review: 'check', idea: 'spark', triage: 'inbox', issues: 'clip', judge: 'brain' }
 
-const deskLists = () => DESK_TABS.map(([k]) => [k, state.desk?.[k] || []])
+const deskLists = () => [...DESK_TABS.map(([k]) => k), 'backlog'].map((k) => [k, state.desk?.[k] || []])
 /** 결정할 것 수 = 보고함 제안 (승인·검토 신호는 뺐다 — 플래너 인박스, 2026-11-20. xita 데스크탑과 같은 정의) */
 const deskDecideCount = () => state.desk?.counts?.decide || 0
 /** 보고함 제안 카드 (어느 탭이든) */
@@ -853,7 +861,7 @@ function deskCardOf(id) {
 }
 /** 카드가 든 탭 (목록에 없으면 상태로 짐작) */
 function deskWhere(c) {
-  for (const [k, list] of deskLists()) if (list.some((x) => x.type === 'advice' && x.id === c.id)) return k
+  for (const [k, list] of deskLists()) if (list.some((x) => x.type === 'advice' && x.id === c.id)) return k === 'backlog' ? 'decide' : k
   return { new: 'decide', discussing: 'decide', queued: 'working', processing: 'working', reported: 'reports' }[c.status] || 'past'
 }
 
@@ -895,15 +903,16 @@ function reportHead(text) {
 
 const deskProduct = (p) => (p ? `<a class="small muted" href="#/p/${enc(p)}">${esc(productName(p))}</a>` : '<span class="small faint">제품 없음</span>')
 
-/** 즉시 처리 확인 문구 */
-function processNote(c) {
+/** 승인·로컬 처리 확인 문구. ship = 스토어 반영·배포까지 */
+function processNote(c, ship) {
+  if (ship) return `${c?.product ? `${productName(c.product)}: ` : ''}AI 가 끝까지 실행합니다. 검증을 통과하면 스토어 문구 반영과 앱 프로덕션 배포(심사 제출)까지 합니다. 가격 변경과 돈 쓰는 광고는 하지 않고 초안만 만들어 묻습니다.`
   return `AI 가 ${c?.product ? `${productName(c.product)} 저장소` : 'xita 기본 폴더'}에서 바로 처리하고 보고합니다. 로컬 커밋까지 하고 푸시·배포 같은 바깥 일은 하지 않습니다.`
 }
 
 /** 지난 것의 상태 문구 */
 function pastLabel(c) {
   switch (c.status) {
-    case 'done': return '확인함'
+    case 'done': return '끝남'
     case 'todo': return '할 일로'
     case 'deleted': return `삭제 (${DESK_REASON[c.reason] || c.reason || '이유 없음'})`
     case 'later': return `나중에 (${c.until || '—'})`
@@ -929,7 +938,7 @@ function deskCard(c, where = deskWhere(c)) {
     if (c.status === 'discussing') flags.push('<span class="chip" style="--c:var(--blue)">대화 중</span>')
     if (c.status === 'later') flags.push(`<span class="chip" style="--c:var(--orange)"${c.until ? ` title="${esc(c.until)} 로 미뤘던 제안"` : ''}>다시 올라옴</span>`)
     // 바로 완료 (2026-12-09): 처리·할 일 없이 결정할 것에서 지난 것으로 옮긴다 — 앱 DeskView decideActions 와 같다
-    tools = b('ask', c.session ? '대화 열기' : '물어보기') + b('process', '즉시 처리', 'btn primary sm') + b('todo', '할 일로')
+    tools = b('ask', c.session ? '대화 열기' : '물어보기') + b('approve', '승인', 'btn primary sm') + b('process', '로컬까지만') + b('todo', '할 일로')
       + b('done', '완료') + b('later', '나중에 ▾', 'btn ghost sm') + b('delete', '삭제', 'btn ghost sm danger')
   } else if (where === 'working') {
     body = c.status === 'processing'
@@ -957,8 +966,10 @@ function deskCard(c, where = deskWhere(c)) {
   }
   const why = c.why || c.action
     ? deskFold(`w:${c.id}`, c.why ? `<span class="desk-why">${esc(c.why)}</span>` : '<span class="small muted">할 일 보기</span>',
-      c.action ? `<div class="desk-act"><span class="muted">할 일 · </span>${esc(c.action)}</div>` : '')
+      c.action ? `<div class="desk-act" style="white-space:pre-wrap"><span class="muted">할 일 · </span>${esc(c.action)}</div>` : '')
     : ''
+  const gain = c.expected && where !== 'working'
+    ? `<div class="small desk-gain"><span class="muted">기대 효과 · </span>${esc(c.expected)}${c.metric ? ` <span class="muted">(볼 지표: ${esc(c.metric)})</span>` : ''}</div>` : ''
   const panel = where !== 'working' && state.deskPanel === c.id ? deskDeletePanel(c) : ''
   const err = state.deskErr.get(c.id)
   return `<div class="desk-card" style="--c:${impColor}" data-card="${esc(c.id)}" data-status="${esc(c.status)}" data-ctx="desk" data-id="${esc(c.id)}">
@@ -968,7 +979,7 @@ function deskCard(c, where = deskWhere(c)) {
       ${deskProduct(c.product)}<span class="spacer"></span>${when ? `<span class="small faint"${stamp(whenIso) ? ` title="마지막 수정 ${esc(stamp(whenIso))}"` : ''}>${esc(when)}</span>` : ''}
     </div>
     <div class="desk-title">${esc(c.title)}</div>
-    ${why}${body}${panel}
+    ${why}${gain}${body}${panel}
     ${err ? `<div class="desk-err">${esc(err)}</div>` : ''}
     ${panel ? '' : `<div class="desk-tools">${tools}</div>`}
   </div>`
@@ -1010,7 +1021,7 @@ function deskRecord(r) {
       ${detail.length ? deskFold(k, '<span class="small">자세히</span>', `<div class="small desk-rec-detail">${detail.join(' · ')}</div>`) : ''}
       ${err ? `<div class="desk-err">${esc(err)}</div>` : ''}
     </div>
-    <div class="desk-tools">${r.op_id ? `<button type="button" class="btn ghost sm" data-act="desk-undo" data-op="${esc(r.op_id)}" data-key="${esc(r.key)}"${dis}>되돌리기</button>` : ''}<button type="button" class="btn sm" data-act="desk-ack" data-key="${esc(r.key)}"${dis}>확인</button></div>
+    <div class="desk-tools">${r.op_id ? `<button type="button" class="btn ghost sm" data-act="desk-undo" data-op="${esc(r.op_id)}" data-key="${esc(r.key)}"${dis}>되돌리기</button>` : ''}</div>
   </div>`
 }
 
@@ -1029,26 +1040,41 @@ function deskNoteText(r) {
  * 변경 후 정책: 기록을 한 카드에 글로만 모으고 '확인' 하나로 모두 닫는다. 되돌리기·대상 열기는 접힌 '자세히' 안에 둔다.
  *   실제 진행이 필요한 제안은 데몬이 '결정할 것' 카드로 올린다.
  * 변경 이유: 내용만 알리는 보고가 너무 많았다 (사용자 요청 2026-12-22). xita 데스크탑과 같은 구성·문구.
- * 영향 범위: 보고함 확인할 보고, 제품 개요 '이 제품 제안'. */
-function deskNotes(records, scope = 'all') {
+ * 영향 범위: 보고함 확인할 보고, 제품 개요 '이 제품 제안'.
+ * (변경, 2026-12-22) 확인 단추를 없애고 '지난 것'의 접힌 칸으로 옮겼다. 14일이 지나면 저절로 빠진다. */
+function deskNotes(records) {
   if (!records.length) return ''
-  const dis = state.deskBusy.has('*') ? ' disabled' : ''
-  return `<div class="desk-notes">
-    <div class="row"><b>이렇게 작업했습니다</b><span class="small muted">${int(records.length)}건</span><span class="spacer"></span>
-      <button type="button" class="btn sm" data-act="desk-ack-notes" data-keys="${esc(records.map((r) => r.key).join(','))}"${dis}>확인</button></div>
-    <ul>${records.map((r) => `<li>${esc(deskNoteText(r))}</li>`).join('')}</ul>
-    ${deskFold(`notes:${scope}`, '<span class="small">자세히 · 되돌리기</span>', records.map(deskRecord).join(''))}
-  </div>`
+  return `<div class="card section desk-notes">${deskFold('notes', `<b>자동으로 처리한 기록</b> <span class="small muted">${int(records.length)}건 · 확인하지 않아도 됩니다</span>`,
+    `<ul>${records.map((r) => `<li>${esc(deskNoteText(r))}</li>`).join('')}</ul>
+    ${deskFold('notes:detail', '<span class="small">자세히 · 되돌리기</span>', records.map(deskRecord).join(''))}`)}</div>`
 }
 
-/** 확인할 보고: 처리 보고 카드들, 그 아래 내용 보고 묶음 하나 */
-const deskReports = (list, scope) => list.filter((x) => x.type !== 'record').map((c) => deskCard(c, 'reports')).join('')
-  + deskNotes(list.filter((x) => x.type === 'record'), scope)
+const OUTCOME = { better: ['좋아짐', 'var(--green)'], worse: ['나빠짐', 'var(--red)'], same: ['차이 없음', 'var(--gray)'], unclear: ['판단하기엔 적음', 'var(--gray)'], measuring: ['재는 중', 'var(--blue)'] }
+const MEASURE = { visitors: '스토어 방문', acquisitions: '스토어 설치', orders: '판매', ad_usd: '광고 수익' }
+
+/** 나간 제안의 앞뒤 같은 기간 수치 */
+function deskOutcomes(rows) {
+  if (!rows.length) return ''
+  const val = (o, k) => (k === 'ad_usd' ? usd(o?.[k] || 0) : int(o?.[k] || 0))
+  return `<div class="card section desk-outcomes"><div class="card-head"><h3>제안 성적표</h3><span class="small muted">나간 날 앞뒤 같은 기간 비교 · 다른 요인이 섞일 수 있습니다</span></div>
+    <div class="list">${rows.map((o) => {
+      const [label, color] = OUTCOME[o.verdict] || OUTCOME.unclear
+      const detail = o.before ? `${MEASURE[o.measure] || o.measure} ${val(o.before, o.measure)} → ${val(o.after, o.measure)} (${int(o.days)}일씩)` : `${int(o.days)}일째, 7일이 지나면 비교합니다`
+      return `<div class="list-row"><span class="chip" style="--c:${color}">${label}</span><div class="main"><div class="title">${esc(o.title)}</div>
+        <div class="meta">${esc(productName(o.product))} · ${esc(ADVICE_KIND[o.kind] || o.kind)} · ${esc(o.shipped)} 나감 · ${esc(detail)}</div></div></div>`
+    }).join('')}</div></div>`
+}
+
+/** 답할 보고: 실패했거나 소유자가 정할 것이 남은 처리 */
+const deskReports = (list) => list.map((c) => deskCard(c, 'reports')).join('')
 
 function deskDecide(d) {
   const list = d.decide || []
-  return `<div class="card desk-list" data-desk-list="decide">${list.length ? list.map((c) => deskCard(c, 'decide')).join('')
-      : '<div class="empty">지금 결정할 제안이 없습니다. ‘AI 분석’으로 새로 받을 수 있습니다.</div>'}</div>`
+  const next = d.backlog || []
+  const paused = d.paused ? `<div class="card small desk-paused"><b>자동 조사가 꺼져 있습니다.</b> <span class="muted">새 제안이 올라오지 않습니다.</span> <a href="#/settings">설정에서 켜기</a></div>` : ''
+  return `${paused}<div class="card desk-list" data-desk-list="decide">${list.length ? list.map((c) => deskCard(c, 'decide')).join('')
+      : '<div class="empty">지금 결정할 제안이 없습니다. ‘AI 분석’으로 새로 받을 수 있습니다.</div>'}</div>
+    ${next.length ? `<div class="card section">${deskFold('backlog', `<b>다음 제안</b> <span class="small muted">${int(next.length)}개 · 위에서 정하면 차례로 올라옵니다</span>`, `<div class="desk-list">${next.map((c) => deskCard(c, 'decide')).join('')}</div>`)}</div>` : ''}`
 }
 
 function deskPage(tab) {
@@ -1065,19 +1091,20 @@ function deskPage(tab) {
     case 'working': {
       const list = d.working || []
       body = `<div class="card desk-list" data-desk-list="working">${list.length ? list.map((c) => deskCard(c, 'working')).join('')
-        : '<div class="empty">처리 중인 제안이 없습니다. 결정할 것에서 ‘즉시 처리’를 누르면 AI 가 맡아 처리하고 보고합니다.</div>'}</div>`
+        : '<div class="empty">처리 중인 제안이 없습니다. 결정할 것에서 ‘승인’을 누르면 AI 가 맡아 끝까지 처리합니다.</div>'}</div>`
       break
     }
     case 'reports': {
       const list = d.reports || []
-      body = `<div class="row desk-bar"><span class="muted small">AI 가 처리한 보고와 자동 정리 기록입니다. 확인하면 닫힙니다.</span><span class="spacer"></span>
-          ${list.length ? `<button type="button" class="btn sm" data-act="desk-ack-all"${state.deskBusy.has('*') ? ' disabled' : ''}>모두 확인</button>` : ''}</div>
-        <div class="card desk-list" data-desk-list="reports">${list.length ? deskReports(list) : '<div class="empty">확인할 보고가 없습니다.</div>'}</div>`
+      body = `<div class="row desk-bar"><span class="muted small">실패했거나 직접 정할 것이 남은 처리만 옵니다. 문제없이 끝난 처리는 스스로 닫혀 ‘지난 것’으로 갑니다.</span><span class="spacer"></span>
+          ${list.length ? `<button type="button" class="btn sm" data-act="desk-ack-all"${state.deskBusy.has('*') ? ' disabled' : ''}>모두 닫기</button>` : ''}</div>
+        <div class="card desk-list" data-desk-list="reports">${list.length ? deskReports(list) : '<div class="empty">답할 보고가 없습니다.</div>'}</div>`
       break
     }
     case 'past': {
       const list = d.past || []
-      body = `<div class="card desk-list" data-desk-list="past">${list.length ? list.map((c) => deskCard(c, 'past')).join('') : '<div class="empty">지난 결정이 없습니다.</div>'}</div>`
+      body = `${deskOutcomes(d.outcomes || [])}<div class="card desk-list" data-desk-list="past">${list.length ? list.map((c) => deskCard(c, 'past')).join('') : '<div class="empty">지난 결정이 없습니다.</div>'}</div>
+        ${deskNotes(d.log || [])}`
       break
     }
     default: body = deskDecide(d)
@@ -1110,7 +1137,7 @@ function deskSummaryCard() {
   const top = (d?.decide || []).slice(0, 3)
   return `<div class="card section desk-summary">
     <div class="card-head"><h3>보고함</h3>${analyzeButton(null, 'AI 분석')}<a class="btn ghost sm" href="#/desk">보고함 열기</a></div>
-    <div class="desk-nums">${[['decide', '결정할 것'], ['working', '처리 중'], ['reports', '확인할 보고']].map(([k, l]) =>
+    <div class="desk-nums">${[['decide', '결정할 것'], ['working', '처리 중'], ['reports', '답할 보고']].map(([k, l]) =>
       `<a class="desk-num${k === 'decide' && n[k] ? ' hot' : ''}" href="#/desk/${k}" data-desk-num="${k}"><b>${int(n[k] ?? 0)}</b><span>${l}</span></a>`).join('')}</div>
     ${!d ? '<div class="empty">보고함을 불러오지 못했습니다.</div>'
       : top.length ? `<div class="desk-list">${top.map((c) => deskCard(c, 'decide')).join('')}</div>` : '<div class="empty">지금 결정할 제안이 없습니다.</div>'}
@@ -1122,9 +1149,9 @@ function productDeskSection(id) {
   const d = state.desk || {}
   const mine = (x) => x.product === id
   const rows = [
-    ...(d.decide || []).filter(mine).map((c) => deskCard(c, 'decide')),
+    ...[...(d.decide || []), ...(d.backlog || [])].filter(mine).map((c) => deskCard(c, 'decide')),
     ...(d.working || []).filter(mine).map((c) => deskCard(c, 'working')),
-    deskReports((d.reports || []).filter(mine), id),
+    deskReports((d.reports || []).filter(mine)),
   ].filter(Boolean)
   return `<div class="card section" id="desk-product"><div class="card-head"><h3>이 제품 제안</h3><a class="btn ghost sm" href="#/desk">보고함</a>${analyzeButton(id)}</div>
     ${rows.length ? `<div class="desk-list">${rows.join('')}</div>` : '<div class="empty">이 제품에 결정할 제안·보고가 없습니다. ‘이 제품 분석’으로 새로 받을 수 있습니다.</div>'}</div>`
@@ -1137,7 +1164,7 @@ function deskBarHtml(c) {
   const b = (act, label, cls = 'btn sm') => `<button type="button" class="${cls}" data-act="desk-${act}" data-id="${esc(c.id)}"${dis}>${label}</button>`
   let tag = ''
   let tools = ''
-  if (where === 'decide') tools = b('process', '즉시 처리', 'btn primary sm') + b('todo', '할 일로') + b('delete-menu', '삭제 ▾', 'btn ghost sm danger')
+  if (where === 'decide') tools = b('approve', '승인', 'btn primary sm') + b('process', '로컬까지만') + b('todo', '할 일로') + b('delete-menu', '삭제 ▾', 'btn ghost sm danger')
   else if (where === 'working') {
     tag = c.status === 'processing' ? '<span class="chip" style="--c:var(--blue)">처리 중</span>' : '<span class="chip" style="--c:var(--gray)">차례 기다림</span>'
     tools = b('cancel', '멈추기', 'btn ghost sm danger')
@@ -1241,10 +1268,10 @@ async function deskDeleteRecord(key) {
   }
 }
 
-async function deskProcess(id) {
-  if (!confirm(processNote(deskCardOf(id)))) return
-  const r = await deskAct(id, 'process')
-  if (r) toast('처리를 맡겼습니다 — 끝나면 확인할 보고에 올라옵니다', 'ok', { href: '#/desk/working', label: '처리 중 보기' })
+async function deskProcess(id, ship = false) {
+  if (!confirm(processNote(deskCardOf(id), ship))) return
+  const r = await deskAct(id, 'process', { ship })
+  if (r) toast('처리를 맡겼습니다 — 정할 것이 있을 때만 답할 보고에 올라옵니다', 'ok', { href: '#/desk/working', label: '처리 중 보기' })
 }
 
 /** 제안 세션의 채팅으로: 제품이 있으면 그 제품 채팅, 없으면 보고함 대화 */
@@ -3014,7 +3041,8 @@ function sectionModelsCard(sm, providers) {
     ${sm.sections.map((x) => {
       const on = x.enabled !== false && (auto || !x.toggle)
       return `<div class="list-row sec-row"><div class="main"${on ? '' : ' style="opacity:.5"'}><div class="title">${esc(x.label)}</div><div class="meta">${esc(x.hint || '')}</div>${recLine(x.recommended, x.value || '', x.why)}</div>
-      <div class="sec-ctrl"><select name="sec:${esc(x.id)}" data-cur="${esc(x.value || '')}">${opts(x.value || '', x.recommended)}</select>
+      <div class="sec-ctrl${sm.efforts ? ' sec-ctrl-aside' : ''}"><select name="sec:${esc(x.id)}" data-cur="${esc(x.value || '')}">${opts(x.value || '', x.recommended)}</select>
+      ${sm.efforts ? `<select name="eff:${esc(x.id)}" data-cur="${esc(x.effort || '')}" aria-label="${esc(x.label)} 생각 깊이"><option value="">생각 깊이: 기본</option>${sm.efforts.map((e) => `<option value="${esc(e)}"${e === x.effort ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select>` : ''}
       ${x.toggle ? `<input type="checkbox" class="switch" data-act="sec-on" data-id="${esc(x.id)}" aria-label="${esc(x.label)}" ${x.enabled !== false ? 'checked' : ''} ${auto ? '' : 'disabled'}>` : '<span class="switch-gap"></span>'}</div></div>`
     }).join('')}
       <div class="list-row"><div class="main"><div class="title">웹 조사는 Aside 로</div>
@@ -8149,6 +8177,7 @@ const actions = {
     const sid = c?.report?.session || c?.session
     if (sid) openDeskChat(c, sid)
   },
+  async 'desk-approve'(el) { await deskProcess(el.dataset.id, true) },
   async 'desk-process'(el) { await deskProcess(el.dataset.id) },
   async 'desk-reprocess'(el) { await deskProcess(el.dataset.id) },
   async 'desk-todo'(el) {
@@ -8194,10 +8223,8 @@ const actions = {
     else if (item('workbench', id)) await openMemo(id)
     else location.hash = el.dataset.product ? `#/tasks/${enc(el.dataset.product)}` : '#/inbox'
   },
-  async 'desk-ack'(el) { await deskAck({ keys: [el.dataset.key] }, `k:${el.dataset.key}`) },
-  async 'desk-ack-notes'(el) { await deskAck({ keys: el.dataset.keys.split(',') }, '*') },
   async 'desk-ack-all'() {
-    if (!confirm('확인할 보고를 모두 확인 처리할까요? 처리 보고와 자동 정리 기록이 모두 닫힙니다.')) return
+    if (!confirm('답할 보고를 모두 닫을까요? 보고는 지난 것에 남습니다.')) return
     await deskAck({ all: true }, '*')
   },
   async 'desk-undo'(el) {
@@ -8296,7 +8323,7 @@ const actions = {
   async 'tidy'(el) {
     el.disabled = true
     state.autopilot = await api('POST', '/v1/portfolio/tidy')
-    toast('할 일 정리를 뒤에서 돌립니다 — 마친 일은 바로 닫히고, 옮긴 기록은 보고함 \'확인할 보고\'에서 되돌릴 수 있습니다', 'ok')
+    toast('할 일 정리를 뒤에서 돌립니다 — 마친 일은 바로 닫히고, 옮긴 기록은 보고함 \'지난 것\'에서 되돌릴 수 있습니다', 'ok')
     render()
     pollAutopilot()
   },
@@ -8635,6 +8662,9 @@ const forms = {
     for (const el of f.querySelectorAll('select[name^="sec:"]')) {
       if (el.value !== el.dataset.cur) await put('/v1/portfolio/models', { section: el.name.slice(4), value: el.value })
     }
+    for (const el of f.querySelectorAll('select[name^="eff:"]')) {
+      if (el.value !== el.dataset.cur) await put('/v1/portfolio/models', { section: el.name.slice(4), effort: el.value })
+    }
     if (state.sectionModels?.aside?.installed) {
       let model = f.elements.aside_model?.value ?? ''
       if (model === '__custom__') {
@@ -8719,7 +8749,6 @@ document.addEventListener('contextmenu', (ev) => {
     if (deskWhere(c) !== 'working') entries.push({ sep: true }, { label: '삭제…', cls: 'danger', run: () => actions['desk-delete']({ dataset: { id } }) })
     if (!entries.length) return
   } else if (kind === 'deskrec') {
-    entries.push({ label: '확인 — 목록에서 닫기', run: () => actions['desk-ack']({ dataset: { key: id } }) })
     if (row.dataset.op) entries.push({ sep: true }, { label: '되돌리기…', cls: 'danger', run: () => actions['desk-undo']({ dataset: { key: id, op: row.dataset.op } }) })
     entries.push({ sep: true }, { label: '삭제…', cls: 'danger', run: () => deskDeleteRecord(id) })
   } else return

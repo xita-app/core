@@ -16,6 +16,7 @@ use xita_harness::permissions::Mode;
 use xita_loop::Cancel;
 
 use super::{Entry, STOPPED_TEXT, Step, apply, attach_session, now, update};
+use crate::portfolio::{deploy, listing, repo};
 use crate::{Live, Open, Shared, TurnEnd};
 
 /// 보고함이 띄운 턴의 `origin` (지켜보는 화면이 누가 보낸 턴인지 안다)
@@ -155,7 +156,14 @@ impl Exec {
         let res = update(&self.root, |d| {
             let status = d.advice.get(id).map(|e| e.status.clone());
             match status.as_deref() {
-                Some("processing") => apply(d, id, None, Step::Finish { ok, text, session }, "xita", &now())?,
+                Some("processing") => {
+                    // 성공했고 소유자가 정할 것이 없으면 확인을 요구하지 않고 스스로 닫는다 (xita_domain::desk::needs_owner)
+                    let quiet = ok && !xita_domain::desk::needs_owner(&text);
+                    apply(d, id, None, Step::Finish { ok, text, session }, "xita", &now())?;
+                    if quiet {
+                        apply(d, id, None, Step::Done, "xita", &now())?;
+                    }
+                }
                 // 소유자가 먼저 멈췄다: 보고는 그대로, 세션만 채운다
                 Some(_) => {
                     if let Some(e) = d.advice.get_mut(id)
@@ -237,6 +245,9 @@ fn reap(st: &Shared, sid: &str, live: &Arc<Live>) {
 fn kind_label(kind: &str) -> &str {
     match kind {
         "revenue" => "수익 개선",
+        "marketing" => "마케팅",
+        "store" => "스토어 최적화",
+        "pricing" => "가격·유료화",
         "feature" => "기능 제안",
         "error" => "오류 개선",
         "release" => "출시·배포",
@@ -272,6 +283,9 @@ fn facts(id: Option<&str>, product: Option<&str>, name: Option<&str>, repo: Opti
     // 자동 조사 제안은 할 일이 이미 있다 — 같은 할 일을 또 만들지 않게 알려 준다
     if let Some(c) = item["change"].as_str().filter(|c| !c.is_empty()) {
         id_line.push_str(&format!("- 이미 기록된 항목 ID: {c} (새로 만들지 말고 이것을 쓰세요)\n"));
+    }
+    if !s("expected").is_empty() {
+        id_line.push_str(&format!("- 기대 효과: {} (볼 지표: {})\n", s("expected"), or_none(s("metric"))));
     }
     format!(
         "{id_line}- 제품: {product}\n- 저장소: {repo}\n- 종류: {} · 영향: {}\n- 근거(why): {}\n- 제안한 할 일(action): {}",
@@ -311,6 +325,14 @@ pub fn discuss_prompt(
     format!("제안 논의: {title}\n\n{}\n\n{guide}", facts(id, product, name, repo, item))
 }
 
+/* 승인 범위와 보고 규칙 (변경, 2026-12-22)
+ * 변경 전 정책: 즉시 처리는 로컬 커밋에서 멈추고 업로드·배포를 늘 '남은 일'에 적었다. 확인해 달라는 말도 남은 일에 적어,
+ *   정할 것이 없는 보고까지 사람이 닫아야 했다.
+ * 변경 후 정책: 소유자가 끝까지 승인한 처리(ship)는 세션이 보고 끝에 ship 블록으로 올릴 것을 적으면 데몬이 이어서 올린다.
+ *   세션 안의 바깥 작업은 전처럼 막는다. 가격 변경·돈 쓰는 광고·외부 게시는 승인 범위가 아니라 초안과 함께 남은 일에 적는다.
+ *   남은 일에는 소유자가 정하거나 직접 해야 하는 것만 적고, 없으면 '없음'이라 적는다(그러면 보고가 스스로 닫힌다).
+ * 변경 이유: 승인한 제안이 실제로 사용자에게 닿고, 정할 것 없는 보고는 확인을 요구하지 않게 (사용자 요청 2026-12-22).
+ * 영향 범위: 즉시 처리 턴의 프롬프트. ship 이 아니면 바깥 작업 범위는 전과 같다. */
 /// 즉시 처리 턴. 첫 줄이 세션 제목이 된다. 논의 세션을 이으면 그 내용을 반영하라는 줄을 더한다
 pub fn process_prompt(
     id: Option<&str>,
@@ -319,16 +341,158 @@ pub fn process_prompt(
     repo: Option<&str>,
     item: &Value,
     continued: bool,
+    ship: bool,
 ) -> String {
     let title = item["title"].as_str().unwrap_or_default().trim();
     let follow = if continued { "위 논의 내용을 반영해 처리하세요.\n" } else { "" };
+    let outside = if ship {
+        "사용자가 스토어 반영과 앱 배포까지 승인했습니다. 다만 푸시·배포·업로드 명령은 직접 실행하지 마세요. \
+         올릴 것이 있으면 보고 맨 끝에 아래 블록 하나를 적으면 xitad 가 이어서 올립니다.\n\
+         ```ship\n{\"listing\": false, \"deploy\": false, \"notes_ko\": \"\", \"notes_en\": \"\"}\n```\n\
+         앱 이름에는 가격·무료·광고 없음·순위 같은 홍보 문구를 넣지 마세요 (Google Play 정책 위반이라 올리지 않습니다). \
+         listing 은 xita_store_listing_set 으로 스토어 문구를 고쳤을 때만, deploy 는 앱 코드를 고쳐 테스트가 통과하고 \
+         로컬 커밋까지 마쳤을 때만 true 로 적습니다. deploy 면 출시 노트(notes_ko·notes_en)를 사용자가 읽을 말로 채우세요. \
+         올릴 것이 없거나 검증이 실패했으면 블록을 적지 않습니다. \
+         가격·인앱 상품 변경, 돈 쓰는 광고, 계정 설정, DB 변경, 외부 사이트 게시는 승인 범위가 아닙니다. \
+         바로 쓸 수 있는 완성된 초안을 만들어 남은 일에 적으세요."
+    } else {
+        "푸시·배포·스토어 업로드·DB 변경·메시지 전송처럼 바깥에 영향을 주는 일은 하지 말고 남은 일에 적으세요."
+    };
     format!(
         "제안 처리: {title}\n\n{}\n\n{follow}사용자가 이 제안을 지금 처리하라고 했습니다. 결과 보고만 받습니다. \
-         필요한 조사·수정·테스트를 끝까지 하고 로컬 커밋까지 해도 됩니다. \
-         푸시·배포·스토어 업로드·DB 변경·메시지 전송처럼 바깥에 영향을 주는 일은 하지 말고 남은 일에 적으세요. \
+         필요한 조사·수정·테스트를 끝까지 하고 로컬 커밋까지 해도 됩니다. {outside}\n\
+         남은 일에는 사용자가 정하거나 직접 해야만 하는 것만 적고, 없으면 '없음'이라고만 적으세요. \
+         확인해 달라는 말이나 선택해도 되는 후속 작업은 적지 않습니다.\n\
          끝나면 이 형식으로 보고:\n## 결과 (한 줄)\n## 한 일\n## 바뀐 파일\n## 검증\n## 남은 일 (사용자 결정 필요)",
         facts(id, product, name, repo, item)
     )
+}
+
+/// 처리 세션이 올려 달라고 적은 것 (보고 끝의 ```ship 블록)
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct Ship {
+    pub listing: bool,
+    pub deploy: bool,
+    pub notes_ko: String,
+    pub notes_en: String,
+}
+
+/// 보고에서 마지막 ship 블록을 떼어 (블록 없는 보고, 올릴 것). 읽을 수 없는 블록은 보고에 그대로 두고 올리지 않는다
+pub fn split_ship(text: &str) -> (String, Option<Ship>) {
+    let Some(at) = text.rfind("```ship") else { return (text.to_string(), None) };
+    let body = &text[at + "```ship".len()..];
+    let Some(end) = body.find("```") else { return (text.to_string(), None) };
+    let Ok(s) = serde_json::from_str::<Ship>(body[..end].trim()) else { return (text.to_string(), None) };
+    let rest = format!("{}{}", text[..at].trim_end(), &body[end + 3..]);
+    (rest.trim_end().to_string(), (s.listing || s.deploy).then_some(s))
+}
+
+/// 배포 작업이 끝날 때까지 기다린다. 멈추면 기다리기만 그만둔다 (이미 시작한 업로드는 되돌릴 수 없다)
+async fn wait_job(job: &str, cancel: &Cancel) -> Result<Value, String> {
+    loop {
+        let Some(j) = deploy::job_json(job) else { return Err("작업 기록이 사라졌습니다".into()) };
+        match j["status"].as_str() {
+            Some("running") => {}
+            Some("done") => return Ok(j["result"].clone()),
+            _ => return Err(j["result"]["error"].as_str().unwrap_or("실패").to_string()),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+            () = cancel.cancelled() => {
+                return Err("기다리기를 멈췄습니다. 이미 시작한 업로드는 계속될 수 있습니다".into());
+            }
+        }
+    }
+}
+
+/* 승인한 제안 올리기 (새, 2026-12-22)
+ * 변경 전 정책: 없음. 처리 결과를 스토어에 올리는 일은 늘 사람이 따로 시켜야 했다.
+ * 변경 후 정책: 소유자가 끝까지 승인했고 처리 턴이 성공했으면, 세션이 적은 대로 스토어 문구(이미지는 그대로)와 프로덕션
+ *   배포(심사 제출)를 차례로 올리고 결과를 기다린다. 커밋하지 않은 변경이 있으면 배포하지 않는다. 앞이 실패하면 뒤는 하지 않는다.
+ *   올라가면 할 일에 `live_at` 을 적어 성적표가 그날부터 잰다. Play Console 에서 직접 제출해야 하면 남은 일로 남긴다.
+ * 변경 이유: 승인 한 번으로 매출에 닿는 데까지 끝낸다 (사용자 요청 2026-12-22).
+ * 영향 범위: ship 으로 맡긴 처리만. 그 제품의 Play 등록정보·프로덕션 트랙. 업로드 규칙은 deploy·listing 모듈 그대로다. */
+/// (성공, 보고에 붙일 글)
+async fn ship(st: &Shared, product: &str, change: Option<&str>, s: &Ship, cancel: &Cancel) -> (bool, String) {
+    let (mut done, mut todo, mut failed) = (Vec::new(), Vec::new(), None);
+    if s.listing {
+        let o = listing::Opts { dry_run: false, no_images: true, confirmed: true };
+        // 자동으로 올리는 문구라 앱 이름의 정책 위반을 먼저 거른다
+        let claims = match xita_domain::listing::load(&st.ws, product) {
+            Ok(l) => l.map(|(l, _)| xita_domain::listing::title_claims(&l)).unwrap_or_default(),
+            Err(e) => vec![e.to_string()],
+        };
+        let started = if claims.is_empty() { listing::start(st, product, o, None) } else { Err(claims.join(" · ")) };
+        let r = match started {
+            Ok(job) => wait_job(&job, cancel).await,
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(v) => {
+                done.push("스토어 문구를 올렸습니다 (Google 검토 뒤 반영)".to_string());
+                if v["sent_for_review"] == false {
+                    todo.push("Play Console 에서 스토어 문구 변경을 검토로 보내기");
+                }
+            }
+            Err(e) => failed = Some(format!("스토어 문구 업로드 실패: {e}")),
+        }
+    }
+    if s.deploy && failed.is_none() {
+        let r = match deploy::android_dir(&st.ws, product) {
+            Ok(dir) => match repo::git(&dir, &["status", "--porcelain"]) {
+                Some(t) if t.trim().is_empty() => {
+                    let o = deploy::Opts {
+                        track: "production".into(),
+                        notes: Some(s.notes_ko.clone()),
+                        notes_en: Some(s.notes_en.clone()),
+                        submit: true,
+                        bump: true,
+                        confirmed: true,
+                        ..Default::default()
+                    };
+                    match deploy::start(st, product, o, None) {
+                        Ok(job) => wait_job(&job, cancel).await,
+                        Err(e) => Err(e),
+                    }
+                }
+                Some(_) => Err("커밋하지 않은 변경이 있어 배포하지 않았습니다".into()),
+                None => Err("저장소 상태를 읽지 못해 배포하지 않았습니다".into()),
+            },
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(v) if v["submitted"] == true => {
+                done.push(format!("빌드 {} 을 프로덕션 심사에 제출했습니다", v["version_code"]));
+            }
+            Ok(v) => {
+                done.push(format!("빌드 {} 을 프로덕션에 초안으로 올렸습니다", v["version_code"]));
+                todo.push("Play Console 에서 초안을 심사에 제출하기");
+            }
+            Err(e) => failed = Some(format!("배포 실패: {e}")),
+        }
+    }
+    if !done.is_empty()
+        && let Some(id) = change
+        && let Ok(Some(mut d)) = st.ws.read("change", id)
+    {
+        d.set("live_at", now());
+        if let Err(e) = st.ws.upsert("change", id, d) {
+            eprintln!("xitad desk: {id}: {e}");
+        }
+    }
+    let ok = failed.is_none();
+    let mut text = String::from("## 스토어 반영\n");
+    for l in done.iter().chain(failed.iter()) {
+        text.push_str(&format!("- {l}\n"));
+    }
+    if !todo.is_empty() {
+        text.push_str("\n## 남은 일 (스토어)\n");
+        for l in &todo {
+            text.push_str(&format!("- {l}\n"));
+        }
+    }
+    (ok, text)
 }
 
 fn prompt_parts(c: &Context) -> (Option<&str>, Option<&str>, Option<String>) {
@@ -427,12 +591,21 @@ async fn process(st: Shared, id: String, e: Entry, cancel: Cancel) -> Outcome {
     };
     attach_session(&root, &id, &sid);
     let (product, name, repo) = prompt_parts(&c);
-    let input = process_prompt(Some(&id), product, name, repo.as_deref(), &e.item, continued);
+    let input = process_prompt(Some(&id), product, name, repo.as_deref(), &e.item, continued, e.ship);
     hold(&live);
     let end = hands_off_turn(&st, &live, input, &cancel).await;
     release(&live);
     reap(&st, &sid, &live);
-    Outcome { ok: end.ok, text: end.text, session: Some(sid) }
+    let (text, wanted) = split_ship(&end.text);
+    let (mut ok, mut text) = (end.ok, text);
+    // 소유자가 끝까지 승인한 처리만, 턴이 성공했을 때만 올린다
+    if let (true, true, Some(s), Some(p)) = (e.ship, end.ok && !cancel.is_cancelled(), wanted, product) {
+        let change = e.change.as_deref().or_else(|| e.item["change"].as_str());
+        let (shipped, note) = ship(&st, p, change, &s, &cancel).await;
+        ok = shipped;
+        text = format!("{text}\n\n{note}");
+    }
+    Outcome { ok, text, session: Some(sid) }
 }
 
 async fn hands_off_turn(st: &Shared, live: &Arc<Live>, input: String, cancel: &Cancel) -> TurnEnd {
@@ -498,10 +671,56 @@ mod tests {
         let d_msg = discuss_prompt(Some("adv1"), Some("app"), Some("앱"), Some("/r/app"), &item, true);
         assert!(!d_msg.contains("아직 아무것도 바꾸지 마세요"));
         assert!(d_msg.contains("xita_desk_act"));
-        let p = process_prompt(Some("adv1"), None, None, None, &item, false);
+        let p = process_prompt(Some("adv1"), None, None, None, &item, false, false);
         assert_eq!(p.lines().next(), Some("제안 처리: 광고 위치 바꾸기"));
         assert!(p.contains("없음 (포트폴리오 전체)") && p.contains("## 남은 일 (사용자 결정 필요)"));
-        assert!(!p.contains("위 논의 내용을 반영해"));
-        assert!(process_prompt(Some("adv1"), None, None, None, &item, true).contains("위 논의 내용을 반영해"));
+        assert!(
+            !p.contains("위 논의 내용을 반영해") && !p.contains("```ship"),
+            "승인하지 않았으면 올리는 길을 알리지 않는다"
+        );
+        assert!(process_prompt(Some("adv1"), None, None, None, &item, true, false).contains("위 논의 내용을 반영해"));
+        let s = process_prompt(Some("adv1"), None, None, None, &item, false, true);
+        assert!(s.contains("```ship") && s.contains("가격·인앱 상품 변경"));
+    }
+
+    /// 올리지 못하면 실패로 보고하고, 올린 것으로 적지 않는다
+    #[tokio::test]
+    async fn a_failed_upload_is_reported_and_not_marked_live() {
+        let root = std::env::temp_dir().join(format!("xita-ship-{}", xita_domain::store::uniq_suffix()));
+        let st = Arc::new(crate::AppState {
+            home: root.join("home"),
+            token: "t".into(),
+            ws: xita_domain::Workspace::open(&root),
+            live: Default::default(),
+            portfolio: Default::default(),
+        });
+        let mut c = xita_domain::Doc::default();
+        c.set("product", "ghost");
+        c.set("name", "제안");
+        st.ws.upsert("change", "c1", c).unwrap();
+        for (s, want) in [
+            (Ship { listing: true, deploy: true, ..Ship::default() }, "스토어 문구 업로드 실패"),
+            (Ship { deploy: true, ..Ship::default() }, "배포 실패"),
+        ] {
+            let (ok, text) = ship(&st, "ghost", Some("c1"), &s, &Cancel::default()).await;
+            assert!(!ok && text.contains(want), "{text}");
+            assert_eq!(text.matches("실패").count(), 1, "앞이 실패하면 뒤는 하지 않는다: {text}");
+        }
+        assert!(st.ws.read("change", "c1").unwrap().unwrap().get_str("live_at").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ship_block_is_read_and_removed_from_the_report() {
+        let text = "## 결과\n바꿈\n## 남은 일\n없음\n\n```ship\n{\"listing\": true, \"notes_ko\": \"새 문구\"}\n```\n";
+        let (rest, s) = split_ship(text);
+        let s = s.unwrap();
+        assert!(s.listing && !s.deploy && s.notes_ko == "새 문구");
+        assert!(!rest.contains("ship") && !xita_domain::desk::needs_owner(&rest));
+        // 올릴 것이 없거나 읽을 수 없으면 올리지 않는다
+        assert_eq!(split_ship("끝\n```ship\n{\"listing\": false}\n```").1, None);
+        let bad = "끝\n```ship\n{listing}\n```";
+        assert_eq!(split_ship(bad), (bad.to_string(), None));
+        assert_eq!(split_ship("블록 없음").1, None);
     }
 }

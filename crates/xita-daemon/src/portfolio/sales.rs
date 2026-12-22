@@ -74,7 +74,7 @@ pub fn unzip_csv(bytes: &[u8]) -> Result<String, String> {
     res
 }
 
-fn decode(b: &[u8]) -> String {
+pub(super) fn decode(b: &[u8]) -> String {
     if b.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         return String::from_utf16_lossy(&units);
@@ -84,7 +84,7 @@ fn decode(b: &[u8]) -> String {
 }
 
 /// 따옴표를 지키는 CSV 한 줄 나누기
-fn split_csv(line: &str) -> Vec<String> {
+pub(super) fn split_csv(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -388,6 +388,48 @@ pub fn product_summaries(report: &Value) -> BTreeMap<String, Value> {
             let daily: Vec<f64> = p["daily"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
             let (d7, prev7) = weeks(&daily);
             (id, json!({"currency": p["currency"], "d7": d7, "prev7": prev7, "d30": p["total"], "orders30": p["orders"], "daily": daily}))
+        })
+        .collect()
+}
+
+/* 제품별 주문 수 (새, 2026-12-22)
+ * 변경 전 정책: 제품 행의 판매 요약은 숫자가 가장 큰 통화 하나뿐이라, 여러 나라에서 팔리는 앱은 실제보다 적게 보였다.
+ * 변경 후 정책: 통화와 상관없이 셀 수 있는 주문 수(7일·그 전 7일·30일)와 30일 통화별 금액을 제품 행 `orders` 에 싣는다.
+ * 변경 이유: 어느 앱이 팔리는지 분석이 알게 한다 (사용자 요청 2026-12-22).
+ * 영향 범위: 현황 제품 행의 새 칸과 신호·분석 입력. 기존 `sales` 는 그대로다. */
+/// 제품 id → `{d7, prev7, d30, amounts30: {통화: 금액}}`. `packages` = 패키지명 → (제품 id, 이름)
+pub fn orders(ws_root: &Path, packages: &BTreeMap<String, (String, String)>, today: i64) -> BTreeMap<String, Value> {
+    let mut per: BTreeMap<String, ([i64; 3], BTreeMap<String, f64>)> = BTreeMap::new();
+    let mut add = |pid: &str, date: &str, cur: &str, a: f64, n: i64| {
+        let Some(back) = dates::parse_day(date).map(|d| today - d).filter(|b| (0..30).contains(b)) else { return };
+        let row = per.entry(pid.to_string()).or_default();
+        match back {
+            0..7 => row.0[0] += n,
+            7..14 => row.0[1] += n,
+            _ => {}
+        }
+        row.0[2] += n;
+        *row.1.entry(cur.to_string()).or_default() += a;
+    };
+    for (d, pkgs) in &load_play(ws_root).1 {
+        for (pkg, curs) in pkgs {
+            let Some((pid, _)) = packages.get(pkg) else { continue };
+            for (c, (a, n)) in curs {
+                add(pid, d, c, *a, *n);
+            }
+        }
+    }
+    for e in &load_manual(ws_root) {
+        if let (Some(d), Some(p), Some(a), Some(c)) =
+            (e["date"].as_str(), e["product"].as_str(), e["amount"].as_f64(), e["currency"].as_str())
+        {
+            add(p, d, c, a, 1);
+        }
+    }
+    per.into_iter()
+        .map(|(pid, ([d7, prev7, d30], amounts))| {
+            let amounts: BTreeMap<String, f64> = amounts.into_iter().map(|(c, a)| (c, round2(a))).collect();
+            (pid, json!({"d7": d7, "prev7": prev7, "d30": d30, "amounts30": amounts}))
         })
         .collect()
 }

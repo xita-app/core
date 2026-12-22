@@ -1082,12 +1082,12 @@ pub fn register(r: &mut Registry, ws: &Workspace, ctx: Context) {
         WorkTool {
             ws: ws.clone(),
             name: "xita_desk_list",
-            description: "List items in the owner's desk inbox (decide, working, reports, past). Shows the card linked to the current discussion session as `current_card` if any.",
+            description: "List items in the owner's desk inbox: decide (the few proposals shown now, best revenue effect first), backlog (proposals waiting behind them), working, reports (runs that failed or need the owner's answer), past, log (automatic records, nothing to acknowledge). Shows the card linked to the current discussion session as `current_card` if any.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "product": str_prop("project id; pass \"all\" for all products, omit to filter by the current folder's product (plus portfolio-wide items)"),
-                    "section": {"type": "string", "enum": ["decide", "working", "reports", "past", "all"], "description": "which desk section to return (default decide)"}
+                    "section": {"type": "string", "enum": ["decide", "backlog", "working", "reports", "past", "log", "all"], "description": "which desk section to return (default decide); all leaves out log"}
                 }
             }),
             safe: true,
@@ -1122,11 +1122,11 @@ pub fn register(r: &mut Registry, ws: &Workspace, ctx: Context) {
                 });
                 match section {
                     "all" => {
-                        for k in ["decide", "working", "reports", "past"] {
+                        for k in ["decide", "backlog", "working", "reports", "past"] {
                             out[k] = filter_arr(k);
                         }
                     }
-                    k @ ("decide" | "working" | "reports" | "past") => {
+                    k @ ("decide" | "backlog" | "working" | "reports" | "past" | "log") => {
                         out[k] = filter_arr(k);
                     }
                     other => return Err(format!("unknown section: {other}")),
@@ -1158,7 +1158,7 @@ impl Tool for DeskActTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "xita_desk_act".into(),
-            description: "Update a desk inbox card or acknowledge auto-tidy reports. Actions: done (mark completed), delete (dismiss with reason: unneeded|already|wrong), todo (convert to work item), later (defer until YYYY-MM-DD, default +7d), reopen (restore to decide), process (queue daemon hands-off background execution), cancel (stop queued/processing run), ack (acknowledge report records). Omit `id` in a desk discussion session to act on the linked card automatically.".into(),
+            description: "Update a desk inbox card or close run reports. Actions: done (mark completed), delete (dismiss with reason: unneeded|already|wrong), todo (convert to work item), later (defer until YYYY-MM-DD, default +7d), reopen (restore to decide), process (queue daemon hands-off background execution up to a local commit; store upload and production deploy need the owner's own approval button), cancel (stop queued/processing run), ack (close run reports). Omit `id` in a desk discussion session to act on the linked card automatically.".into(),
             parameters: json!({
                 "type": "object",
                 "required": ["action"],
@@ -1169,7 +1169,7 @@ impl Tool for DeskActTool {
                     "note": {"type": "string", "description": "optional note when action=delete"},
                     "until": {"type": "string", "description": "YYYY-MM-DD when action=later (default +7 days)"},
                     "keys": {"type": "array", "items": {"type": "string"}, "description": "record keys to acknowledge when action=ack"},
-                    "all": {"type": "boolean", "description": "when action=ack, acknowledge all open records and reported cards"}
+                    "all": {"type": "boolean", "description": "when action=ack, close all reported cards"}
                 }
             }),
         }
@@ -2273,7 +2273,13 @@ mod tests {
         assert!(!list.is_error, "{}", list.content);
         let lv: Value = serde_json::from_str(&list.content).unwrap();
         assert_eq!(lv["current_card"]["id"], "adv1");
-        assert_eq!(lv["decide"].as_array().unwrap().len(), 2);
+        // 진행 관리(work·medium) 제안은 결정할 것에 올리지 않는다. id 로는 여전히 다룰 수 있다 (아래 3·4)
+        assert_eq!(lv["decide"].as_array().unwrap().len(), 1);
+        for k in ["backlog", "log"] {
+            let one = reg.get("xita_desk_list").unwrap().execute(json!({"section": k})).await;
+            assert!(!one.is_error, "{}", one.content);
+            assert_eq!(serde_json::from_str::<Value>(&one.content).unwrap()[k], json!([]));
+        }
 
         // 2) id 생략 시 현재 세션 연결 카드(adv1)를 바로 done 처리한다
         let act = reg.get("xita_desk_act").unwrap();

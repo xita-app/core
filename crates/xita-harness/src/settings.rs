@@ -100,6 +100,9 @@ pub struct PortfolioSettings {
     /// 자가 관리 섹션별 모델 (`code_review = "provider/model"` …). 없는 섹션은 위 분석 모델을 따른다
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, String>,
+    /// 자가 관리 섹션별 생각 깊이 (`growth = "medium"` …). 없는 섹션은 마지막에 쓴 값 → provider 기본
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub efforts: BTreeMap<String, String>,
     /// 웹 조사에 쓰는 Aside 브라우저 에이전트 (`aside` CLI)
     #[serde(default, skip_serializing_if = "AsideSettings::is_empty")]
     pub aside: AsideSettings,

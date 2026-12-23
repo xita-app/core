@@ -403,8 +403,13 @@ async function loadWorkspace() {
   state.docs.clear()
 }
 
-async function loadPortfolio() {
-  state.portfolio = await get('/v1/portfolio')
+/** 지금 받는 중인 현황 (제품 채팅이 기다린다 — mountWorkspace 주석). 끝나면 null */
+let portfolioPending = null
+function loadPortfolio() {
+  const p = get('/v1/portfolio').then((v) => { state.portfolio = v })
+    .finally(() => { if (portfolioPending === p) portfolioPending = null })
+  portfolioPending = p
+  return p
 }
 
 async function loadAdvice() {
@@ -4648,6 +4653,7 @@ class Workspace {
    * 영향 범위: xita 웹 제품 채팅·보고함 대화를 처음 열 때(새로고침 포함). 새 탭은 전처럼 폴더의 최근 대화(보고함은 새 대화)를 연다. */
   async start() {
     await this.refreshSessions()
+    if (this.dead) return
     const want = this.wantSid
     this.wantSid = null
     let last = null
@@ -4679,6 +4685,8 @@ class Workspace {
   /** `id` 가 없으면 새 대화 */
   async open(id) {
     const r = await post('/v1/sessions', { id: id || null, cwd: this.root })
+    // 그사이 폴더가 바뀌어 새 화면으로 갈렸다 — 새 화면의 기억을 덮지 않는다 (mountWorkspace 주석)
+    if (this.dead) return
     this.sid = r.id
     this.rememberSid()
     await this.apply(r.view, 'open')
@@ -7355,9 +7363,29 @@ class Workspace {
  *   (응답이 도는 중이면 바꾸지 않고 알린다). 연 뒤 주소에서 세션은 빼 뒤로 가기가 그 대화로 다시 바꾸지 않게 한다.
  *   새로고침하면 주소가 아니라 이 탭에서 보던 대화를 연다 (Workspace.start, 2026-11-16).
  * 변경 이유: 보고함에서 제안 대화를 바로 열게 (소유자 2026-11-13).
- * 영향 범위: xita 웹 제품 채팅을 여는 경로. sid 가 없으면 전과 같다. */
+ * 영향 범위: xita 웹 제품 채팅을 여는 경로. sid 가 없으면 전과 같다.
+ *
+ * (변경, 2026-12-23) 현황을 받은 뒤에 연다
+ * 변경 전 정책: 현황(저장소 폴더를 아는 곳)을 아직 못 받았어도 채팅을 열었다. 폴더 없는 빈 새 대화를 만들었다가, 현황이 오면
+ *   폴더로 다시 열었다. 버려진 화면의 늦은 응답이 '보던 대화' 기억을 빈 대화로 덮어, 기록이 있는데 빈 대화가 열렸다.
+ * 변경 후 정책: 현황을 받을 때까지 '불러오는 중'을 보이고, 오면 연다. 못 받으면 알리고 대화를 만들지 않는다. 폴더가 바뀌어
+ *   새로 만든 화면이 있으면 버려진 화면은 대화를 열거나 기억하지 않고 지켜보기도 끊는다.
+ * 변경 이유: 웹을 열자마자 채팅으로 가면 가끔 이전 대화 대신 빈 대화가 보였다.
+ * 영향 범위: 현황이 오기 전에 여는 제품 채팅, 폴더가 바뀐 제품 채팅. 현황을 받은 뒤에는 전과 같다. */
 function mountWorkspace(id, sid) {
   const main = $('#main')
+  if (!state.portfolio) {
+    main.classList.remove('full')
+    main.innerHTML = '<div class="empty" data-chat-wait>대화를 불러오는 중…</div>'
+    ;(portfolioPending || loadPortfolio()).then(() => {
+      const [page, pid] = route().slice(2).split('/').map(decodeURIComponent)
+      if (page === 'p' && pid === id) render()
+    }, () => {
+      const box = main.querySelector('[data-chat-wait]')
+      if (box) box.textContent = '제품 정보를 불러오지 못해 대화를 열지 못했습니다. 새로고침해 주세요.'
+    })
+    return
+  }
   const p = state.portfolio?.products?.find((x) => x.id === id)
   if (!p && !item('products', id)) {
     // 기획 확정 직후·생성 중엔 아직 목록에 없을 수 있다 — 새로 읽고 다시 연다
@@ -7373,6 +7401,8 @@ function mountWorkspace(id, sid) {
     if (ws.termId) post(`/v1/dev/term/${enc(ws.termId)}/close`).catch(() => {})
     try { sessionStorage.removeItem(ws.termKey) } catch {}
     try { sessionStorage.removeItem(ws.sidKey) } catch {}
+    ws.dead = true
+    ws.watcher?.abort()
     ws = null
   }
   if (!ws) { ws = new Workspace(id, root); workspaces.set(id, ws) }

@@ -2776,13 +2776,19 @@ fn attach_file(app: &mut App, path: PathBuf) {
     }
 }
 
-/// 여러 줄 붙여넣기를 접어 입력에 `[Paste #n +N lines]` 을 넣는다
+/// 한 줄 붙여넣기는 이 글자 수를 넘으면 접는다
+const PASTE_FOLD_CHARS: usize = 200;
+
+/// 붙여넣기를 접어 입력에 `[Paste #n +N lines]`(한 줄이면 `[Paste #n +N chars]`)을 넣는다
 fn attach_paste(app: &mut App, text: &str) {
     app.next_paste += 1;
     let n = app.next_paste;
-    let lines = text.lines().count();
+    let size = match text.lines().count() {
+        0 | 1 => format!("{} chars", text.chars().count()),
+        lines => format!("{lines} lines"),
+    };
     app.pastes.push((n, text.to_string()));
-    let token = format!("[Paste #{n} +{lines} lines] ");
+    let token = format!("[Paste #{n} +{size}] ");
     for c in token.chars() {
         insert(app, c);
     }
@@ -2847,12 +2853,21 @@ fn on_edit_event(app: &mut App, ev: Event, runner: &Arc<Backend>, tx: &mpsc::Unb
          *   글자가 있는 한 줄·여러 줄 붙여넣기는 기존 규칙을 유지한다.
          * 변경 이유: 터미널·원격 클라이언트가 Shift+Enter 를 개행 붙여넣기로 넘길 때 무시되지 않게 개선.
          * 영향 범위: TUI 입력창의 `Event::Paste` 처리. */
+        /* 긴 한 줄도 접기
+         * 변경 전 정책: 두 줄 이상만 접었다. 한 줄은 아무리 길어도 입력창에 그대로 다 들어갔다.
+         * 변경 후 정책: 한 줄도 `PASTE_FOLD_CHARS` 자를 넘으면 `[Paste #n +N chars]` 로 접는다. 명령(`/`·`!`)을 쓰는
+         *   중이거나 붙여넣은 글이 명령이면 한 줄은 그대로 넣는다 — 명령에는 접어 둔 원문이 붙지 않는다.
+         * 변경 이유: 폭이 좁은 터미널에서 긴 한 줄이 입력창을 덮었다.
+         * 영향 범위: TUI 입력창의 한 줄 붙여넣기. 두 줄 이상은 그대로다. 접힌 말은 다른 첨부처럼 응답 중에는
+         *   steer 대신 대기열로 간다. */
         Event::Paste(s) => {
             let s = s.replace("\r\n", "\n").replace('\r', "\n");
             let t = s.trim_end_matches('\n');
+            let command = format!("{}{t}", app.input_text()).trim_start().starts_with(['/', '!']);
+            let long = !command && t.chars().count() > PASTE_FOLD_CHARS;
             if t.is_empty() && !s.is_empty() {
                 insert(app, '\n');
-            } else if t.contains('\n') {
+            } else if t.contains('\n') || long {
                 attach_paste(app, t);
             } else {
                 for c in t.chars() {
@@ -5400,6 +5415,38 @@ mod tests {
         assert!(!full.contains("<pasted #2>"), "{full}");
         assert!(app.files.is_empty() && app.pastes.is_empty());
         let _ = std::fs::remove_file(&f);
+    }
+
+    /// 한 줄 붙여넣기: 200자까지는 그대로, 넘으면 접고 원문은 보낼 때 붙는다. 명령을 쓰는 중에는 접지 않는다.
+    #[test]
+    fn a_long_single_line_paste_folds_except_in_commands() {
+        let tmp = std::env::temp_dir().join(format!("xita-tui-long-paste-{}", std::process::id()));
+        let runner = Arc::new(Backend::Setup(xita_harness::config::Layers {
+            home: tmp.clone(),
+            profile: None,
+            patches: vec![],
+        }));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(tmp.clone());
+        let short = "가".repeat(PASTE_FOLD_CHARS);
+        on_terminal_event(&mut app, Event::Paste(short.clone()), &runner, &tx);
+        assert_eq!(app.input_text(), short);
+
+        app.set_input("봐 줘 ");
+        let long = "가".repeat(PASTE_FOLD_CHARS + 1);
+        on_terminal_event(&mut app, Event::Paste(format!("{long}\n")), &runner, &tx);
+        let shown = app.input_text();
+        assert_eq!(shown, "봐 줘 [Paste #1 +201 chars] ");
+        let (full, _) = take_attachments(&mut app, &shown);
+        assert!(full.ends_with(&format!("<pasted #1>\n{long}\n</pasted>")), "{full}");
+
+        for (before, pasted) in [("/goal ", long.clone()), ("", format!("!echo {long}"))] {
+            app.set_input(before);
+            on_terminal_event(&mut app, Event::Paste(pasted.clone()), &runner, &tx);
+            assert_eq!(app.input_text(), format!("{before}{pasted}"));
+        }
+        assert!(app.pastes.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

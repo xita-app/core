@@ -1074,35 +1074,83 @@ const deskReports = (list) => list.map((c) => deskCard(c, 'reports')).join('')
  * 변경 후 정책: 같은 앱의 제안이 둘 이상이면 한데 모으고 머리에 '모두 승인'을 둔다. 처리·배포·보고는 앱마다 한 번이다.
  *   카드의 승인·나중에·삭제로 하나씩 정할 수도 있다.
  * 변경 이유: 여러 사항이면 묶어서 보고하고 한 번에 처리하게 (사용자 요청 2026-12-23). xita 데스크탑과 같은 구성·문구.
- * 영향 범위: 보고함 결정할 것·다음 제안의 순서와 묶음 머리. */
+ * 영향 범위: 보고함 결정할 것·다음 제안의 순서와 묶음 머리.
+ *
+ * (변경, 2026-12-23) 앱마다 최종 보고 카드 하나
+ * 변경 전 정책: 앱 머리 아래에 제안 카드가 낱장으로 이어졌고, 조사원마다의 제안을 직접 견줘야 했다.
+ * 변경 후 정책: 정리 담당이 취합한 결론·설명과 효과순 항목을 카드 하나로 보인다. 항목의 체크를 빼면 이번에는 하지 않고 30일 뒤 다시
+ *   올라온다. 정리 담당이 뺀 것과 이유, 제안 원문은 접어 둔다. 최종 보고가 아직 없으면 항목만 묶어 보인다.
+ * 변경 이유: 취합한 최종 보고 하나를 보고 정하게 (사용자 요청 2026-12-23). xita 데스크탑과 같은 구성·문구.
+ * 영향 범위: 보고함 결정할 것·다음 보고, 현황 요약, 제품 개요 '이 제품 제안'. */
 function deskDecideList(list) {
   const groups = new Map()
   for (const c of list) {
     const k = c.product || `-${c.id}`
     groups.set(k, [...(groups.get(k) || []), c])
   }
-  return [...groups].map(([p, cards]) => `${cards.length > 1 ? deskAppHead(p, cards) : ''}${cards.map((c) => deskCard(c, 'decide')).join('')}`).join('')
+  return [...groups].map(([p, cards]) => (cards[0].product ? deskAppCard(p, cards) : cards.map((c) => deskCard(c, 'decide')).join(''))).join('')
 }
 
-function deskAppHead(p, cards) {
+/** 앱(제품 없는 제안은 한 장) 단위로 앞의 n 개까지 */
+function deskFirst(list, n) {
+  const keys = new Set()
+  return list.filter((c) => {
+    const k = c.product || `-${c.id}`
+    if (!keys.has(k) && keys.size === n) return false
+    keys.add(k)
+    return true
+  })
+}
+
+/** 앱 보고에서 이번에는 뺀 항목 id (다시 그려도 남는다) */
+const deskOff = new Set()
+
+/** 앱 하나의 최종 보고. 정리 담당의 보고가 아직 없으면 제안을 그대로 묶는다 */
+function deskApp(p, cards) {
+  const a = (state.desk?.apps || []).find((x) => x.product === p) || { items: cards.map((c) => ({ id: c.id })) }
+  return { ...a, rows: a.items.map((it) => ({ ...it, c: cards.find((c) => c.id === it.id) })).filter((r) => r.c) }
+}
+
+function deskAppCard(p, cards) {
   const key = `p:${p}`
   const err = state.deskErr.get(key)
-  return `<div class="desk-app-head" data-app="${esc(p)}" style="padding:12px 14px 4px"><div class="row" style="flex-wrap:wrap"><b>${esc(productName(p))}</b> <span class="small muted">제안 ${int(cards.length)}건</span><span class="spacer"></span>
-    <button type="button" class="btn primary sm" data-act="desk-approve-all" data-product="${esc(p)}" data-ids="${esc(cards.map((c) => c.id).join(','))}"${state.deskBusy.has(key) ? ' disabled' : ''}>모두 승인</button></div>
-    ${err ? `<div class="desk-err">${esc(err)}</div>` : ''}</div>`
+  const a = deskApp(p, cards)
+  const n = a.rows.filter((r) => !deskOff.has(r.id)).length
+  const b = (mode, label, cls, off) => `<button type="button" class="${cls}" data-act="desk-approve-all" data-product="${esc(p)}" data-mode="${mode}"${off || state.deskBusy.has(key) ? ' disabled' : ''}>${label}</button>`
+  return `<div class="desk-app" data-app="${esc(p)}">
+    <div class="desk-top">${deskProduct(p)}<span class="small muted">제안 ${int(a.rows.length)}건</span><span class="spacer"></span>${a.at ? `<span class="small faint">${esc(modified(a.at) || '')}</span>` : ''}</div>
+    ${a.headline ? `<div class="desk-title">${esc(a.headline)}</div>` : ''}
+    ${a.summary ? `<div class="desk-app-sum">${esc(a.summary)}</div>` : ''}
+    ${a.rows.map((r, i) => `<label class="desk-app-item${deskOff.has(r.id) ? ' off' : ''}"><input type="checkbox" data-desk-pick="${esc(r.id)}"${deskOff.has(r.id) ? '' : ' checked'}>
+      <span><b>${i + 1}. ${esc(r.c.title)}</b> <span class="chip" style="--c:var(--accent)">${esc(ADVICE_KIND[r.c.kind] || r.c.kind || '')}</span>
+      ${r.note || r.c.why ? `<span class="small muted">${esc(r.note || r.c.why)}</span>` : ''}${r.also?.length ? `<span class="small faint">같은 제안 ${int(r.also.length)}건을 합쳤습니다</span>` : ''}</span></label>`).join('')}
+    ${deskFold(`e:${p}`, '<span class="small">제안 원문 보기</span>', `<div class="desk-list">${cards.map((c) => deskCard(c, 'decide')).join('')}</div>`)}
+    ${a.dropped?.length ? deskFold(`x:${p}`, `<span class="small">정리하며 뺀 제안 ${int(a.dropped.length)}건</span>`, `<ul class="small muted">${a.dropped.map((x) => `<li>${esc(x.title || x.id)} — ${esc(x.reason || '')}</li>`).join('')}</ul>`) : ''}
+    ${err ? `<div class="desk-err">${esc(err)}</div>` : ''}
+    <div class="desk-tools">${b('ship', `${int(n)}건 승인`, 'btn primary sm', !n)}${b('work', '작업만 하고 배포 안 함', 'btn sm', !n)}${b('later', '모두 나중에', 'btn ghost sm')}</div></div>`
 }
 
-async function deskApproveAll(p, ids) {
+/** mode: ship = 배포까지, work = 작업만, later = 모두 30일 뒤로. 체크를 뺀 항목은 30일 뒤 다시 올라온다 */
+async function deskApproveAll(p, mode) {
   const key = `p:${p}`
   if (state.deskBusy.has(key)) return
-  if (!confirm(`${productName(p)}: 제안 ${ids.length}건을 한 번에 처리합니다. 검증을 통과하면 커밋·푸시하고 스토어 문구 반영과 앱 프로덕션 배포(심사 제출)를 한 번만 하고, 보고도 하나로 옵니다. 아직 푸시하지 않은 이전 커밋도 함께 올라갑니다. 가격 변경과 돈 쓰는 광고는 하지 않고 초안만 만들어 묻습니다.`)) return
+  const { rows } = deskApp(p, [...(state.desk?.decide || []), ...(state.desk?.backlog || [])].filter((c) => c.product === p))
+  const flat = (list) => list.flatMap((r) => [r.id, ...(r.also || [])])
+  const on = mode === 'later' ? [] : rows.filter((r) => !deskOff.has(r.id))
+  const off = rows.filter((r) => !on.includes(r))
+  const ids = flat(on)
+  const later = flat(off)
+  if (mode === 'ship' && !confirm(`${productName(p)}: 제안 ${on.length}건을 한 번에 처리합니다. 검증을 통과하면 커밋·푸시하고 스토어 문구 반영과 앱 프로덕션 배포(심사 제출)를 한 번만 하고, 보고도 하나로 옵니다. 아직 푸시하지 않은 이전 커밋도 함께 올라갑니다. 가격 변경과 돈 쓰는 광고는 하지 않고 초안만 만들어 묻습니다.${off.length ? ` 체크를 뺀 ${off.length}건은 30일 뒤 다시 올라옵니다.` : ''}`)) return
+  if (mode === 'work' && !confirm(processNote({ product: p }, false))) return
   state.deskBusy.add(key)
   state.deskErr.delete(key)
   paintDesk()
   try {
-    await post('/v1/desk/approve', { ids })
+    await post('/v1/desk/approve', { ids, later, ship: mode === 'ship' })
+    rows.forEach((r) => deskOff.delete(r.id))
     await loadDesk().catch(() => {})
-    toast(`제안 ${ids.length}건을 한 번에 맡겼습니다`, 'ok', { href: '#/desk/working', label: '처리 중 보기' })
+    if (on.length) toast(`제안 ${on.length}건을 한 번에 맡겼습니다`, 'ok', { href: '#/desk/working', label: '처리 중 보기' })
+    else toast('30일 뒤 다시 올립니다', 'ok')
   } catch (e) {
     state.deskErr.set(key, e.message || String(e))
   } finally {
@@ -1125,7 +1173,7 @@ function deskDecide(d) {
   const paused = d.paused ? `<div class="card small desk-paused"><b>자동 조사가 꺼져 있습니다.</b> <span class="muted">새 제안이 올라오지 않습니다.</span> <a href="#/settings">설정에서 켜기</a></div>` : ''
   return `${paused}<div class="card desk-list" data-desk-list="decide">${list.length ? deskDecideList(list)
       : '<div class="empty">지금 결정할 제안이 없습니다. ‘AI 분석’으로 새로 받을 수 있습니다.</div>'}</div>
-    ${next.length ? `<div class="card section">${deskFold('backlog', `<b>다음 제안</b> <span class="small muted">${int(next.length)}개 · 위에서 정하면 차례로 올라옵니다</span>`, `<div class="desk-list">${deskDecideList(next)}</div>`)}</div>` : ''}`
+    ${next.length ? `<div class="card section">${deskFold('backlog', `<b>다음 보고</b> <span class="small muted">${int(new Set(next.map((c) => c.product || c.id)).size)}개 · 위에서 정하면 차례로 올라옵니다</span>`, `<div class="desk-list">${deskDecideList(next)}</div>`)}</div>` : ''}`
 }
 
 function deskPage(tab) {
@@ -1185,13 +1233,13 @@ function deskPage(tab) {
 function deskSummaryCard() {
   const d = state.desk
   const n = { ...(d?.counts || {}), decide: deskDecideCount() }
-  const top = (d?.decide || []).slice(0, 3)
+  const top = deskFirst(d?.decide || [], 3)
   return `<div class="card section desk-summary">
     <div class="card-head"><h3>보고함</h3>${analyzeButton(null, 'AI 분석')}<a class="btn ghost sm" href="#/desk">보고함 열기</a></div>
     <div class="desk-nums">${[['decide', '결정할 것'], ['working', '처리 중'], ['reports', '답할 보고']].map(([k, l]) =>
       `<a class="desk-num${k === 'decide' && n[k] ? ' hot' : ''}" href="#/desk/${k}" data-desk-num="${k}"><b>${int(n[k] ?? 0)}</b><span>${l}</span></a>`).join('')}</div>
     ${!d ? '<div class="empty">보고함을 불러오지 못했습니다.</div>'
-      : top.length ? `<div class="desk-list">${top.map((c) => deskCard(c, 'decide')).join('')}</div>` : '<div class="empty">지금 결정할 제안이 없습니다.</div>'}
+      : top.length ? `<div class="desk-list">${deskDecideList(top)}</div>` : '<div class="empty">지금 결정할 제안이 없습니다.</div>'}
   </div>`
 }
 
@@ -1200,7 +1248,7 @@ function productDeskSection(id) {
   const d = state.desk || {}
   const mine = (x) => x.product === id
   const rows = [
-    ...[...(d.decide || []), ...(d.backlog || [])].filter(mine).map((c) => deskCard(c, 'decide')),
+    deskDecideList([...(d.decide || []), ...(d.backlog || [])].filter(mine)),
     ...(d.working || []).filter(mine).map((c) => deskCard(c, 'working')),
     deskReports((d.reports || []).filter(mine)),
   ].filter(Boolean)
@@ -8245,7 +8293,7 @@ const actions = {
   },
   async 'desk-approve'(el) { await deskProcess(el.dataset.id, true) },
   async 'desk-process'(el) { await deskProcess(el.dataset.id) },
-  async 'desk-approve-all'(el) { await deskApproveAll(el.dataset.product, el.dataset.ids.split(',')) },
+  async 'desk-approve-all'(el) { await deskApproveAll(el.dataset.product, el.dataset.mode) },
   // 처음 맡긴 범위 그대로 다시 한다 (승인한 것은 배포까지)
   async 'desk-reprocess'(el) { await deskProcess(el.dataset.id, !!deskCardOf(el.dataset.id)?.ship) },
   async 'desk-todo'(el) {
@@ -8852,6 +8900,13 @@ document.addEventListener('keydown', (ev) => {
 
 document.addEventListener('change', (ev) => {
   const el = ev.target
+  // 앱 보고에서 이번에 할 항목 고르기
+  if (el.matches('input[data-desk-pick]')) {
+    if (el.checked) deskOff.delete(el.dataset.deskPick)
+    else deskOff.add(el.dataset.deskPick)
+    paintDesk()
+    return
+  }
   if (el.matches('input[data-plan-file]')) {
     const ta = el.closest('form')?.querySelector('textarea[data-plan-input]')
     if (ta) [...el.files].forEach((f) => guard(() => planAttachFile(f, ta)))

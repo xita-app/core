@@ -28,6 +28,7 @@ pub mod activity;
 pub mod adids;
 pub mod advice;
 pub mod autopilot;
+pub mod briefs;
 pub mod dates;
 pub mod deploy;
 pub mod docs;
@@ -154,6 +155,8 @@ async fn after_collect(st: &Shared) {
         Ok(_) => {}
         Err(e) => eprintln!("xitad autopilot: {e}"),
     }
+    // 조사가 끝나면 정리 담당이 앱별 최종 보고로 취합한다
+    briefs::refresh_quietly(st).await;
 }
 
 // ---- 문서 읽기 도우미 --------------------------------------------------------------
@@ -1180,7 +1183,12 @@ async fn analyze(State(st): State<Shared>, body: Option<Json<AnalyzeReq>>) -> Js
     let b = body.map(|Json(b)| b).unwrap_or_default();
     let a = Analysis { product: b.product.filter(|p| !p.is_empty()), provider: b.provider, model: b.model };
     match run_analysis(&st, a, true).await {
-        Ok(()) => advice_json(st.ws.root()),
+        Ok(()) => {
+            // 새 조언도 정리 담당이 앱별 최종 보고로 다시 취합한다 (화면은 기다리지 않는다)
+            let bg = st.clone();
+            tokio::spawn(async move { briefs::refresh_quietly(&bg).await });
+            advice_json(st.ws.root())
+        }
         Err(e) => fail("PORTFOLIO", e),
     }
 }
@@ -1276,6 +1284,7 @@ async fn tidy_run(State(st): State<Shared>, body: axum::body::Bytes) -> Json<Val
                 }
                 Err(e) => eprintln!("xitad tidy: {e}"),
             }
+            briefs::refresh_quietly(&bg).await;
         });
         // 시작 표시가 GET 에 보이게
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -285,6 +285,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .desk-tabs button.on .desk-n { color: var(--accent); }
 .desk-group { margin-bottom: 16px; }
 .desk-bar { margin-bottom: 10px; gap: 8px; }
+/* 앱별 최종 보고 카드 */
+.desk-app { padding: 14px 0; }
+.desk-app + .desk-app, .desk-app + .desk-card, .desk-card + .desk-app { border-top: 1px solid var(--border); }
+.desk-app-sum { margin: 4px 0 8px; line-height: 1.55; }
+.desk-app-item { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; cursor: pointer; }
+.desk-app-item > input { flex: none; margin-top: 3px; }
+.desk-app-item > span { min-width: 0; overflow-wrap: anywhere; }
+.desk-app-item > span > .small { display: block; margin-top: 2px; }
+.desk-app-item.off { opacity: .5; }
 .desk-errs { margin-bottom: 16px; }
 .desk-card { position: relative; padding: 14px 0 14px 16px; border-top: 1px solid var(--border); }
 .desk-card::before { content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 3px; border-radius: 2px; background: var(--c, var(--gray)); }

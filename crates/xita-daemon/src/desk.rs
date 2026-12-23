@@ -206,6 +206,11 @@ fn may_ship(st: &Shared, addr: std::net::SocketAddr) -> Result<(), Fail> {
 struct ApproveReq {
     #[serde(default)]
     ids: Vec<String>,
+    /// 이번에는 뺀 제안. 지우지 않고 30일 뒤 다시 올린다
+    #[serde(default)]
+    later: Vec<String>,
+    /// 거짓이면 작업만 하고 내보내지 않는다. 없으면 참
+    ship: Option<bool>,
 }
 
 /* 여러 제안을 한 번에 승인 (새, 2026-12-23)
@@ -214,26 +219,36 @@ struct ApproveReq {
  *   아무것도 맡기지 않는다.
  * 변경 이유: 같은 앱의 제안은 묶어서 승인·처리·보고한다 (사용자 요청 2026-12-23).
  * 영향 범위: `POST /v1/desk/approve`. 승인 범위와 규칙은 `process` 의 `ship: true` 와 같다. */
-fn queue_all(root: &Path, ids: &[String]) -> Result<Vec<(String, Value)>, Fail> {
+fn queue_all(root: &Path, ids: &[String], later: &[String], ship: bool) -> Result<Vec<(String, Value)>, Fail> {
     let d = load(root);
-    let mut items: Vec<(String, Value)> = Vec::new();
-    for id in ids.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
-        if items.iter().any(|(k, _)| k == id) {
-            continue;
+    let find = |list: &[String], skip: &[(String, Value)]| -> Result<Vec<(String, Value)>, Fail> {
+        let mut out: Vec<(String, Value)> = Vec::new();
+        for id in list.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+            if out.iter().chain(skip).any(|(k, _)| k == id) {
+                continue;
+            }
+            let item = d.advice.get(id).map(|e| e.item.clone()).or_else(|| find_in_report(root, id));
+            let item = item.ok_or_else(|| Fail::new("DESK_UNKNOWN", format!("모르는 제안입니다: {id}")))?;
+            out.push((id.to_string(), item));
         }
-        let item = d.advice.get(id).map(|e| e.item.clone()).or_else(|| find_in_report(root, id));
-        let item = item.ok_or_else(|| Fail::new("DESK_UNKNOWN", format!("모르는 제안입니다: {id}")))?;
-        items.push((id.to_string(), item));
-    }
-    if items.is_empty() {
+        Ok(out)
+    };
+    let items = find(ids, &[])?;
+    let later = find(later, &items)?;
+    if items.is_empty() && later.is_empty() {
         return Err(Fail::new("DESK_EMPTY", "승인할 제안을 고르지 않았습니다"));
     }
     let at = now();
+    // 기한을 안 주면 7일 뒤라, 23일을 더해 30일 뒤로
+    let until = later_until(None, dates::today() + 23)?;
     update(root, |d| {
+        for (id, item) in &later {
+            apply(d, id, Some(item), Step::Later { until: until.clone() }, "owner", &at)?;
+        }
         for (id, item) in &items {
             apply(d, id, Some(item), Step::Queue, "owner", &at)?;
             if let Some(e) = d.advice.get_mut(id) {
-                e.ship = true;
+                e.ship = ship;
             }
         }
         Ok(())
@@ -247,11 +262,12 @@ async fn post_approve(
     body: Option<Json<ApproveReq>>,
 ) -> Json<Value> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    if let Err(f) = may_ship(&st, addr) {
+    let ship = req.ship != Some(false);
+    if ship && let Err(f) = may_ship(&st, addr) {
         return fail_json(&f);
     }
     let _g = actions().lock().await;
-    match queue_all(st.ws.root(), &req.ids) {
+    match queue_all(st.ws.root(), &req.ids, &req.later, ship) {
         Ok(items) => {
             for (id, item) in &items {
                 executor(&st).enqueue(&exec::lane(item), id);
@@ -486,9 +502,9 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(queue_all(&root, &["m1".into(), "nope".into()]).unwrap_err().code, "DESK_UNKNOWN");
+        assert_eq!(queue_all(&root, &["m1".into(), "nope".into()], &[], true).unwrap_err().code, "DESK_UNKNOWN");
         assert_eq!(load(&root).advice["m1"].status, "discussing", "하나라도 모르면 아무것도 맡기지 않는다");
-        assert_eq!(queue_all(&root, &[]).unwrap_err().code, "DESK_EMPTY");
+        assert_eq!(queue_all(&root, &[], &[], true).unwrap_err().code, "DESK_EMPTY");
 
         type Runs = Vec<(String, Vec<String>)>;
         let runs: Arc<Mutex<Runs>> = Arc::default();
@@ -502,7 +518,7 @@ mod tests {
             })
         };
         let ex = exec::Exec::new(root.clone(), job);
-        for (id, it) in queue_all(&root, &["m1".into(), "m2".into()]).unwrap() {
+        for (id, it) in queue_all(&root, &["m1".into(), "m2".into()], &[], true).unwrap() {
             ex.enqueue(&exec::lane(&it), &id);
         }
         wait_until("한 번에 보고", || load(&root).advice["m1"].status == "reported").await;
@@ -693,7 +709,11 @@ mod tests {
         assert_eq!(ids(&v["past"]), ["a11", "a12", "a5", "a3"], "할 일·확인·삭제·기한 전 나중에, 최근 순");
         assert_eq!(v["past"][2]["reason"], "wrong");
         assert_eq!(v["past"][0]["change"], "app-c");
-        assert_eq!(v["counts"], json!({"decide": 5, "working": 2, "reports": 1}), "자동 기록은 세지 않는다");
+        assert_eq!(
+            v["counts"],
+            json!({"decide": 1, "working": 2, "reports": 1}),
+            "앱 하나로 세고 자동 기록은 세지 않는다"
+        );
         assert_eq!(v["analysis"]["at"], "2026-11-13T00:30:00.000Z");
         assert_eq!(v["analysis"]["errors"], json!(["x"]));
         // 같은 기록은 같은 열쇠
@@ -717,7 +737,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 매출에 가까운 제안부터 몇 개만 보이고, 한 제품이 독차지하지 않으며, 진행 관리 안내는 올리지 않는다
+    /// 매출에 가까운 앱부터 다섯만 보이고, 한 앱의 제안은 갈라지지 않으며, 진행 관리 안내는 올리지 않는다.
+    /// 정리 담당의 최종 보고가 있으면 그 순서·합침·뺌을 따르고, 그 뒤에 온 제안도 빠지지 않는다
     #[test]
     fn decide_is_a_short_list_ranked_by_revenue() {
         let root = tmp("rank");
@@ -735,16 +756,47 @@ mod tests {
             a("m1", "p4", "marketing", "medium"),
             a("m2", "p4", "marketing", "low"),
             a("err", "p5", "error", "high"),
+            a("last", "p7", "feature", "low"),
         ]);
         advice::save_report(&root, &json!({"at": AT, "advice": advice})).unwrap();
-        let v = overview(&root, dates::parse_day("2026-11-13").unwrap(), iso_secs(AT).unwrap());
-        assert_eq!(ids(&v["decide"]), ["s1", "s2", "err", "m1", "feat"], "p1 은 둘까지");
+        let view = || overview(&root, dates::parse_day("2026-11-13").unwrap(), iso_secs(AT).unwrap());
+        let v = view();
         assert_eq!(
-            ids(&v["backlog"]),
-            ["s3", "m2", "rel"],
-            "나머지는 뒤에(같은 제품·종류 m2 포함), 진행 관리·낮은 배포 안내·점검은 없음"
+            ids(&v["decide"]),
+            ["s1", "s2", "s3", "err", "m1", "m2", "feat", "rel"],
+            "한 앱의 제안은 모두 함께, 진행 관리·낮은 배포 안내·점검은 없음"
         );
-        assert_eq!(v["counts"]["decide"], 5);
+        assert_eq!(ids(&v["backlog"]), ["last"], "여섯째 앱은 다음에");
+        assert_eq!(v["counts"]["decide"], 5, "앱 수로 센다");
+        assert_eq!(v["apps"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            (&v["apps"][0]["product"], &v["apps"][0]["headline"]),
+            (&json!("p1"), &Value::Null),
+            "보고 전에는 묶기만"
+        );
+
+        let row = |id: &str, also: &[&str]| json!({"id": id, "note": format!("{id} 이유"), "also": also});
+        let briefs = json!({
+            "p1": {"headline": "결론", "summary": "설명", "items": [row("s3", &["s1"])], "dropped": [{"id": "s2", "reason": "부딪침"}]},
+            "p4": {"headline": "일부", "summary": "", "items": [row("m2", &[]), row("gone", &[])], "dropped": []},
+            "p5": {"headline": "뺀 것만", "summary": "", "items": [row("gone", &[])], "dropped": [{"id": "err", "reason": "끝남"}]},
+        });
+        xita_domain::desk::save_briefs(&root, &briefs).unwrap();
+        let v = view();
+        let app = |p: &str| v["apps"].as_array().unwrap().iter().find(|a| a["product"] == p).cloned();
+        let p1 = app("p1").unwrap();
+        assert_eq!((p1["headline"].as_str(), p1["items"].clone()), (Some("결론"), json!([row("s3", &["s1"])])));
+        assert_eq!(
+            p1["dropped"],
+            json!([{"id": "s2", "title": "s2", "reason": "부딪침"}]),
+            "뺀 것은 이유와 함께 남는다"
+        );
+        assert_eq!(ids(&v["decide"])[..2], ["s3", "s1"], "보고 순서, 합친 제안도 함께");
+        let p4 = app("p4").unwrap();
+        assert_eq!(p4["headline"], Value::Null, "이미 정한 항목이 든 결론은 보이지 않는다");
+        assert_eq!(p4["items"].as_array().unwrap().len(), 2, "보고 뒤에 온 제안(m1)도 붙는다");
+        assert!(app("p5").is_none(), "뺀 것만 남은 앱은 올리지 않는다");
+        assert!(ids(&v["decide"]).contains(&"last".to_string()), "빈 자리에 다음 앱이 올라온다");
         let _ = std::fs::remove_dir_all(&root);
     }
 

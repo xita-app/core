@@ -37,9 +37,8 @@ const LATER_DAYS: i64 = 7;
 /// 확인 표시를 들고 있는 날수 (보이는 기록은 14일 안이라 넉넉히)
 const ACK_KEEP_DAYS: u64 = 30;
 
-/// 결정할 것에 한 번에 보이는 제안 수와, 그중 한 제품이 차지할 수 있는 수 (나머지는 `backlog`)
+/// 결정할 것에 한 번에 보이는 새 앱 수 (나머지는 `backlog`)
 const DECIDE_MAX: usize = 5;
-const DECIDE_PER_PRODUCT: usize = 2;
 
 /// 제안 종류. marketing·store·pricing 은 성장 담당이 낸다
 const KINDS: &[&str] = &["revenue", "marketing", "store", "pricing", "feature", "error", "release", "work"];
@@ -702,23 +701,132 @@ fn score(a: &Value) -> u32 {
  *   DECIDE_PER_PRODUCT 개(종류마다 하나)까지만 보이고 나머지는 `backlog` 로 준다. worth_deciding 이 아닌 것은 어디에도 올리지 않는다.
  * 변경 이유: 실제 성장에 도움이 되는 제안을 먼저 정하게 (사용자 요청 2026-12-22).
  * 영향 범위: `/v1/desk` 의 decide 순서·개수, counts.decide(보이는 수), 새 칸 `backlog`. */
-fn shortlist(open: Vec<Value>, fresh: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
-    let mut fresh: Vec<Value> = fresh.into_iter().filter(worth_deciding).collect();
-    fresh.sort_by_key(|a| std::cmp::Reverse(score(a)));
-    let (mut shown, mut rest) = (Vec::new(), Vec::new());
-    for a in fresh {
-        let same = shown.iter().filter(|x: &&Value| x["product"].is_string() && x["product"] == a["product"]).count();
-        // 같은 제품·같은 종류는 한 장만 (조언과 조사원이 비슷한 제안을 따로 낼 수 있다)
-        let twin = shown
-            .iter()
-            .any(|x: &Value| x["product"].is_string() && x["product"] == a["product"] && x["kind"] == a["kind"]);
-        if shown.len() < DECIDE_MAX && same < DECIDE_PER_PRODUCT && !twin {
-            shown.push(a);
-        } else {
-            rest.push(a);
+/* 앱마다 최종 보고 하나 (변경, 2026-12-23)
+ * 변경 전 정책: 새 제안을 5개, 한 제품은 2개(종류마다 하나)까지만 보였다. 한 앱의 제안이 셋이면 결정할 것과 다음 제안으로 갈라져
+ *   따로 승인·배포됐고, 여러 조사원이 낸 제안을 취합한 글이 없었다.
+ * 변경 후 정책: 제안을 앱별로 모두 모으고, 정리 담당이 만든 최종 보고(`briefs.json`)의 순서·합침·뺌을 입힌다. 새 앱은 매출 효과가
+ *   큰 순서로 DECIDE_MAX 개까지 `decide` 에, 나머지 앱은 `backlog` 에 준다. 대화 중인 제안이 있는 앱은 늘 보인다.
+ *   최종 보고가 없거나 그 뒤에 온 제안은 효과순으로 뒤에 붙는다(빠지지 않는다). 숫자는 앱(제품 없는 제안은 한 장) 단위로 센다.
+ * 변경 이유: 조사 결과를 취합해 앱마다 하나로 보고하고 한 번에 정하게 (사용자 요청 2026-12-23).
+ * 영향 범위: `/v1/desk` 의 decide·backlog 구성과 순서, counts.decide, 새 칸 `apps`. */
+/// (보이는 카드, 다음 카드, 앱별 최종 보고, 정할 것 수)
+fn arrange(open: Vec<Value>, fresh: Vec<Value>, briefs: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>, usize) {
+    struct Group {
+        product: Option<String>,
+        open: bool,
+        cards: Vec<Value>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let fresh = fresh.into_iter().filter(worth_deciding).map(|c| (false, c));
+    for (open, c) in open.into_iter().map(|c| (true, c)).chain(fresh) {
+        let product = c["product"].as_str().filter(|p| !p.is_empty()).map(str::to_string);
+        match groups.iter_mut().find(|g| product.is_some() && g.product == product) {
+            Some(g) => {
+                g.open |= open;
+                g.cards.push(c);
+            }
+            None => groups.push(Group { product, open, cards: vec![c] }),
         }
     }
-    (open.into_iter().chain(shown).collect(), rest)
+    for g in &mut groups {
+        g.cards.sort_by_key(|c| std::cmp::Reverse(score(c)));
+    }
+    groups.sort_by_key(|g| (!g.open, std::cmp::Reverse(g.cards.first().map_or(0, score))));
+    let (mut decide, mut backlog, mut apps, mut waiting, mut new) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
+    for g in groups {
+        let (app, cards) = match &g.product {
+            Some(p) => match compose(p, g.cards, &briefs[p.as_str()]) {
+                Some((app, cards)) => (Some(app), cards),
+                None => continue,
+            },
+            None => (None, g.cards),
+        };
+        let shown = g.open || new < DECIDE_MAX;
+        if shown {
+            waiting += 1;
+            new += usize::from(!g.open);
+            decide.extend(cards);
+        } else {
+            backlog.extend(cards);
+        }
+        if let Some(mut app) = app {
+            app["shown"] = json!(shown);
+            apps.push(app);
+        }
+    }
+    (decide, backlog, apps, waiting)
+}
+
+/// 앱 하나의 최종 보고를 지금 남은 제안에 입힌다. 정할 항목이 없으면 None (정리 담당이 뺀 것만 남았다)
+fn compose(product: &str, cards: Vec<Value>, brief: &Value) -> Option<(Value, Vec<Value>)> {
+    let find = |id: &str| cards.iter().find(|c| c["id"] == id);
+    let rows = |k: &str| brief[k].as_array().cloned().unwrap_or_default();
+    let mut used: HashSet<String> = HashSet::new();
+    let (mut items, mut dropped) = (Vec::new(), Vec::new());
+    for x in rows("dropped") {
+        // 소유자가 이미 손댄 제안은 빼지 않는다
+        if let Some(c) = x["id"].as_str().and_then(find).filter(|c| c["status"] == "new") {
+            used.insert(c["id"].as_str().unwrap_or_default().to_string());
+            dropped.push(json!({"id": c["id"], "title": c["title"], "reason": x["reason"]}));
+        }
+    }
+    // 결론·설명은 그때 고른 항목이 모두 남아 있을 때만 맞다
+    let mut whole = !rows("items").is_empty();
+    for x in rows("items") {
+        let id = x["id"].as_str().unwrap_or_default();
+        if find(id).is_none() || !used.insert(id.to_string()) {
+            whole = false;
+            continue;
+        }
+        let also: Vec<String> = x["also"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|m| find(m).is_some() && used.insert(m.to_string()))
+            .map(str::to_string)
+            .collect();
+        items.push(json!({"id": id, "note": x["note"], "also": also}));
+    }
+    for c in &cards {
+        let id = c["id"].as_str().unwrap_or_default();
+        if used.insert(id.to_string()) {
+            items.push(json!({"id": id, "note": null, "also": []}));
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut ordered = Vec::new();
+    for it in &items {
+        let also = it["also"].as_array().into_iter().flatten();
+        ordered.extend(std::iter::once(&it["id"]).chain(also).filter_map(Value::as_str).filter_map(find).cloned());
+    }
+    let say = |k: &str| if whole { brief[k].clone() } else { Value::Null };
+    let app = json!({"product": product, "headline": say("headline"), "summary": say("summary"), "at": say("at"),
+        "by": say("by"), "items": items, "dropped": dropped});
+    Some((app, ordered))
+}
+
+/// 정리 담당이 만든 앱별 최종 보고: 제품 id → {hash, at, by, headline, summary, items: [{id, note, also}], dropped: [{id, reason}]}
+pub fn load_briefs(root: &Path) -> Value {
+    std::fs::read_to_string(monitor_dir(root).join("briefs.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+pub fn save_briefs(root: &Path, v: &Value) -> Result<(), String> {
+    let dir = monitor_dir(root);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())? + "\n";
+    atomic_write(&dir.join("briefs.json"), &text).map_err(|e| e.to_string())
+}
+
+/// 소유자가 정해야 하는 제안 전부 (정리 담당이 취합할 것)
+pub fn open_proposals(root: &Path) -> Vec<Value> {
+    let (_, open, fresh) = undecided(root, &load_raw(root), today_local(), now_secs());
+    open.into_iter().chain(fresh.into_iter().filter(worth_deciding)).collect()
 }
 
 /// 기록 하나를 제안 내용으로. 이어진 할 일이 아이디어 단계가 아니면(이미 시작·취소·삭제) None
@@ -779,8 +887,8 @@ fn in_decide(e: &Entry, today: i64) -> bool {
     e.status == "discussing" || (e.status == "later" && e.due(today))
 }
 
-/// 이미 로드한 `Desk` 로 보고함 보기 생성
-pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value {
+/// 아직 정하지 않은 제안: (마지막 분석, 소유자가 손댄 것, 새 제안)
+fn undecided(root: &Path, d: &Desk, today: i64, now_secs: u64) -> (Value, Vec<Value>, Vec<Value>) {
     let (analysis, list) = report_advice(root);
     let state = load_state(root);
     let dismissed = |id: &str| state["dismissed"].get(id).is_some();
@@ -812,7 +920,13 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
         .collect();
     rest.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
     open.extend(rest.into_iter().map(|(id, e)| card_of(d, id, e)));
-    let (decide, backlog) = shortlist(open, fresh);
+    (analysis, open, fresh)
+}
+
+/// 이미 로드한 `Desk` 로 보고함 보기 생성
+pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value {
+    let (analysis, open, fresh) = undecided(root, d, today, now_secs);
+    let (decide, backlog, apps, waiting) = arrange(open, fresh, &load_briefs(root));
 
     let mut working: Vec<(&String, &Entry)> = d.advice.iter().filter(|(_, e)| e.working() && !merged(d, e)).collect();
     working.sort_by(|a, b| a.1.queued_at().cmp(b.1.queued_at()));
@@ -843,8 +957,8 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
 
     json!({
         "ok": true,
-        "counts": {"decide": decide.len(), "working": working.len(), "reports": reports.len()},
-        "decide": decide, "backlog": backlog, "working": working, "reports": reports, "past": past,
+        "counts": {"decide": waiting, "working": working.len(), "reports": reports.len()},
+        "decide": decide, "backlog": backlog, "apps": apps, "working": working, "reports": reports, "past": past,
         "log": log_records(root, now_secs),
         "analysis": analysis,
     })

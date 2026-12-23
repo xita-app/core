@@ -25,7 +25,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 pub use xita_domain::desk::{
-    Desk, Entry, Fail, STOPPED_TEXT, Step, apply, card, find_in_report, follow_change, later_until, make_todo,
+    Desk, Entry, Fail, STOPPED_TEXT, Step, apply, card, card_of, find_in_report, follow_change, later_until, make_todo,
     record_key, set_dismissed,
 };
 
@@ -130,6 +130,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/v1/desk", get(get_desk))
         .route("/v1/desk/advice/{id}", post(post_advice))
+        .route("/v1/desk/approve", post(post_approve))
         .route("/v1/desk/ack", post(post_ack))
         .route("/v1/desk/record/delete", post(post_record_delete))
 }
@@ -157,7 +158,7 @@ pub struct ActReq {
     pub until: Option<String>,
     /// 논의(discuss) 때 소유자가 먼저 적는 의견·지시 (예: "확인만 해줘", "이미 처리됐으니 정리해줘")
     pub message: Option<String>,
-    /// 즉시 처리(process) 때 스토어 문구 업로드·프로덕션 배포까지 승인한다. 없으면 로컬 커밋까지만
+    /// 즉시 처리(process) 때 푸시·스토어 문구 업로드·프로덕션 배포까지 승인한다. 없으면 이 컴퓨터의 커밋까지만
     #[serde(default)]
     pub ship: bool,
 }
@@ -181,12 +182,10 @@ async fn post_advice(
     body: Option<Json<ActReq>>,
 ) -> Json<Value> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    // 스토어 반영·배포 승인은 승인 요청(approvals)과 같은 규칙: xita 웹을 꺼 두었으면 이 맥에서만
-    if req.ship && !addr.ip().is_loopback() && !crate::web::enabled(&st.home) {
-        return fail_json(&Fail::new(
-            "DESK_REMOTE",
-            "xita 웹이 꺼져 있어 스토어 반영·배포 승인은 이 맥에서만 할 수 있습니다",
-        ));
+    if req.ship
+        && let Err(f) = may_ship(&st, addr)
+    {
+        return fail_json(&f);
     }
     let _g = actions().lock().await;
     match act(&st, &id, &req).await {
@@ -195,10 +194,78 @@ async fn post_advice(
     }
 }
 
+/// 스토어 반영·배포 승인은 승인 요청(approvals)과 같은 규칙: xita 웹을 꺼 두었으면 이 맥에서만
+fn may_ship(st: &Shared, addr: std::net::SocketAddr) -> Result<(), Fail> {
+    if addr.ip().is_loopback() || crate::web::enabled(&st.home) {
+        return Ok(());
+    }
+    Err(Fail::new("DESK_REMOTE", "xita 웹이 꺼져 있어 스토어 반영·배포 승인은 이 맥에서만 할 수 있습니다"))
+}
+
+#[derive(Deserialize, Default)]
+struct ApproveReq {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+/* 여러 제안을 한 번에 승인 (새, 2026-12-23)
+ * 변경 전 정책: 제안을 하나씩 승인했다. 첫 승인이 곧바로 처리를 시작해, 뒤이어 승인한 같은 앱의 제안은 따로 처리·배포됐다.
+ * 변경 후 정책: 고른 제안을 모두 줄에 넣은 뒤 처리를 시작한다. 같은 제품이면 처리 하나로 모인다(gather). 하나라도 맡길 수 없으면
+ *   아무것도 맡기지 않는다.
+ * 변경 이유: 같은 앱의 제안은 묶어서 승인·처리·보고한다 (사용자 요청 2026-12-23).
+ * 영향 범위: `POST /v1/desk/approve`. 승인 범위와 규칙은 `process` 의 `ship: true` 와 같다. */
+fn queue_all(root: &Path, ids: &[String]) -> Result<Vec<(String, Value)>, Fail> {
+    let d = load(root);
+    let mut items: Vec<(String, Value)> = Vec::new();
+    for id in ids.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+        if items.iter().any(|(k, _)| k == id) {
+            continue;
+        }
+        let item = d.advice.get(id).map(|e| e.item.clone()).or_else(|| find_in_report(root, id));
+        let item = item.ok_or_else(|| Fail::new("DESK_UNKNOWN", format!("모르는 제안입니다: {id}")))?;
+        items.push((id.to_string(), item));
+    }
+    if items.is_empty() {
+        return Err(Fail::new("DESK_EMPTY", "승인할 제안을 고르지 않았습니다"));
+    }
+    let at = now();
+    update(root, |d| {
+        for (id, item) in &items {
+            apply(d, id, Some(item), Step::Queue, "owner", &at)?;
+            if let Some(e) = d.advice.get_mut(id) {
+                e.ship = true;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+async fn post_approve(
+    State(st): State<Shared>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    body: Option<Json<ApproveReq>>,
+) -> Json<Value> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    if let Err(f) = may_ship(&st, addr) {
+        return fail_json(&f);
+    }
+    let _g = actions().lock().await;
+    match queue_all(st.ws.root(), &req.ids) {
+        Ok(items) => {
+            for (id, item) in &items {
+                executor(&st).enqueue(&exec::lane(item), id);
+            }
+            Json(page(&st))
+        }
+        Err(f) => fail_json(&f),
+    }
+}
+
 fn respond(root: &Path, id: &str, item: &Value) -> Value {
     let d = load(root);
     let c = match d.advice.get(id) {
-        Some(e) => card(id, &e.item, Some(e)),
+        Some(e) => card_of(&d, id, e),
         None => card(id, item, None),
     };
     json!({"ok": true, "session": c["session"], "change": c["change"], "card": c})
@@ -208,7 +275,14 @@ fn respond(root: &Path, id: &str, item: &Value) -> Value {
 pub async fn act(st: &Shared, id: &str, req: &ActReq) -> Result<Value, Fail> {
     let root = st.ws.root().to_path_buf();
     let at = now();
-    let cur = load(&root).advice.get(id).cloned();
+    let desk = load(&root);
+    let cur = desk.advice.get(id).cloned();
+    // 함께 처리한 제안 (지우기·되살리기를 같이 따라간다)
+    let with: Vec<(String, Value)> = cur
+        .iter()
+        .flat_map(|e| &e.with)
+        .filter_map(|m| desk.advice.get(m).map(|x| (m.clone(), x.item.clone())))
+        .collect();
     let item = match &cur {
         Some(e) => e.item.clone(),
         None => {
@@ -239,6 +313,10 @@ pub async fn act(st: &Shared, id: &str, req: &ActReq) -> Result<Value, Fail> {
             update(&root, |d| {
                 if let Some(e) = d.advice.get_mut(id) {
                     e.ship = req.ship;
+                    // 이번에는 내보내지 않기로 했다
+                    if !req.ship {
+                        e.pending = None;
+                    }
                 }
                 Ok(())
             })?;
@@ -260,12 +338,20 @@ pub async fn act(st: &Shared, id: &str, req: &ActReq) -> Result<Value, Fail> {
             step(Step::Delete { reason, note })?;
             set_dismissed(&root, id, true);
             follow_change(&st.ws, &item, true);
+            for (m, it) in &with {
+                set_dismissed(&root, m, true);
+                follow_change(&st.ws, it, true);
+            }
         }
         "done" => step(Step::Done)?,
         "reopen" => {
             step(Step::Reopen)?;
             set_dismissed(&root, id, false);
             follow_change(&st.ws, &item, false);
+            for (m, it) in &with {
+                set_dismissed(&root, m, false);
+                follow_change(&st.ws, it, false);
+            }
         }
         "cancel" => {
             step(Step::Cancel)?;
@@ -382,6 +468,62 @@ mod tests {
 
     fn statuses(e: &Entry) -> Vec<&str> {
         e.history.iter().map(|h| h.status.as_str()).collect()
+    }
+
+    /// 같은 제품의 승인은 처리 하나·보고 하나가 되고, 그 카드의 결정은 모인 제안 모두에 미친다
+    #[tokio::test]
+    async fn approvals_for_one_product_become_one_run_and_one_report() {
+        let root = tmp("batch");
+        update(&root, |d| {
+            for id in ["m1", "m2"] {
+                d.advice.insert(id.into(), entry(id, "discussing", AT));
+            }
+            // 전에 승인했지만 끝맺지 못한 보고는 함께, 작업만 맡긴 보고는 그대로
+            d.advice.insert("r1".into(), Entry { ship: true, ..entry("r1", "reported", AT) });
+            d.advice.insert("local".into(), entry("local", "reported", AT));
+            let other = Entry { item: item("o1", Some("other")), ship: true, ..entry("o1", "reported", AT) };
+            d.advice.insert("o1".into(), other);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(queue_all(&root, &["m1".into(), "nope".into()]).unwrap_err().code, "DESK_UNKNOWN");
+        assert_eq!(load(&root).advice["m1"].status, "discussing", "하나라도 모르면 아무것도 맡기지 않는다");
+        assert_eq!(queue_all(&root, &[]).unwrap_err().code, "DESK_EMPTY");
+
+        type Runs = Vec<(String, Vec<String>)>;
+        let runs: Arc<Mutex<Runs>> = Arc::default();
+        let job: exec::Job = {
+            let runs = runs.clone();
+            Arc::new(move |id: String, e: Entry, _| {
+                runs.lock().unwrap().push((id, e.with));
+                Box::pin(async {
+                    exec::Outcome { ok: true, text: "## 결과\n끝".into(), session: Some("s1".into()) }
+                })
+            })
+        };
+        let ex = exec::Exec::new(root.clone(), job);
+        for (id, it) in queue_all(&root, &["m1".into(), "m2".into()]).unwrap() {
+            ex.enqueue(&exec::lane(&it), &id);
+        }
+        wait_until("한 번에 보고", || load(&root).advice["m1"].status == "reported").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(*runs.lock().unwrap(), [("m1".to_string(), vec!["m2".to_string(), "r1".to_string()])]);
+
+        let v = overview(&root, dates::today(), dates::now_secs());
+        let mut shown = ids(&v["reports"]);
+        shown.sort();
+        assert_eq!(shown, ["local", "m1", "o1"], "모인 제안은 따로 보이지 않는다");
+        let c = v["reports"].as_array().unwrap().iter().find(|c| c["id"] == "m1").unwrap().clone();
+        assert_eq!((c["with"].as_array().unwrap().len(), &c["with"][0]["title"]), (2, &json!("제안 m2")));
+
+        update(&root, |d| apply(d, "m1", None, Step::Done, "owner", AT)).unwrap();
+        let d = load(&root);
+        assert!(
+            ["m1", "m2", "r1"].iter().all(|id| d.advice[*id].status == "done") && d.advice["o1"].status == "reported"
+        );
+        update(&root, |d| apply(d, "m1", None, Step::Reopen, "owner", AT)).unwrap();
+        assert_eq!(load(&root).advice.keys().collect::<Vec<_>>(), ["local", "o1"], "모두 결정할 것으로 돌아간다");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -612,7 +754,7 @@ mod tests {
         for t in [
             "## 남은 일\n없음",
             "## 결과\nx\n## 남은 일 (사용자 결정 필요)\n- 없습니다.\n",
-            "## 남은 일\n\n## 스토어 반영\n- 올림",
+            "## 남은 일\n\n## 내보낸 것\n- 올림",
         ] {
             assert!(!needs_owner(t), "{t}");
         }
@@ -948,10 +1090,11 @@ mod tests {
         let has = |id: &str| started.lock().unwrap().iter().any(|x| x == id);
 
         queue("a1", Some("p"));
-        queue("a2", Some("p"));
         queue("b1", Some("q"));
         queue("n1", None);
         wait_until("제품마다 하나씩 시작", || has("a1") && has("b1") && has("n1")).await;
+        // 이미 시작한 처리에는 모이지 않는다
+        queue("a2", Some("p"));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!has("a2"), "같은 제품은 차례를 기다린다");
         assert_eq!((status("a1"), status("a2")), ("processing".to_string(), "queued".to_string()));
@@ -987,8 +1130,9 @@ mod tests {
 
         // 처리가 패닉해도 보고(실패)로 남고 줄은 계속 돈다
         queue("boom", Some("z"));
+        wait_until("패닉 보고", || status("boom") == "reported").await;
         queue("z2", Some("z"));
-        wait_until("패닉 보고", || status("boom") == "reported" && has("z2")).await;
+        wait_until("패닉 뒤에도 돈다", || has("z2")).await;
         let boom = load(&root).advice["boom"].report.clone().unwrap();
         assert!(!boom.ok && boom.text.contains("xita bug"), "{}", boom.text);
 

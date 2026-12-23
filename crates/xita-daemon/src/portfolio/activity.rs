@@ -35,6 +35,8 @@ const COMMITS_PER_REPO: usize = 40;
 const COMMITS_TOTAL: usize = 300;
 /// 인증을 기다리거나 네트워크가 멈춘 저장소가 나머지를 막지 않게
 const PULL_SECS: u64 = 60;
+/// 푸시 제한 시간. 저장소의 pre-push 검사가 돌 수 있어 당기기보다 길다
+const PUSH_SECS: u64 = 300;
 /// 작업표에서 제품 자리에 쓰는 이름 (한 번에 하나만 돈다)
 const SYNC_JOB: &str = "portfolio-sync";
 const SYNC_TRACK: &str = "sync";
@@ -201,20 +203,74 @@ fn pull_targets(ws: &Workspace) -> (Vec<(String, PathBuf)>, Vec<String>) {
     (targets, skipped)
 }
 
-/// 저장소 하나를 당긴다. 결과는 출력의 마지막 줄
-async fn pull(dir: &Path) -> Result<String, String> {
+/// 원격과 주고받는 git. 암호를 묻지 않고, 제한 시간이 지나면 끝낸다
+async fn net_git(dir: &Path, args: &[&str], secs: u64) -> Result<std::process::Output, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(dir)
-        .args(["pull", "--ff-only"])
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(PULL_SECS), cmd.output())
+    tokio::time::timeout(Duration::from_secs(secs), cmd.output())
         .await
-        .map_err(|_| format!("{PULL_SECS}초 안에 끝나지 않았습니다"))?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| format!("{secs}초 안에 끝나지 않았습니다"))?
+        .map_err(|e| e.to_string())
+}
+
+/// 제품의 git 저장소 맨 위 폴더들 (같은 저장소는 한 번만)
+pub fn product_repos(ws: &Workspace, product: &str) -> Vec<PathBuf> {
+    let Some(p) = ws.read("product", product).ok().flatten() else { return Vec::new() };
+    let mut seen = HashSet::new();
+    repo_dirs(&p)
+        .iter()
+        .filter_map(|d| repo::git(d, &["rev-parse", "--show-toplevel"]))
+        .map(|t| PathBuf::from(t.trim()))
+        .filter(|t| seen.insert(t.clone()))
+        .collect()
+}
+
+/* 저장소 푸시 (새, 2026-12-23)
+ * 변경 전 정책: 없음. 데몬은 저장소를 당기기만 했다.
+ * 변경 후 정책: 지금 브랜치를 연결된 원격 브랜치(없으면 origin 의 같은 이름)로 푸시한다. 강제로 밀지 않아, 원격에 다른 커밋이
+ *   있으면 실패하고 아무것도 바꾸지 않는다. 전에 푸시하지 않은 커밋도 함께 올라간다.
+ * 변경 이유: 보고함 승인이 커밋·푸시·배포까지 끝내게 (사용자 요청 2026-12-23).
+ * 영향 범위: 보고함에서 끝까지 승인한 처리만 부른다. */
+/// 올린 커밋 수. 원격이 없으면 None
+pub async fn push(dir: &Path) -> Result<Option<usize>, String> {
+    let branch = repo::git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok_or("브랜치 위에 있지 않습니다")?;
+    let conf = |k: &str| repo::git(dir, &["config", "--get", &format!("branch.{branch}.{k}")]);
+    let (remote, target) = match (conf("remote"), conf("merge")) {
+        (Some(r), Some(m)) => (r, m),
+        _ if repo::git(dir, &["remote", "get-url", "origin"]).is_some() => {
+            ("origin".to_string(), format!("refs/heads/{branch}"))
+        }
+        _ => return Ok(None),
+    };
+    let count = |args: &[&str]| repo::git(dir, args).and_then(|n| n.trim().parse::<usize>().ok());
+    let ahead = count(&["rev-list", "--count", "@{u}..HEAD"]);
+    if ahead == Some(0) {
+        return Ok(ahead);
+    }
+    let ahead = ahead.or_else(|| count(&["rev-list", "--count", "HEAD", "--not", &format!("--remotes={remote}")]));
+    let out = net_git(dir, &["push", &remote, &format!("HEAD:{target}")], PUSH_SECS).await?;
+    if out.status.success() {
+        return Ok(Some(ahead.unwrap_or(0)));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("fetch first") || err.contains("non-fast-forward") {
+        return Err("원격에 먼저 올라온 커밋이 있습니다. 합친 뒤 다시 해야 합니다".into());
+    }
+    let lines: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let pick = |p: &[&str]| lines.iter().find(|l| p.iter().any(|x| l.starts_with(x)));
+    let line = pick(&["! "]).or_else(|| pick(&["fatal:", "error:"])).or(lines.last()).copied().unwrap_or("실패");
+    Err(line.chars().take(200).collect())
+}
+
+/// 저장소 하나를 당긴다. 결과는 출력의 마지막 줄
+async fn pull(dir: &Path) -> Result<String, String> {
+    let out = net_git(dir, &["pull", "--ff-only"], PULL_SECS).await?;
     let stream = if out.status.success() { &out.stdout } else { &out.stderr };
     let text = String::from_utf8_lossy(stream);
     let last: String =
@@ -399,6 +455,38 @@ mod tests {
         assert_eq!(targets.len(), 1, "{targets:?}");
         assert_eq!(skipped.len(), 2, "{skipped:?}");
         assert!(skipped.iter().any(|s| s.contains("gone")) && skipped.iter().any(|s| s.contains("plain")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn push_sends_pending_commits_and_never_forces() {
+        let root = temp("push");
+        let bare = root.join("origin.git");
+        let sh = |args: &[&str]| assert!(Command::new("git").args(args).output().unwrap().status.success(), "{args:?}");
+        let path = |p: &Path| p.display().to_string();
+        let (a, b) = (root.join("a"), root.join("b"));
+        repo_with_commit(&a, "a.txt", "one");
+        assert_eq!(push(&a).await, Ok(None), "원격이 없으면 할 것이 없다");
+        sh(&["init", "-q", "--bare", &path(&bare)]);
+        sh(&["-C", &path(&a), "remote", "add", "origin", &path(&bare)]);
+        let branch = repo::git(&a, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        let head = |d: &Path| repo::git(d, &["rev-parse", &format!("refs/heads/{branch}")]).unwrap();
+        assert_eq!(push(&a).await, Ok(Some(1)), "연결된 브랜치가 없으면 origin 의 같은 이름으로");
+        assert_eq!(head(&bare), head(&a));
+
+        sh(&["clone", "-q", "-b", &branch, &path(&bare), &path(&b)]);
+        assert_eq!(push(&b).await, Ok(Some(0)), "올릴 것이 없으면 그대로");
+        commit(&b, "b.txt", "two");
+        commit(&b, "b.txt", "three");
+        assert_eq!(push(&b).await, Ok(Some(2)), "밀린 커밋을 모두 올린다");
+        assert_eq!(head(&bare), head(&b));
+
+        // 원격이 앞서 있으면 거절되고 원격은 그대로다
+        commit(&a, "a.txt", "other");
+        let before = head(&bare);
+        let e = push(&a).await.unwrap_err();
+        assert!(e.contains("먼저 올라온 커밋"), "{e}");
+        assert_eq!(head(&bare), before);
         let _ = std::fs::remove_dir_all(&root);
     }
 

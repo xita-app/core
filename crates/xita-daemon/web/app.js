@@ -841,7 +841,7 @@ function analyzeButton(productId, label) {
  *   제안은 온 순서대로 전부 보였고, 즉시 처리는 로컬 커밋에서 멈췄다.
  * 변경 후 정책: '답할 보고'에는 실패했거나 소유자가 정할 것이 남은 처리만 온다. 자동 정리 기록은 '지난 것' 안에 확인 단추 없이 접어 둔다.
  *   결정할 것은 매출 효과순 몇 개만 보이고 나머지는 '다음 제안'에 접는다. 기대 효과·볼 지표를 보인다.
- *   '승인'은 스토어 문구 반영·앱 배포까지, '로컬까지만'은 전처럼 로컬 커밋까지. 나간 제안의 앞뒤 수치는 '지난 것'의 성적표에.
+ *   '승인'은 커밋·푸시·스토어 문구 반영·앱 배포까지, '작업만 하고 배포 안 함'은 이 컴퓨터의 커밋까지 (이름·푸시 2026-12-23). 나간 제안의 앞뒤 수치는 '지난 것'의 성적표에.
  * 변경 이유: 의미 없는 확인을 없애고 성장 제안에 집중 (사용자 요청 2026-12-22). xita 데스크탑과 같은 구성·문구.
  * 영향 범위: 보고함 네 탭, 현황 요약, 제품 개요 '이 제품 제안', 채팅 위 제안 막대. */
 const DESK_TABS = [['decide', '결정할 것'], ['working', '처리 중'], ['reports', '답할 보고'], ['past', '지난 것']]
@@ -903,10 +903,10 @@ function reportHead(text) {
 
 const deskProduct = (p) => (p ? `<a class="small muted" href="#/p/${enc(p)}">${esc(productName(p))}</a>` : '<span class="small faint">제품 없음</span>')
 
-/** 승인·로컬 처리 확인 문구. ship = 스토어 반영·배포까지 */
+/** 승인·작업만 하기 확인 문구. ship = 푸시·스토어 반영·배포까지 */
 function processNote(c, ship) {
-  if (ship) return `${c?.product ? `${productName(c.product)}: ` : ''}AI 가 끝까지 실행합니다. 검증을 통과하면 스토어 문구 반영과 앱 프로덕션 배포(심사 제출)까지 합니다. 가격 변경과 돈 쓰는 광고는 하지 않고 초안만 만들어 묻습니다.`
-  return `AI 가 ${c?.product ? `${productName(c.product)} 저장소` : 'xita 기본 폴더'}에서 바로 처리하고 보고합니다. 로컬 커밋까지 하고 푸시·배포 같은 바깥 일은 하지 않습니다.`
+  if (ship) return `${c?.product ? `${productName(c.product)}: ` : ''}AI 가 끝까지 실행합니다. 검증을 통과하면 커밋·푸시하고 스토어 문구 반영과 앱 프로덕션 배포(심사 제출)까지 합니다. 아직 푸시하지 않은 이전 커밋도 함께 올라갑니다. 가격 변경과 돈 쓰는 광고는 하지 않고 초안만 만들어 묻습니다.`
+  return `AI 가 ${c?.product ? `${productName(c.product)} 저장소` : 'xita 기본 폴더'}에서 작업하고 보고합니다. 이 컴퓨터에 커밋까지만 하고 푸시·배포·스토어 반영은 하지 않습니다.`
 }
 
 /** 지난 것의 상태 문구 */
@@ -938,7 +938,7 @@ function deskCard(c, where = deskWhere(c)) {
     if (c.status === 'discussing') flags.push('<span class="chip" style="--c:var(--blue)">대화 중</span>')
     if (c.status === 'later') flags.push(`<span class="chip" style="--c:var(--orange)"${c.until ? ` title="${esc(c.until)} 로 미뤘던 제안"` : ''}>다시 올라옴</span>`)
     // 바로 완료 (2026-12-09): 처리·할 일 없이 결정할 것에서 지난 것으로 옮긴다 — 앱 DeskView decideActions 와 같다
-    tools = b('ask', c.session ? '대화 열기' : '물어보기') + b('approve', '승인', 'btn primary sm') + b('process', '로컬까지만') + b('todo', '할 일로')
+    tools = b('ask', c.session ? '대화 열기' : '물어보기') + b('approve', '승인', 'btn primary sm') + b('process', '작업만 하고 배포 안 함') + b('todo', '할 일로')
       + b('done', '완료') + b('later', '나중에 ▾', 'btn ghost sm') + b('delete', '삭제', 'btn ghost sm danger')
   } else if (where === 'working') {
     body = c.status === 'processing'
@@ -948,6 +948,7 @@ function deskCard(c, where = deskWhere(c)) {
   } else if (where === 'reports') {
     const r = c.report || {}
     if (r.at) { when = modified(r.at) || when; whenIso = r.at }
+    if (c.pending) flags.push('<span class="chip" style="--c:var(--orange)">아직 안 나감</span>')
     body = `<div class="desk-result"><span class="chip" style="--c:${r.ok ? 'var(--green)' : 'var(--red)'}">${r.ok ? '성공' : '실패'}</span><span class="desk-result-line">${inlineMd(reportHead(r.text))}</span></div>
       ${r.text ? deskFold(`r:${c.id}`, '<span class="small">보고 전체</span>', `<div class="msg assistant desk-md">${renderMd(r.text, { preview: false })}</div>`) : ''}`
     tools = b('done', '확인', 'btn primary sm') + (r.session || c.session ? b('chat', '대화에서 이어가기') : '') + b('todo', '할 일로') + b('reprocess', '다시 처리', 'btn ghost sm')
@@ -978,8 +979,8 @@ function deskCard(c, where = deskWhere(c)) {
       <span class="chip" style="--c:${impColor}">${impLabel}</span>${flags.join('')}
       ${deskProduct(c.product)}<span class="spacer"></span>${when ? `<span class="small faint"${stamp(whenIso) ? ` title="마지막 수정 ${esc(stamp(whenIso))}"` : ''}>${esc(when)}</span>` : ''}
     </div>
-    <div class="desk-title">${esc(c.title)}</div>
-    ${why}${gain}${body}${panel}
+    <div class="desk-title">${c.with?.length ? `${esc(productName(c.product))} 제안 ${int(c.with.length + 1)}건` : esc(c.title)}</div>
+    ${c.with?.length ? deskWith(c) : `${why}${gain}`}${body}${panel}
     ${err ? `<div class="desk-err">${esc(err)}</div>` : ''}
     ${panel ? '' : `<div class="desk-tools">${tools}</div>`}
   </div>`
@@ -1068,13 +1069,63 @@ function deskOutcomes(rows) {
 /** 답할 보고: 실패했거나 소유자가 정할 것이 남은 처리 */
 const deskReports = (list) => list.map((c) => deskCard(c, 'reports')).join('')
 
+/* 결정할 것을 앱별로 묶기 (새, 2026-12-23)
+ * 변경 전 정책: 제안을 한 장씩 보여 하나씩 승인했다. 같은 앱의 제안 여럿을 승인하면 처리·배포·보고가 그만큼 따로였다.
+ * 변경 후 정책: 같은 앱의 제안이 둘 이상이면 한데 모으고 머리에 '모두 승인'을 둔다. 처리·배포·보고는 앱마다 한 번이다.
+ *   카드의 승인·나중에·삭제로 하나씩 정할 수도 있다.
+ * 변경 이유: 여러 사항이면 묶어서 보고하고 한 번에 처리하게 (사용자 요청 2026-12-23). xita 데스크탑과 같은 구성·문구.
+ * 영향 범위: 보고함 결정할 것·다음 제안의 순서와 묶음 머리. */
+function deskDecideList(list) {
+  const groups = new Map()
+  for (const c of list) {
+    const k = c.product || `-${c.id}`
+    groups.set(k, [...(groups.get(k) || []), c])
+  }
+  return [...groups].map(([p, cards]) => `${cards.length > 1 ? deskAppHead(p, cards) : ''}${cards.map((c) => deskCard(c, 'decide')).join('')}`).join('')
+}
+
+function deskAppHead(p, cards) {
+  const key = `p:${p}`
+  const err = state.deskErr.get(key)
+  return `<div class="desk-app-head" data-app="${esc(p)}" style="padding:12px 14px 4px"><div class="row" style="flex-wrap:wrap"><b>${esc(productName(p))}</b> <span class="small muted">제안 ${int(cards.length)}건</span><span class="spacer"></span>
+    <button type="button" class="btn primary sm" data-act="desk-approve-all" data-product="${esc(p)}" data-ids="${esc(cards.map((c) => c.id).join(','))}"${state.deskBusy.has(key) ? ' disabled' : ''}>모두 승인</button></div>
+    ${err ? `<div class="desk-err">${esc(err)}</div>` : ''}</div>`
+}
+
+async function deskApproveAll(p, ids) {
+  const key = `p:${p}`
+  if (state.deskBusy.has(key)) return
+  if (!confirm(`${productName(p)}: 제안 ${ids.length}건을 한 번에 처리합니다. 검증을 통과하면 커밋·푸시하고 스토어 문구 반영과 앱 프로덕션 배포(심사 제출)를 한 번만 하고, 보고도 하나로 옵니다. 아직 푸시하지 않은 이전 커밋도 함께 올라갑니다. 가격 변경과 돈 쓰는 광고는 하지 않고 초안만 만들어 묻습니다.`)) return
+  state.deskBusy.add(key)
+  state.deskErr.delete(key)
+  paintDesk()
+  try {
+    await post('/v1/desk/approve', { ids })
+    await loadDesk().catch(() => {})
+    toast(`제안 ${ids.length}건을 한 번에 맡겼습니다`, 'ok', { href: '#/desk/working', label: '처리 중 보기' })
+  } catch (e) {
+    state.deskErr.set(key, e.message || String(e))
+  } finally {
+    state.deskBusy.delete(key)
+    paintDesk()
+  }
+}
+
+/** 함께 처리한 제안 목록. 전에 따로 받은 보고가 있으면 접어 둔다 */
+function deskWith(c) {
+  if (!c.with?.length) return ''
+  return `<div class="small desk-with"><div>· ${esc(c.title)}</div>${c.with.map((w) => (w.report
+    ? deskFold(`m:${w.id}`, `· ${esc(w.title || w.id)} <span class="muted">이전 보고</span>`, `<div class="msg assistant desk-md">${renderMd(w.report, { preview: false })}</div>`)
+    : `<div>· ${esc(w.title || w.id)}</div>`)).join('')}</div>`
+}
+
 function deskDecide(d) {
   const list = d.decide || []
   const next = d.backlog || []
   const paused = d.paused ? `<div class="card small desk-paused"><b>자동 조사가 꺼져 있습니다.</b> <span class="muted">새 제안이 올라오지 않습니다.</span> <a href="#/settings">설정에서 켜기</a></div>` : ''
-  return `${paused}<div class="card desk-list" data-desk-list="decide">${list.length ? list.map((c) => deskCard(c, 'decide')).join('')
+  return `${paused}<div class="card desk-list" data-desk-list="decide">${list.length ? deskDecideList(list)
       : '<div class="empty">지금 결정할 제안이 없습니다. ‘AI 분석’으로 새로 받을 수 있습니다.</div>'}</div>
-    ${next.length ? `<div class="card section">${deskFold('backlog', `<b>다음 제안</b> <span class="small muted">${int(next.length)}개 · 위에서 정하면 차례로 올라옵니다</span>`, `<div class="desk-list">${next.map((c) => deskCard(c, 'decide')).join('')}</div>`)}</div>` : ''}`
+    ${next.length ? `<div class="card section">${deskFold('backlog', `<b>다음 제안</b> <span class="small muted">${int(next.length)}개 · 위에서 정하면 차례로 올라옵니다</span>`, `<div class="desk-list">${deskDecideList(next)}</div>`)}</div>` : ''}`
 }
 
 function deskPage(tab) {
@@ -1164,7 +1215,7 @@ function deskBarHtml(c) {
   const b = (act, label, cls = 'btn sm') => `<button type="button" class="${cls}" data-act="desk-${act}" data-id="${esc(c.id)}"${dis}>${label}</button>`
   let tag = ''
   let tools = ''
-  if (where === 'decide') tools = b('approve', '승인', 'btn primary sm') + b('process', '로컬까지만') + b('todo', '할 일로') + b('delete-menu', '삭제 ▾', 'btn ghost sm danger')
+  if (where === 'decide') tools = b('approve', '승인', 'btn primary sm') + b('process', '작업만 하고 배포 안 함') + b('todo', '할 일로') + b('delete-menu', '삭제 ▾', 'btn ghost sm danger')
   else if (where === 'working') {
     tag = c.status === 'processing' ? '<span class="chip" style="--c:var(--blue)">처리 중</span>' : '<span class="chip" style="--c:var(--gray)">차례 기다림</span>'
     tools = b('cancel', '멈추기', 'btn ghost sm danger')
@@ -3739,6 +3790,15 @@ function hlCode(code, lang) {
   return out + esc(code.slice(at))
 }
 
+/** 데몬에 넘기는 배포 요청 블록을 한 줄 글로 */
+function shipLine(code, closed) {
+  if (!closed) return '배포 요청을 적는 중…'
+  let s
+  try { s = JSON.parse(code) } catch { return '배포 요청을 읽지 못했습니다' }
+  const want = [s?.push && !s?.deploy ? '푸시' : '', s?.listing ? '스토어 문구' : '', s?.deploy ? '푸시·앱 배포' : ''].filter(Boolean)
+  return want.length ? `xita 에 맡긴 것: ${want.join(' · ')}` : 'xita 에 맡긴 배포 없음'
+}
+
 /** 블록 마크다운 → HTML. `preview` 면 ```html·```svg 를 미리보기로 (응답이 끝난 답만) */
 function renderMd(src, opts) {
   return mdBlocks(String(src).replace(/\r\n?/g, '\n').split('\n'), 0, opts).map((b) => b.html).join('')
@@ -3772,6 +3832,12 @@ function mdBlocks(lines, from = 0, { preview = true, diagrams = false } = {}) {
       const closed = i < lines.length
       i++
       const code = body.join('\n')
+      /* 배포 요청 블록 (새, 2026-12-23)
+       * 변경 전 정책: 보고함 처리가 데몬에 넘기는 ```ship 블록이 대화에 JSON 원문으로 보였다.
+       * 변경 후 정책: 무엇을 요청했는지 한 줄로만 보인다. 앱 Markdown.shipLine 과 같은 문구.
+       * 변경 이유: 내부 지시문은 읽을 글이 아니다 (사용자 요청 2026-12-23).
+       * 영향 범위: ship 블록의 표시만. 기록과 데몬이 읽는 내용은 그대로다. */
+      if (lang === 'ship') { out.push(`<p class="small muted">${esc(shipLine(code, closed))}</p>`); continue }
       /* 코드블록 머리 (변경) — 복사는 눌렀다는 표시("복사됨")로 바꾸고, 셸 코드블록(sh·bash·zsh·console, "$ " 한 줄)엔
        *   실행 단추를 단다. 앱과 달리 웹은 브라우저라 로컬 셸을 직접 못 돌리므로, 누르면 "이 명령 실행해 줘"를
        *   에이전트에게 보내 도구 권한 규칙 안에서 돌게 한다 (소유자 2026-11-12). */
@@ -8179,7 +8245,9 @@ const actions = {
   },
   async 'desk-approve'(el) { await deskProcess(el.dataset.id, true) },
   async 'desk-process'(el) { await deskProcess(el.dataset.id) },
-  async 'desk-reprocess'(el) { await deskProcess(el.dataset.id) },
+  async 'desk-approve-all'(el) { await deskApproveAll(el.dataset.product, el.dataset.ids.split(',')) },
+  // 처음 맡긴 범위 그대로 다시 한다 (승인한 것은 배포까지)
+  async 'desk-reprocess'(el) { await deskProcess(el.dataset.id, !!deskCardOf(el.dataset.id)?.ship) },
   async 'desk-todo'(el) {
     const r = await deskAct(el.dataset.id, 'todo')
     if (r) toastTodo(r.card || deskCardOf(el.dataset.id), r.change)

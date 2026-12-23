@@ -1154,6 +1154,24 @@ pub(crate) struct TurnEnd {
     pub ok: bool,
     /// 이번 턴의 마지막 어시스턴트 답 전문. 턴이 실패했으면 오류 문구
     pub text: String,
+    /// 이번 턴 입력 뒤의 어시스턴트 답 전부 (오래된 것부터). 확인 게이트가 말을 덧붙여도 그 앞의 보고가 남는다
+    pub answers: Vec<String>,
+}
+
+/// 이 입력으로 시작한 턴의 답 전부. 입력을 기록에서 찾지 못하면 비운다 (다른 턴의 답을 섞지 않는다)
+fn turn_answers(input: &str, records: &[xita_session::Record]) -> Vec<String> {
+    let input = input.trim();
+    let at = records
+        .iter()
+        .rposition(|r| matches!(&r.event, SessionEvent::User { text, .. } if text.trim_start().starts_with(input)));
+    let Some(at) = at else { return Vec::new() };
+    records[at..]
+        .iter()
+        .filter_map(|r| match &r.event {
+            SessionEvent::Assistant { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// 이번 턴의 마지막 어시스턴트 답. 루프가 준 답이 비면 이번 턴(마지막 사용자 말 뒤) 기록에서 찾는다
@@ -1279,8 +1297,9 @@ pub(crate) fn start_turn(
             Ok(out) => TurnEnd {
                 ok: out.result.reason == xita_loop::TurnEndReason::Completed,
                 text: last_answer(&out.result.text, guard.session.records()),
+                answers: turn_answers(&input, guard.session.records()),
             },
-            Err(e) => TurnEnd { ok: false, text: e.to_string() },
+            Err(e) => TurnEnd { ok: false, text: e.to_string(), answers: Vec::new() },
         };
         /* handoff rekeying (새, 2026-11-20)
          * 변경 전 정책: 턴이 세션을 바꾸는 일은 없어 열린 세션 맵의 키가 그대로였다.
@@ -1389,22 +1408,25 @@ pub(crate) fn start_turn_worker(
                             .clone()
                             .unwrap_or_else(|| sid.clone());
                         let final_dir = map_st.home.join("sessions").join(&final_sid);
-                        let text = match xita_session::Session::open(&final_dir) {
+                        let (text, answers) = match xita_session::Session::open(&final_dir) {
                             Ok(fresh) => {
                                 let t = last_answer("", fresh.records());
+                                let a = turn_answers(&input, fresh.records());
                                 guard.session = fresh;
                                 // 워커가 턴 중 /models 로 바꾼 선택(세션 저장)을 데몬도 따라간다.
                                 let _ = guard.restore_selection(None, None, None);
-                                t
+                                (t, a)
                             }
-                            Err(_) => String::new(),
+                            Err(_) => (String::new(), Vec::new()),
                         };
-                        (name, v, TurnEnd { ok, text })
+                        (name, v, TurnEnd { ok, text, answers })
                     }
-                    Err(e) => ("error".into(), json!({"error": e}), TurnEnd { ok: false, text: e }),
+                    Err(e) => {
+                        ("error".into(), json!({"error": e}), TurnEnd { ok: false, text: e, answers: Vec::new() })
+                    }
                 }
             }
-            Err(e) => ("error".into(), json!({"error": e}), TurnEnd { ok: false, text: e }),
+            Err(e) => ("error".into(), json!({"error": e}), TurnEnd { ok: false, text: e, answers: Vec::new() }),
         };
         let _ = tx.send(Event::default().event(name.clone()).data(v.to_string()));
         *open.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;

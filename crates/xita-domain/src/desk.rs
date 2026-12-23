@@ -210,8 +210,14 @@ pub struct Entry {
     /// 첫 동작 때 보고서에서 떠 둔 조언 (다음 분석으로 보고서가 바뀌어도 남는다)
     pub item: Value,
     pub session: Option<String>,
-    /// 즉시 처리를 스토어 반영·배포까지 승인했다 (맡길 때마다 새로 정한다)
+    /// 즉시 처리를 푸시·스토어 반영·배포까지 승인했다 (맡길 때마다 새로 정한다)
     pub ship: bool,
+    /// 처리는 끝났지만 아직 내보내지 않은 것 (푸시·스토어 문구·배포와 출시 노트). 같은 제품끼리 모아 한 번에 내보내고 비운다
+    pub pending: Option<Value>,
+    /// 함께 처리하는 같은 제품의 제안 id. 카드·보고는 이 제안 하나로 보인다
+    pub with: Vec<String>,
+    /// 이 제안을 함께 처리하는 대표 제안 id. 대표가 있으면 따로 보이지 않고 상태를 따라간다
+    pub lead: Option<String>,
     /// 삭제 이유: unneeded | already | wrong
     pub reason: Option<String>,
     pub note: String,
@@ -324,7 +330,11 @@ pub fn recover_stale(root: &Path) -> Result<bool, String> {
     let at = now_iso();
     let mut changed = false;
     for e in d.advice.values_mut().filter(|e| e.working()) {
-        e.report = Some(Report { at: at.clone(), text: RESTART_TEXT.into(), ok: false, session: e.session.clone() });
+        // 함께 처리하던 제안은 대표의 보고로 보이므로 전에 받은 보고를 지우지 않는다
+        if e.lead.is_none() {
+            e.report =
+                Some(Report { at: at.clone(), text: RESTART_TEXT.into(), ok: false, session: e.session.clone() });
+        }
         e.set("reported", "xita", &at);
         changed = true;
     }
@@ -463,10 +473,86 @@ pub fn apply(d: &mut Desk, id: &str, item: Option<&Value>, step: Step, by: &str,
             s => return Err(wrong_state(s)),
         },
     }
+    // 함께 처리하는 제안은 대표의 상태를 따라간다
+    let with = e.with.clone();
+    let state = (e.status.clone(), e.reason.clone(), e.note.clone(), e.until.clone());
     if remove {
         d.advice.remove(id);
     }
+    for m in &with {
+        if remove {
+            d.advice.remove(m);
+        } else if let Some(x) = d.advice.get_mut(m) {
+            (x.reason, x.note, x.until) = (state.1.clone(), state.2.clone(), state.3.clone());
+            if x.status != state.0 {
+                x.set(&state.0, by, at);
+            }
+        }
+    }
     Ok(())
+}
+
+/* 같은 제품의 제안을 한 처리로 모으기 (새, 2026-12-23)
+ * 변경 전 정책: 제안마다 세션·커밋·배포·보고가 따로였다. 한 앱의 제안 여럿을 승인하면 빌드가 여러 번 제출되고 보고도 그만큼 쌓였다.
+ * 변경 후 정책: 처리를 시작할 때 같은 제품에서 같은 범위(ship)로 맡긴 제안을 모두 이 제안에 모은다. 끝까지 승인한 처리면 아직 답하지
+ *   않은 그 제품의 승인 보고도 함께 모아, 앱마다 처리 하나·보고 하나가 되게 한다. 모인 제안은 대표의 상태를 따라간다.
+ * 변경 이유: 여러 사항이면 묶어서 처리하고 묶어서 보고한다 (사용자 요청 2026-12-23).
+ * 영향 범위: 보고함 처리의 시작. 제품 없는 제안과 하나만 맡긴 제안은 전과 같다. */
+pub fn gather(d: &mut Desk, id: &str) {
+    let product = |e: &Entry| e.item["product"].as_str().unwrap_or_default().to_string();
+    let Some((name, ship)) = d.advice.get(id).map(|e| (product(e), e.ship)) else { return };
+    if name.is_empty() {
+        return;
+    }
+    let found: Vec<String> = d
+        .advice
+        .iter()
+        .filter(|(k, e)| k.as_str() != id && e.lead.is_none() && e.ship == ship && product(e) == name)
+        .filter(|(_, e)| e.status == "queued" || (ship && e.status == "reported"))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut with = d.advice.get(id).map(|e| e.with.clone()).unwrap_or_default();
+    for k in found {
+        // 그 제안이 전에 모았던 것까지 옮긴다
+        let inner = d.advice.get_mut(&k).map(|e| std::mem::take(&mut e.with)).unwrap_or_default();
+        with.push(k);
+        with.extend(inner);
+    }
+    with.retain(|k| d.advice.contains_key(k));
+    with.sort();
+    with.dedup();
+    for k in &with {
+        if let Some(e) = d.advice.get_mut(k) {
+            e.lead = Some(id.to_string());
+            e.ship = ship;
+            // 내보낼 것은 이번 처리가 합쳐서 새로 정한다
+            e.pending = None;
+        }
+    }
+    if let Some(e) = d.advice.get_mut(id) {
+        e.with = with;
+    }
+}
+
+/// 대표 제안의 카드에 합쳐져 따로 보이지 않는다
+fn merged(d: &Desk, e: &Entry) -> bool {
+    e.lead.as_ref().is_some_and(|l| d.advice.contains_key(l))
+}
+
+/// 함께 처리하는 제안까지 실은 카드
+pub fn card_of(d: &Desk, id: &str, e: &Entry) -> Value {
+    let mut v = card(id, &e.item, Some(e));
+    let with: Vec<Value> = e
+        .with
+        .iter()
+        .filter_map(|k| d.advice.get(k).map(|x| (k, x)))
+        .map(|(k, x)| {
+            json!({"id": k, "title": x.item["title"], "why": x.item["why"], "action": x.item["action"],
+                   "report": x.report.as_ref().map(|r| r.text.clone())})
+        })
+        .collect();
+    v["with"] = json!(with);
+    v
 }
 
 // ---- 보기 (`overview`) --------------------------------------------------------------
@@ -485,6 +571,8 @@ pub fn card(id: &str, item: &Value, e: Option<&Entry>) -> Value {
         "until": e.and_then(|e| e.until.clone()),
         "change": e.and_then(|e| e.change.clone()),
         "report": e.and_then(|e| e.report.clone()),
+        "pending": e.is_some_and(|e| e.pending.is_some()),
+        "ship": e.is_some_and(|e| e.ship),
         "updated": e.map(|e| e.updated.clone()),
     })
 }
@@ -706,7 +794,7 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
         }
         match d.advice.get(id) {
             None => fresh.push(card(id, a, None)),
-            Some(e) if in_decide(e, today) => open.push(card(id, &e.item, Some(e))),
+            Some(e) if in_decide(e, today) && !merged(d, e) => open.push(card_of(d, id, e)),
             Some(_) => {}
         }
     }
@@ -720,23 +808,23 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
     let mut rest: Vec<(&String, &Entry)> = d
         .advice
         .iter()
-        .filter(|(id, e)| !seen.contains(id.as_str()) && !dismissed(id) && in_decide(e, today))
+        .filter(|(id, e)| !seen.contains(id.as_str()) && !dismissed(id) && in_decide(e, today) && !merged(d, e))
         .collect();
     rest.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
-    open.extend(rest.into_iter().map(|(id, e)| card(id, &e.item, Some(e))));
+    open.extend(rest.into_iter().map(|(id, e)| card_of(d, id, e)));
     let (decide, backlog) = shortlist(open, fresh);
 
-    let mut working: Vec<(&String, &Entry)> = d.advice.iter().filter(|(_, e)| e.working()).collect();
+    let mut working: Vec<(&String, &Entry)> = d.advice.iter().filter(|(_, e)| e.working() && !merged(d, e)).collect();
     working.sort_by(|a, b| a.1.queued_at().cmp(b.1.queued_at()));
-    let working: Vec<Value> = working.into_iter().map(|(id, e)| card(id, &e.item, Some(e))).collect();
+    let working: Vec<Value> = working.into_iter().map(|(id, e)| card_of(d, id, e)).collect();
 
     let mut reports: Vec<(String, Value)> = d
         .advice
         .iter()
-        .filter(|(_, e)| e.status == "reported")
+        .filter(|(_, e)| e.status == "reported" && !merged(d, e))
         .map(|(id, e)| {
             let at = e.report.as_ref().map_or(e.updated.clone(), |r| r.at.clone());
-            (at, card(id, &e.item, Some(e)))
+            (at, card_of(d, id, e))
         })
         .collect();
     reports.sort_by(|a, b| b.0.cmp(&a.0));
@@ -748,9 +836,10 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
         .filter(|(_, e)| {
             matches!(e.status.as_str(), "done" | "todo" | "deleted") || (e.status == "later" && !e.due(today))
         })
+        .filter(|(_, e)| !merged(d, e))
         .collect();
     past.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
-    let past: Vec<Value> = past.into_iter().take(PAST_MAX).map(|(id, e)| card(id, &e.item, Some(e))).collect();
+    let past: Vec<Value> = past.into_iter().take(PAST_MAX).map(|(id, e)| card_of(d, id, e)).collect();
 
     json!({
         "ok": true,

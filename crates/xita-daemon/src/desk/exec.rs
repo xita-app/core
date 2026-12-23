@@ -11,12 +11,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
-use serde_json::Value;
+use serde_json::{Value, json};
 use xita_harness::permissions::Mode;
 use xita_loop::Cancel;
 
-use super::{Entry, STOPPED_TEXT, Step, apply, attach_session, now, update};
-use crate::portfolio::{deploy, listing, repo};
+use super::{Desk, Entry, STOPPED_TEXT, Step, apply, attach_session, load, now, update};
+use crate::portfolio::{activity, deploy, listing, repo};
 use crate::{Live, Open, Shared, TurnEnd};
 
 /// 보고함이 띄운 턴의 `origin` (지켜보는 화면이 누가 보낸 턴인지 안다)
@@ -136,6 +136,8 @@ impl Exec {
             if d.advice.get(id).is_none_or(|e| e.status != "queued") {
                 return Ok(None);
             }
+            // 같은 제품에서 함께 맡긴 제안을 이 처리 하나로 모은다
+            xita_domain::desk::gather(d, id);
             apply(d, id, None, Step::Processing, "xita", &now())?;
             Ok(d.advice.get(id).cloned())
         });
@@ -345,19 +347,7 @@ pub fn process_prompt(
 ) -> String {
     let title = item["title"].as_str().unwrap_or_default().trim();
     let follow = if continued { "위 논의 내용을 반영해 처리하세요.\n" } else { "" };
-    let outside = if ship {
-        "사용자가 스토어 반영과 앱 배포까지 승인했습니다. 다만 푸시·배포·업로드 명령은 직접 실행하지 마세요. \
-         올릴 것이 있으면 보고 맨 끝에 아래 블록 하나를 적으면 xitad 가 이어서 올립니다.\n\
-         ```ship\n{\"listing\": false, \"deploy\": false, \"notes_ko\": \"\", \"notes_en\": \"\"}\n```\n\
-         앱 이름에는 가격·무료·광고 없음·순위 같은 홍보 문구를 넣지 마세요 (Google Play 정책 위반이라 올리지 않습니다). \
-         listing 은 xita_store_listing_set 으로 스토어 문구를 고쳤을 때만, deploy 는 앱 코드를 고쳐 테스트가 통과하고 \
-         로컬 커밋까지 마쳤을 때만 true 로 적습니다. deploy 면 출시 노트(notes_ko·notes_en)를 사용자가 읽을 말로 채우세요. \
-         올릴 것이 없거나 검증이 실패했으면 블록을 적지 않습니다. \
-         가격·인앱 상품 변경, 돈 쓰는 광고, 계정 설정, DB 변경, 외부 사이트 게시는 승인 범위가 아닙니다. \
-         바로 쓸 수 있는 완성된 초안을 만들어 남은 일에 적으세요."
-    } else {
-        "푸시·배포·스토어 업로드·DB 변경·메시지 전송처럼 바깥에 영향을 주는 일은 하지 말고 남은 일에 적으세요."
-    };
+    let outside = if ship { SHIP_RULES } else { LOCAL_RULES };
     format!(
         "제안 처리: {title}\n\n{}\n\n{follow}사용자가 이 제안을 지금 처리하라고 했습니다. 결과 보고만 받습니다. \
          필요한 조사·수정·테스트를 끝까지 하고 로컬 커밋까지 해도 됩니다. {outside}\n\
@@ -368,10 +358,73 @@ pub fn process_prompt(
     )
 }
 
+/// 작업만 맡긴 처리에 주는 규칙
+const LOCAL_RULES: &str =
+    "푸시·배포·스토어 업로드·DB 변경·메시지 전송처럼 바깥에 영향을 주는 일은 하지 말고 남은 일에 적으세요.";
+
+/// 끝까지 승인한 처리에 주는 규칙: 직접 올리지 않고 ship 블록으로 넘긴다
+const SHIP_RULES: &str = "사용자가 커밋·푸시·스토어 반영·앱 배포까지 승인했습니다. 바꾼 파일은 커밋까지 마치고, 푸시·배포·업로드 명령은 \
+    직접 실행하지 마세요. 올릴 것이 있으면 보고 맨 끝에 아래 블록 하나를 적으면 xitad 가 이어서 올립니다. \
+    같은 앱의 다른 제안이 남아 있으면 모아서 한 번에 올립니다.\n\
+    ```ship\n{\"push\": false, \"listing\": false, \"deploy\": false, \"notes_ko\": \"\", \"notes_en\": \"\"}\n```\n\
+    push 는 저장소에 커밋을 남겼고 검증이 통과했으면 true 로 적습니다 (deploy 에는 푸시가 포함됩니다). \
+    앱 이름에는 가격·무료·광고 없음·순위 같은 홍보 문구를 넣지 마세요 (Google Play 정책 위반이라 올리지 않습니다). \
+    listing 은 xita_store_listing_set 으로 스토어 문구를 고쳤을 때만, deploy 는 앱 코드를 고쳐 테스트가 통과하고 \
+    로컬 커밋까지 마쳤을 때만 true 로 적습니다. deploy 는 Google Play 에 올리는 Android 앱만 됩니다. 다른 앱은 push 까지만 적고 \
+    배포에 필요한 일을 남은 일에 적으세요. deploy 면 출시 노트(notes_ko·notes_en)를 사용자가 읽을 말로 채우세요. \
+    올릴 것이 없거나 검증이 실패했으면 블록을 적지 않습니다. 블록을 적은 뒤 추가 확인에서 올리면 안 되는 문제가 나오면 \
+    모두 false 인 블록을 다시 적어 취소하세요. \
+    가격·인앱 상품 변경, 돈 쓰는 광고, 계정 설정, DB 변경, 외부 사이트 게시는 승인 범위가 아닙니다. \
+    바로 쓸 수 있는 완성된 초안을 만들어 남은 일에 적으세요.";
+
+/// 묶음 프롬프트에 싣는 보고 하나의 길이 (글자)
+const BUNDLE_REPORT_CHARS: usize = 3000;
+
+/// 같은 제품의 제안 여럿을 한 번에 처리하는 턴. 작업·검증·보고·배포가 모두 한 번이다
+fn batch_prompt(
+    product: Option<&str>,
+    name: Option<&str>,
+    repo: Option<&str>,
+    ids: &[String],
+    d: &Desk,
+    ship: bool,
+) -> String {
+    let mut list = String::new();
+    for (n, (id, e)) in ids.iter().filter_map(|id| d.advice.get(id).map(|e| (id, e))).enumerate() {
+        let title = e.item["title"].as_str().unwrap_or(id);
+        list.push_str(&format!("\n### {}. {title}\n{}\n", n + 1, facts(Some(id), product, name, repo, &e.item)));
+        let Some(r) = e.report.as_ref().filter(|r| !r.text.trim().is_empty()) else { continue };
+        // 결론과 남은 일은 끝에 있어 뒤쪽을 남긴다
+        let skip = r.text.chars().count().saturating_sub(BUNDLE_REPORT_CHARS);
+        let text: String = r.text.chars().skip(skip).collect();
+        let state = if r.ok { "성공" } else { "실패" };
+        list.push_str(&format!("\n이전 처리 보고 ({state}):\n{}\n", text.trim()));
+    }
+    let (n, who) = (ids.len(), name.or(product).unwrap_or("제품"));
+    let outside = if ship { SHIP_RULES } else { LOCAL_RULES };
+    format!(
+        "제안 처리: {who} 제안 {n}건 한 번에\n\n\
+         사용자가 이 제품의 아래 제안 {n}건을 한 번에 처리하라고 했습니다. 결과 보고도 하나만 받습니다.\n\
+         1. 모두 읽고 겹치거나 부딪치는 것을 정리한 뒤 한 흐름으로 작업하세요. 필요한 조사·수정·테스트를 끝까지 하고, 마지막에 모두 합친 상태로 검증하세요.\n\
+         2. 이전 처리 보고가 붙은 제안은 이미 작업한 것입니다. git status·git log 로 확인해 다시 만들지 말고 빠진 것만 마저 하세요. \
+         그 보고의 남은 일 중 아직 유효한 것은 이번 보고로 옮기세요.\n\
+         3. 하나가 막히면 이유를 적고 나머지는 계속하세요.\n\
+         4. 커밋하지 않은 변경 중 이 제안들과 관계없는 것은 커밋하거나 되돌리지 말고 남은 일에 적으세요. 커밋이 hook 에 막히면 우회하지 말고 \
+         막힌 이유와 필요한 결정을 남은 일에 적으세요.\n\
+         5. 이미 스토어에 제출한 빌드 뒤로 앱 코드가 바뀌지 않았거나 이미 올린 스토어 문구가 그대로면 다시 올리지 않습니다. \
+         출시 노트는 아직 나가지 않은 변경을 모두 합쳐 언어마다 500자 안으로 적습니다.\n\n{outside}\n\
+         남은 일에는 사용자가 정하거나 직접 해야만 하는 것만 적고, 없으면 '없음'이라고만 적으세요. \
+         확인해 달라는 말이나 선택해도 되는 후속 작업은 적지 않습니다.\n\
+         끝나면 이 형식으로 보고:\n## 결과 (한 줄)\n## 한 일 (제안마다 한 줄)\n## 바뀐 파일\n## 검증\n## 남은 일 (사용자 결정 필요)\n\n\
+         ---\n처리할 제안\n{list}"
+    )
+}
+
 /// 처리 세션이 올려 달라고 적은 것 (보고 끝의 ```ship 블록)
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Ship {
+    pub push: bool,
     pub listing: bool,
     pub deploy: bool,
     pub notes_ko: String,
@@ -380,12 +433,78 @@ pub struct Ship {
 
 /// 보고에서 마지막 ship 블록을 떼어 (블록 없는 보고, 올릴 것). 읽을 수 없는 블록은 보고에 그대로 두고 올리지 않는다
 pub fn split_ship(text: &str) -> (String, Option<Ship>) {
+    let (rest, s) = take_ship(text);
+    (rest, s.filter(|s| s.push || s.listing || s.deploy))
+}
+
+/* 이번 처리의 답 전체에서 보고와 올릴 것 찾기 (새, 2026-12-23)
+ * 변경 전 정책: 턴의 마지막 답 하나만 봤다. 보고 뒤에 확인 게이트가 '테스트를 다시 돌리라'고 말을 넣으면 그 짧은 답이 보고가 되어,
+ *   앞 보고의 ship 블록을 놓치고(승인했는데 배포되지 않음) 보고 본문과 '남은 일'도 사라졌다.
+ * 변경 후 정책: '남은 일' 칸이 있는 마지막 답을 보고로 쓰고, 그 뒤 마지막 답은 '추가 확인'으로 붙인다. ship 블록은 가장 나중에 적은
+ *   것을 쓴다. 모두 false 인 블록은 취소로 본다.
+ * 변경 이유: 승인한 제안이 빠짐없이 나가게 (사용자 요청 2026-12-23).
+ * 영향 범위: 보고함 처리의 보고 글과 올릴 것. 답이 하나뿐이면 전과 같다. */
+fn report_of(answers: &[String], last: &str) -> (String, Option<Ship>) {
+    let has_todo = |t: &str| t.lines().any(|l| l.trim_start().starts_with('#') && l.contains("남은 일"));
+    let wanted = answers
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .chain([last])
+        .find_map(|t| take_ship(t).1)
+        .filter(|s| s.push || s.listing || s.deploy);
+    let tail = take_ship(last).0;
+    let text = match answers.iter().rev().find(|t| has_todo(t)) {
+        Some(main) if !has_todo(last) && !tail.trim().is_empty() => {
+            format!("{}\n\n## 추가 확인\n{}", take_ship(main).0, tail.trim())
+        }
+        Some(main) if !has_todo(last) => take_ship(main).0,
+        _ => tail,
+    };
+    (text, wanted)
+}
+
+/// 언어 하나의 출시 노트 한도 (Google Play)
+const NOTES_MAX: usize = 500;
+
+/// 여러 제안의 올릴 것을 하나로. 출시 노트는 같은 줄을 빼고 이어 붙이며 한도를 넘는 줄은 뺀다
+fn merge_ships(all: &[Ship]) -> Ship {
+    let notes = |pick: fn(&Ship) -> &str| {
+        let mut out: Vec<&str> = Vec::new();
+        let mut len = 0;
+        for l in all.iter().flat_map(|s| pick(s).lines()).map(str::trim).filter(|l| !l.is_empty()) {
+            let n = l.chars().count() + usize::from(!out.is_empty());
+            if !out.contains(&l) && len + n <= NOTES_MAX {
+                out.push(l);
+                len += n;
+            }
+        }
+        out.join("\n")
+    };
+    Ship {
+        push: all.iter().any(|s| s.push),
+        listing: all.iter().any(|s| s.listing),
+        deploy: all.iter().any(|s| s.deploy),
+        notes_ko: notes(|s| &s.notes_ko),
+        notes_en: notes(|s| &s.notes_en),
+    }
+}
+
+/// 마지막 ship 블록을 떼어 그대로 읽는다 (모두 false 여도 돌려준다)
+fn take_ship(text: &str) -> (String, Option<Ship>) {
     let Some(at) = text.rfind("```ship") else { return (text.to_string(), None) };
     let body = &text[at + "```ship".len()..];
     let Some(end) = body.find("```") else { return (text.to_string(), None) };
     let Ok(s) = serde_json::from_str::<Ship>(body[..end].trim()) else { return (text.to_string(), None) };
     let rest = format!("{}{}", text[..at].trim_end(), &body[end + 3..]);
-    (rest.trim_end().to_string(), (s.listing || s.deploy).then_some(s))
+    (rest.trim_end().to_string(), Some(s))
+}
+
+/// 저장소에 Google Play 로 올릴 Android 앱이 없는 제품 (맥 앱·웹 등). 저장소를 모르면 false
+fn no_android(st: &Shared, product: &str) -> bool {
+    let doc = st.ws.read("product", product).ok().flatten();
+    let dir = doc.as_ref().and_then(|d| d.get_str("repo_path")).map(repo::expand).filter(|d| d.is_dir());
+    dir.is_some_and(|d| !repo::components(&d).1.iter().any(|c| c.app_type == "ANDROID"))
 }
 
 /// 배포 작업이 끝날 때까지 기다린다. 멈추면 기다리기만 그만둔다 (이미 시작한 업로드는 되돌릴 수 없다)
@@ -406,6 +525,16 @@ async fn wait_job(job: &str, cancel: &Cancel) -> Result<Value, String> {
     }
 }
 
+/// 배포할 앱 폴더. 커밋하지 않은 변경이 있으면 배포하지 않는다
+fn release_dir(st: &Shared, product: &str) -> Result<PathBuf, String> {
+    let dir = deploy::android_dir(&st.ws, product)?;
+    match repo::git(&dir, &["status", "--porcelain"]) {
+        Some(t) if t.trim().is_empty() => Ok(dir),
+        Some(_) => Err("커밋하지 않은 변경이 있어 배포하지 않았습니다".into()),
+        None => Err("저장소 상태를 읽지 못해 배포하지 않았습니다".into()),
+    }
+}
+
 /* 승인한 제안 올리기 (새, 2026-12-22)
  * 변경 전 정책: 없음. 처리 결과를 스토어에 올리는 일은 늘 사람이 따로 시켜야 했다.
  * 변경 후 정책: 소유자가 끝까지 승인했고 처리 턴이 성공했으면, 세션이 적은 대로 스토어 문구(이미지는 그대로)와 프로덕션
@@ -413,10 +542,52 @@ async fn wait_job(job: &str, cancel: &Cancel) -> Result<Value, String> {
  *   올라가면 할 일에 `live_at` 을 적어 성적표가 그날부터 잰다. Play Console 에서 직접 제출해야 하면 남은 일로 남긴다.
  * 변경 이유: 승인 한 번으로 매출에 닿는 데까지 끝낸다 (사용자 요청 2026-12-22).
  * 영향 범위: ship 으로 맡긴 처리만. 그 제품의 Play 등록정보·프로덕션 트랙. 업로드 규칙은 deploy·listing 모듈 그대로다. */
-/// (성공, 보고에 붙일 글)
-async fn ship(st: &Shared, product: &str, change: Option<&str>, s: &Ship, cancel: &Cancel) -> (bool, String) {
+/* 승인에 푸시 포함 (변경, 2026-12-23)
+ * 변경 전 정책: 승인해도 커밋은 이 컴퓨터에만 남고, 배포가 올린 버전 번호는 커밋되지 않아 다음 승인 배포를 막았다.
+ * 변경 후 정책: 버전 번호 커밋 → 푸시 → 스토어 문구 → 배포 순서로 한다. 푸시가 거절되면(원격이 앞섬 등) 뒤를 하지 않는다.
+ *   강제로 밀지 않고, 원격이 없는 저장소는 건너뛴다. 푸시만 했으면 사용자에게 나간 것이 아니라 `live_at` 을 적지 않는다.
+ * 변경 이유: 승인은 커밋·푸시·배포까지라는 뜻이다 (사용자 요청 2026-12-23).
+ * 영향 범위: ship 으로 맡긴 처리만. 그 제품의 저장소들에서 전에 푸시하지 않은 커밋도 함께 올라간다. */
+/// (성공, 보고에 붙일 글). `changes` 는 함께 나가는 할 일들
+async fn ship(st: &Shared, product: &str, changes: &[&str], s: &Ship, cancel: &Cancel) -> (bool, String) {
     let (mut done, mut todo, mut failed) = (Vec::new(), Vec::new(), None);
-    if s.listing {
+    let mut live = false;
+    // Android 앱이 없는 제품은 푸시까지만 하고, 배포가 남았다고 알린다 (실패가 아니다)
+    let other = s.deploy && no_android(st, product);
+    if other {
+        todo.push("Android 앱이 아니라 자동 배포는 하지 않았습니다. 이 앱의 릴리스는 따로 해야 합니다");
+    }
+    let deploy = s.deploy && !other;
+    // 배포할 수 없는 상태면 번호를 올리지 않는다. 그 이유는 아래 배포 단계가 알린다
+    if deploy
+        && let Ok(dir) = release_dir(st, product)
+        && let Err(e) = deploy::bump_and_commit(&dir)
+    {
+        failed = Some(format!("버전 번호 커밋 실패: {e}"));
+    }
+    if (s.push || s.deploy) && failed.is_none() {
+        let repos = activity::product_repos(&st.ws, product);
+        if repos.is_empty() && s.push {
+            failed = Some("푸시 실패: 제품 폴더에서 git 저장소를 찾지 못했습니다".to_string());
+        }
+        for dir in repos {
+            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if cancel.is_cancelled() {
+                failed = Some("푸시 실패: 사용자가 멈췄습니다".to_string());
+                break;
+            }
+            match activity::push(&dir).await {
+                Ok(Some(0)) => {}
+                Ok(Some(n)) => done.push(format!("{name}: 커밋 {n}개를 푸시했습니다")),
+                Ok(None) => done.push(format!("{name}: 연결된 원격 저장소가 없어 푸시는 건너뛰었습니다")),
+                Err(e) => {
+                    failed = Some(format!("푸시 실패 ({name}): {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    if s.listing && failed.is_none() {
         let o = listing::Opts { dry_run: false, no_images: true, confirmed: true };
         // 자동으로 올리는 문구라 앱 이름의 정책 위반을 먼저 거른다
         let claims = match xita_domain::listing::load(&st.ws, product) {
@@ -430,6 +601,7 @@ async fn ship(st: &Shared, product: &str, change: Option<&str>, s: &Ship, cancel
         };
         match r {
             Ok(v) => {
+                live = true;
                 done.push("스토어 문구를 올렸습니다 (Google 검토 뒤 반영)".to_string());
                 if v["sent_for_review"] == false {
                     todo.push("Play Console 에서 스토어 문구 변경을 검토로 보내기");
@@ -438,29 +610,22 @@ async fn ship(st: &Shared, product: &str, change: Option<&str>, s: &Ship, cancel
             Err(e) => failed = Some(format!("스토어 문구 업로드 실패: {e}")),
         }
     }
-    if s.deploy && failed.is_none() {
-        let r = match deploy::android_dir(&st.ws, product) {
-            Ok(dir) => match repo::git(&dir, &["status", "--porcelain"]) {
-                Some(t) if t.trim().is_empty() => {
-                    let o = deploy::Opts {
-                        track: "production".into(),
-                        notes: Some(s.notes_ko.clone()),
-                        notes_en: Some(s.notes_en.clone()),
-                        submit: true,
-                        bump: true,
-                        confirmed: true,
-                        ..Default::default()
-                    };
-                    match deploy::start(st, product, o, None) {
-                        Ok(job) => wait_job(&job, cancel).await,
-                        Err(e) => Err(e),
-                    }
-                }
-                Some(_) => Err("커밋하지 않은 변경이 있어 배포하지 않았습니다".into()),
-                None => Err("저장소 상태를 읽지 못해 배포하지 않았습니다".into()),
-            },
+    if deploy && failed.is_none() {
+        // 버전 번호는 위에서 올려 커밋했다
+        let o = deploy::Opts {
+            track: "production".into(),
+            notes: Some(s.notes_ko.clone()),
+            notes_en: Some(s.notes_en.clone()),
+            submit: true,
+            bump: false,
+            confirmed: true,
+            ..Default::default()
+        };
+        let r = match release_dir(st, product).and_then(|_| deploy::start(st, product, o, None)) {
+            Ok(job) => wait_job(&job, cancel).await,
             Err(e) => Err(e),
         };
+        live |= r.is_ok();
         match r {
             Ok(v) if v["submitted"] == true => {
                 done.push(format!("빌드 {} 을 프로덕션 심사에 제출했습니다", v["version_code"]));
@@ -472,17 +637,15 @@ async fn ship(st: &Shared, product: &str, change: Option<&str>, s: &Ship, cancel
             Err(e) => failed = Some(format!("배포 실패: {e}")),
         }
     }
-    if !done.is_empty()
-        && let Some(id) = change
-        && let Ok(Some(mut d)) = st.ws.read("change", id)
-    {
+    for id in changes.iter().filter(|_| live) {
+        let Ok(Some(mut d)) = st.ws.read("change", id) else { continue };
         d.set("live_at", now());
         if let Err(e) = st.ws.upsert("change", id, d) {
             eprintln!("xitad desk: {id}: {e}");
         }
     }
     let ok = failed.is_none();
-    let mut text = String::from("## 스토어 반영\n");
+    let mut text = String::from("## 내보낸 것\n");
     for l in done.iter().chain(failed.iter()) {
         text.push_str(&format!("- {l}\n"));
     }
@@ -493,6 +656,92 @@ async fn ship(st: &Shared, product: &str, change: Option<&str>, s: &Ship, cancel
         }
     }
     (ok, text)
+}
+
+/// 보고에서 내보낸 결과가 시작하는 자리
+const OUT_HEAD: &str = "\n\n## 내보낸 것";
+
+/* 같은 제품은 모아서 한 번에 내보내기 (새, 2026-12-23)
+ * 변경 전 정책: 승인한 제안마다 처리가 끝나는 대로 따로 푸시·배포했다. 같은 앱의 제안 둘을 승인하면 몇 분 사이에 빌드가 둘 제출됐다.
+ * 변경 후 정책: 처리를 시작할 때 맡겨져 있던 제안은 이미 한 처리로 모여 있다(xita_domain::desk::gather). 처리 중에 같은 제품을 더
+ *   승인했으면 올릴 것을 `pending` 에 적고 미뤘다가, 줄의 마지막 처리가 성공했을 때 합쳐서 한 번 내보낸다. 실패하거나 멈추면
+ *   내보내지 않고 남겨, 그 제품의 다음 처리나 '다시 처리'가 성공할 때 함께 나간다.
+ * 변경 이유: 한 앱의 변경을 배포 한 번으로 내보내게 (사용자 요청 2026-12-23).
+ * 영향 범위: 끝까지 승인한 처리의 푸시·스토어 문구·배포 시점. 제품이 다르면 서로 기다리지 않는다. */
+/// 보고에 붙일 (성공, 글). 내보내거나 알릴 것이 없으면 None
+async fn hand_over(
+    st: &Shared,
+    product: &str,
+    id: &str,
+    wanted: Option<Ship>,
+    cancel: &Cancel,
+) -> Option<(bool, String)> {
+    let root = st.ws.root().to_path_buf();
+    let mine = wanted.is_some();
+    if let Some(s) = wanted {
+        let saved = update(&root, |d| {
+            if let Some(e) = d.advice.get_mut(id) {
+                e.pending = Some(json!(s));
+            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            return Some((false, format!("## 내보낸 것\n- 내보낼 것을 적어 두지 못했습니다: {}\n", e.message)));
+        }
+    }
+    let d = load(&root);
+    let ready: Vec<(&String, &Entry)> = d
+        .advice
+        .iter()
+        .filter(|(_, e)| lane(&e.item) == product && e.pending.is_some() && e.status != "deleted")
+        .collect();
+    let waiting = d
+        .advice
+        .iter()
+        .filter(|(k, e)| k.as_str() != id && e.ship && e.status == "queued" && lane(&e.item) == product)
+        .count();
+    if ready.is_empty() || (waiting > 0 && !mine) {
+        return None;
+    }
+    if waiting > 0 {
+        let t = format!(
+            "## 내보낸 것\n- 아직 내보내지 않았습니다. 같은 앱의 남은 제안 {waiting}건이 끝나면 한 번에 내보냅니다\n"
+        );
+        return Some((true, t));
+    }
+    let ships: Vec<Ship> =
+        ready.iter().filter_map(|(_, e)| serde_json::from_value(e.pending.clone().unwrap_or_default()).ok()).collect();
+    let changes: Vec<&str> = ready
+        .iter()
+        .flat_map(|(_, e)| std::iter::once(*e).chain(e.with.iter().filter_map(|m| d.advice.get(m))))
+        .filter_map(|e| e.change.as_deref().or_else(|| e.item["change"].as_str()))
+        .collect();
+    let (ok, mut note) = ship(st, product, &changes, &merge_ships(&ships), cancel).await;
+    if ready.len() > 1 {
+        let titles: Vec<&str> = ready.iter().filter_map(|(_, e)| e.item["title"].as_str()).collect();
+        let head = format!("## 내보낸 것\n- 제안 {}건을 모아 한 번에: {}\n", ready.len(), titles.join(" · "));
+        note = note.replacen("## 내보낸 것\n", &head, 1);
+    }
+    if ok {
+        let ids: Vec<String> = ready.iter().map(|(k, _)| (*k).clone()).collect();
+        let res = update(&root, |d| {
+            for k in &ids {
+                let Some(e) = d.advice.get_mut(k) else { continue };
+                e.pending = None;
+                if k != id
+                    && let Some(r) = &mut e.report
+                {
+                    let body = r.text.split(OUT_HEAD).next().unwrap_or_default().to_string();
+                    r.text = format!("{body}\n\n{note}");
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
+            eprintln!("xitad desk: {}", e.message);
+        }
+    }
+    Some((ok, note))
 }
 
 fn prompt_parts(c: &Context) -> (Option<&str>, Option<&str>, Option<String>) {
@@ -591,17 +840,23 @@ async fn process(st: Shared, id: String, e: Entry, cancel: Cancel) -> Outcome {
     };
     attach_session(&root, &id, &sid);
     let (product, name, repo) = prompt_parts(&c);
-    let input = process_prompt(Some(&id), product, name, repo.as_deref(), &e.item, continued, e.ship);
+    let input = if e.with.is_empty() {
+        process_prompt(Some(&id), product, name, repo.as_deref(), &e.item, continued, e.ship)
+    } else {
+        let ids: Vec<String> = std::iter::once(&id).chain(&e.with).cloned().collect();
+        batch_prompt(product, name, repo.as_deref(), &ids, &load(&root), e.ship)
+    };
     hold(&live);
     let end = hands_off_turn(&st, &live, input, &cancel).await;
     release(&live);
     reap(&st, &sid, &live);
-    let (text, wanted) = split_ship(&end.text);
-    let (mut ok, mut text) = (end.ok, text);
+    // 실패한 턴의 글은 오류 문구다: 앞의 답과 섞지 않는다
+    let (mut text, wanted) = if end.ok { report_of(&end.answers, &end.text) } else { split_ship(&end.text) };
+    let mut ok = end.ok;
     // 소유자가 끝까지 승인한 처리만, 턴이 성공했을 때만 올린다
-    if let (true, true, Some(s), Some(p)) = (e.ship, end.ok && !cancel.is_cancelled(), wanted, product) {
-        let change = e.change.as_deref().or_else(|| e.item["change"].as_str());
-        let (shipped, note) = ship(&st, p, change, &s, &cancel).await;
+    if let (true, true, Some(p)) = (e.ship, end.ok && !cancel.is_cancelled(), product)
+        && let Some((shipped, note)) = hand_over(&st, p, &id, wanted, &cancel).await
+    {
         ok = shipped;
         text = format!("{text}\n\n{note}");
     }
@@ -609,7 +864,7 @@ async fn process(st: Shared, id: String, e: Entry, cancel: Cancel) -> Outcome {
 }
 
 async fn hands_off_turn(st: &Shared, live: &Arc<Live>, input: String, cancel: &Cancel) -> TurnEnd {
-    let stopped = || TurnEnd { ok: false, text: STOPPED_TEXT.into() };
+    let stopped = || TurnEnd { ok: false, text: STOPPED_TEXT.into(), answers: Vec::new() };
     let guard = tokio::select! {
         g = live.runner.clone().lock_owned() => g,
         () = cancel.cancelled() => return stopped(),
@@ -652,7 +907,7 @@ async fn hands_off_turn(st: &Shared, live: &Arc<Live>, input: String, cancel: &C
         a.set_attended(before.0);
         a.set_hands_off(before.1);
         a.set_mode(before.2);
-        TurnEnd { ok: false, text: format!("xita bug: {e}") }
+        TurnEnd { ok: false, text: format!("xita bug: {e}"), answers: Vec::new() }
     })
 }
 
@@ -702,11 +957,159 @@ mod tests {
             (Ship { listing: true, deploy: true, ..Ship::default() }, "스토어 문구 업로드 실패"),
             (Ship { deploy: true, ..Ship::default() }, "배포 실패"),
         ] {
-            let (ok, text) = ship(&st, "ghost", Some("c1"), &s, &Cancel::default()).await;
+            let (ok, text) = ship(&st, "ghost", &["c1"], &s, &Cancel::default()).await;
             assert!(!ok && text.contains(want), "{text}");
             assert_eq!(text.matches("실패").count(), 1, "앞이 실패하면 뒤는 하지 않는다: {text}");
         }
         assert!(st.ws.read("change", "c1").unwrap().unwrap().get_str("live_at").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 승인은 푸시까지 한다. 버전 번호를 올린 커밋도 함께 올라가고, 푸시만으로는 나간 것으로 적지 않는다
+    #[tokio::test]
+    async fn an_approved_change_is_pushed_before_release() {
+        let root = std::env::temp_dir().join(format!("xita-ship-push-{}", xita_domain::store::uniq_suffix()));
+        let (app, bare) = (root.join("app"), root.join("origin.git"));
+        std::fs::create_dir_all(app.join("app")).unwrap();
+        let git = |args: &[&str]| repo::git(&app, args).unwrap_or_else(|| panic!("git {args:?}"));
+        std::fs::write(app.join("gradlew"), "").unwrap();
+        std::fs::write(app.join("app/build.gradle"), "defaultConfig {\n  versionCode 7\n}\n").unwrap();
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["init", "-q", "--bare", &bare.display().to_string()]);
+        git(&["remote", "add", "origin", &bare.display().to_string()]);
+        let st = Arc::new(crate::AppState {
+            home: root.join("home"),
+            token: "t".into(),
+            ws: xita_domain::Workspace::open(root.join("ws")),
+            live: Default::default(),
+            portfolio: Default::default(),
+        });
+        let mut p = xita_domain::Doc::default();
+        p.set("name", "앱");
+        p.set("repo_path", app.display().to_string());
+        st.ws.upsert("product", "app", p).unwrap();
+        let mut c = xita_domain::Doc::default();
+        c.set("product", "app");
+        c.set("name", "제안");
+        st.ws.upsert("change", "c1", c).unwrap();
+        let remote = || repo::git(&bare, &["for-each-ref", "--format=%(objectname)", "refs/heads"]).unwrap();
+
+        let push = Ship { push: true, ..Ship::default() };
+        let (ok, text) = ship(&st, "app", &["c1"], &push, &Cancel::default()).await;
+        assert!(ok && text.contains("커밋 1개를 푸시했습니다"), "{text}");
+        assert_eq!(remote(), git(&["rev-parse", "HEAD"]));
+        assert!(st.ws.read("change", "c1").unwrap().unwrap().get_str("live_at").is_none(), "아직 사용자에게 안 나갔다");
+
+        // 배포 전 단계: 번호를 올린 커밋이 남고 작업 폴더는 깨끗하다
+        assert_eq!(deploy::bump_and_commit(&app), Ok(Some(8)));
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "chore: versionCode 8");
+        assert!(release_dir(&st, "app").is_ok(), "번호를 올려도 다음 배포가 막히지 않는다");
+        ship(&st, "app", &[], &push, &Cancel::default()).await;
+        assert_eq!(remote(), git(&["rev-parse", "HEAD"]));
+
+        // 커밋하지 않은 변경이 있으면 번호도 올리지 않고 배포하지 않는다
+        std::fs::write(app.join("wip.txt"), "x").unwrap();
+        let deploy = Ship { deploy: true, ..Ship::default() };
+        let (ok, text) = ship(&st, "app", &["c1"], &deploy, &Cancel::default()).await;
+        assert!(!ok && text.contains("커밋하지 않은 변경"), "{text}");
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "chore: versionCode 8");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 보고 뒤에 확인 게이트가 말을 더 시켜도 앞 보고의 본문과 올릴 것을 놓치지 않는다
+    #[test]
+    fn a_follow_up_answer_does_not_lose_the_report_or_the_ship_block() {
+        let report = "## 결과\n고침\n## 남은 일\n없음\n\n```ship\n{\"deploy\": true, \"notes_ko\": \"새 기능\"}\n```";
+        let answers = ["[1/3] 코드를 본다".to_string(), report.to_string(), "테스트를 다시 돌려 통과".to_string()];
+        let (text, s) = report_of(&answers, &answers[2]);
+        assert!(s.is_some_and(|s| s.deploy && s.notes_ko == "새 기능"));
+        assert!(text.starts_with("## 결과\n고침") && text.ends_with("## 추가 확인\n테스트를 다시 돌려 통과"), "{text}");
+        assert!(!text.contains("ship") && !xita_domain::desk::needs_owner(&text), "{text}");
+        // 나중에 모두 false 로 다시 적으면 취소다
+        let undo = "실패\n```ship\n{\"deploy\": false}\n```".to_string();
+        assert_eq!(report_of(&[report.to_string(), undo.clone()], &undo).1, None);
+        // 답이 하나면 전과 같다
+        assert_eq!(report_of(&[], report), split_ship(report));
+    }
+
+    #[test]
+    fn merged_notes_drop_repeats_and_fit_the_limit() {
+        let s = |ko: &str, listing: bool| Ship { deploy: !listing, listing, notes_ko: ko.into(), ..Ship::default() };
+        let m = merge_ships(&[s("• 타일\n• 안정성", false), s("• 안정성\n• 진단", true)]);
+        assert!(m.deploy && m.listing && !m.push);
+        assert_eq!(m.notes_ko, "• 타일\n• 안정성\n• 진단");
+        let m = merge_ships(&[s(&"가".repeat(300), false), s(&"나".repeat(300), false), s("짧은 줄", false)]);
+        assert_eq!(m.notes_ko, format!("{}\n짧은 줄", "가".repeat(300)), "한도를 넘는 줄만 뺀다");
+    }
+
+    /// 처리 중에 같은 제품을 더 승인하면 미뤘다가 마지막에 한 번만 나간다
+    #[tokio::test]
+    async fn approvals_for_one_product_go_out_together() {
+        let root = std::env::temp_dir().join(format!("xita-ship-once-{}", xita_domain::store::uniq_suffix()));
+        let (app, bare) = (root.join("app"), root.join("origin.git"));
+        std::fs::create_dir_all(&app).unwrap();
+        // Android 앱이 없는 제품: 배포를 적어도 푸시까지만 하고 실패로 보지 않는다
+        std::fs::write(app.join("Package.swift"), "").unwrap();
+        let git = |args: &[&str]| repo::git(&app, args).unwrap_or_else(|| panic!("git {args:?}"));
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["init", "-q", "--bare", &bare.display().to_string()]);
+        git(&["remote", "add", "origin", &bare.display().to_string()]);
+        let remote = || repo::git(&bare, &["for-each-ref", "--format=%(objectname)", "refs/heads"]).unwrap();
+        let st = Arc::new(crate::AppState {
+            home: root.join("home"),
+            token: "t".into(),
+            ws: xita_domain::Workspace::open(root.join("ws")),
+            live: Default::default(),
+            portfolio: Default::default(),
+        });
+        let mut p = xita_domain::Doc::default();
+        p.set("name", "앱");
+        p.set("repo_path", app.display().to_string());
+        st.ws.upsert("product", "app", p).unwrap();
+        let ws = st.ws.root().to_path_buf();
+        let put = |id: &str, status: &str, item: Value| {
+            let report = xita_domain::desk::Report { text: "## 결과\n끝".into(), ok: true, ..Default::default() };
+            let e = Entry { status: status.into(), item, ship: true, report: Some(report), ..Entry::default() };
+            update(&ws, |d| Ok(d.advice.insert(id.to_string(), e.clone()))).unwrap();
+        };
+        put("a", "processing", json!({"product": "app", "title": "가"}));
+        put("b", "queued", json!({"product": "app", "title": "나"}));
+        put("z", "queued", json!({"product": "other", "title": "다른 앱"}));
+        let push = || Some(Ship { push: true, ..Ship::default() });
+        let none = Cancel::default();
+
+        let (ok, text) = hand_over(&st, "app", "a", push(), &none).await.unwrap();
+        assert!(ok && text.contains("남은 제안 1건"), "{text}");
+        assert!(remote().is_empty(), "줄이 남아 있으면 내보내지 않는다");
+        update(&ws, |d| {
+            d.advice.get_mut("a").unwrap().set("done", "xita", "t");
+            d.advice.get_mut("b").unwrap().set("processing", "xita", "t");
+            Ok(())
+        })
+        .unwrap();
+        let deploy = Some(Ship { deploy: true, ..Ship::default() });
+        let (ok, text) = hand_over(&st, "app", "b", deploy, &none).await.unwrap();
+        assert!(ok && text.contains("제안 2건을 모아 한 번에: 가 · 나"), "{text}");
+        assert!(text.contains("Android 앱이 아니라") && xita_domain::desk::needs_owner(&text), "{text}");
+        assert_eq!(remote(), git(&["rev-parse", "HEAD"]));
+        let d = load(&ws);
+        assert!(d.advice.values().all(|e| e.pending.is_none()));
+        assert!(d.advice["a"].report.as_ref().unwrap().text.contains("한 번에"), "먼저 끝난 보고에도 결과를 적는다");
+        assert!(hand_over(&st, "app", "b", None, &none).await.is_none(), "두 번 내보내지 않는다");
+
+        let ids = ["a".to_string(), "b".to_string()];
+        let p = batch_prompt(Some("app"), Some("앱"), None, &ids, &d, true);
+        assert_eq!(p.lines().next(), Some("제안 처리: 앱 제안 2건 한 번에"));
+        assert!(p.contains("### 1. 가") && p.contains("### 2. 나") && p.contains("이전 처리 보고 (성공)"), "{p}");
+        assert!(p.contains("```ship") && !batch_prompt(None, None, None, &ids, &d, false).contains("```ship"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

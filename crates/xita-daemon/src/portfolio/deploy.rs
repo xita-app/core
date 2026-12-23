@@ -194,6 +194,26 @@ fn gradlew(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().take(4).map(|d| d.join("gradlew")).find(|p| p.is_file())
 }
 
+/* 버전 번호를 올려 커밋 (새, 2026-12-23)
+ * 변경 전 정책: 숫자로 적힌 versionCode 는 배포가 파일만 고치고 커밋하지 않았다. 그 변경이 남아 다음 승인 배포가
+ *   '커밋하지 않은 변경'으로 막혔고, 원격의 코드와 배포한 빌드의 버전이 달랐다.
+ * 변경 후 정책: 승인 실행은 배포 전에 번호를 올려 그 파일만 커밋하고, 푸시한 다음 그대로 배포한다. 커밋이 안 되면 파일을 되돌린다.
+ * 변경 이유: 승인 배포를 이어서 할 수 있고, 배포한 코드가 원격에 그대로 있게 (사용자 요청 2026-12-23).
+ * 영향 범위: 보고함에서 끝까지 승인한 배포. 직접 시킨 배포(xita_deploy·화면)는 전과 같이 파일만 고친다. */
+/// 올린 번호. 커밋 수 방식처럼 숫자가 아니면 None
+pub fn bump_and_commit(dir: &Path) -> Result<Option<u64>, String> {
+    let file = gradle_file(dir).ok_or("app/build.gradle(.kts) 가 없습니다")?;
+    let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    let Some((new, n)) = bump_version_code(&text) else { return Ok(None) };
+    xita_domain::store::atomic_write(&file, &new).map_err(|e| e.to_string())?;
+    let path = file.display().to_string();
+    if repo::git(dir, &["commit", "-q", "-m", &format!("chore: versionCode {n}"), "--", &path]).is_none() {
+        xita_domain::store::atomic_write(&file, &text).map_err(|e| e.to_string())?;
+        return Err("git commit 이 거절됐습니다".into());
+    }
+    Ok(Some(n))
+}
+
 /// 글자 그대로 적힌 `versionCode N` 을 N+1 로 (`gitCommitCount()` 같은 식이면 None: 올릴 필요가 없거나 모른다)
 pub fn bump_version_code(text: &str) -> Option<(String, u64)> {
     let mut out = String::with_capacity(text.len() + 1);

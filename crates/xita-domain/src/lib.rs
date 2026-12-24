@@ -16,6 +16,7 @@ pub mod desk;
 pub mod doc;
 pub mod journal;
 pub mod listing;
+pub mod marketing;
 pub mod records;
 pub mod store;
 pub mod work;

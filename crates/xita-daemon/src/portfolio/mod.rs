@@ -36,6 +36,7 @@ pub mod google;
 pub mod integrations;
 pub mod library;
 pub mod listing;
+pub mod marketing;
 pub mod models;
 pub mod outcomes;
 pub mod repo;
@@ -82,6 +83,7 @@ pub fn routes() -> Router<Shared> {
         .route("/v1/portfolio/admob/callback", get(admob_callback))
         .merge(deploy::routes())
         .merge(listing::routes())
+        .merge(marketing::routes())
         .merge(docs::routes())
         .merge(library::routes())
         .merge(adids::routes())

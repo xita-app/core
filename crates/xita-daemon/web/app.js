@@ -679,7 +679,7 @@ async function render() {
   const done = pageLoading(main)
   try {
     switch (parts[0]) {
-      case 'p': main.innerHTML = await productPage(parts[1], parts[2] || (wsMode.get(parts[1]) === 'building' ? 'building' : 'overview')); break
+      case 'p': main.innerHTML = await productPage(parts[1], parts[2] || (wsMode.get(parts[1]) === 'building' ? 'building' : 'overview')); hydrateAssetThumbs(); break
       case 'revenue': main.innerHTML = await revenuePage(Number(parts[1]) || 30, parts[2] === 'sales' ? 'sales' : 'ads'); break
       case 'tasks': main.innerHTML = tasksPage(parts[1] || ''); break
       case 'board': await loadRuns(); main.innerHTML = boardPage(parts[1] || ''); scheduleBoardRefresh(); break
@@ -1466,7 +1466,7 @@ document.addEventListener('keydown', (ev) => {
 
 // ---- 제품 상세 --------------------------------------------------------------
 
-const PRODUCT_TABS = [['overview', '개요'], ['work', '작업'], ['releases', '출시'], ['deploy', '배포'], ['listing', '등록정보'], ['records', '기록'], ['info', '정보']]
+const PRODUCT_TABS = [['overview', '개요'], ['work', '작업'], ['releases', '출시'], ['deploy', '배포'], ['listing', '등록정보'], ['marketing', '마케팅'], ['records', '기록'], ['info', '정보']]
 
 /* 제품 화면 상단 전환 (변경, 2026-11-17)
  * 변경 전 정책: 상단은 '현황 | 채팅' 둘뿐이고 '만드는 중'은 하위 탭(개요·만드는 중·작업…)의 하나였다.
@@ -1505,6 +1505,7 @@ async function productPage(id, tab) {
     case 'releases': body = await releasesTab(id, p); break
     case 'deploy': body = await deployTab(id); break
     case 'listing': body = await listingTab(id); break
+    case 'marketing': body = await marketingTab(id); break
     case 'records': body = await recordsTab(id); break
     case 'info': body = await infoTab(id, p); break
     default: body = overviewTab(id, p)
@@ -2474,13 +2475,14 @@ async function startRunDialog(changeId) {
   if (!p?.repo_path) throw new ApiError('이 제품에 저장소 폴더가 없어 작업을 시작할 수 없습니다 — 제품 정보에서 저장소를 정하세요')
   const pv = await get('/v1/providers').catch(() => ({ providers: [] }))
   const def = pv.default || {}
-  const opts = (pv.providers || []).flatMap((x) => (x.models || []).map((m) => `<option value="${esc(`${x.id}/${m}`)}">${esc(`${x.id} · ${m}`)}${x.key === 'missing' ? ' (키 없음)' : ''}</option>`)).join('')
+  // 공용 선택기 (2026-12-24)
+  const opts = modelOptions({ groups: modelGroups(pv), defaultLabel: `기본 모델 (${def.provider ? `${def.provider} · ${def.model || ''}` : '설정 없음'})` })
   openModal(`<form data-act="run-start-go" data-id="${esc(c.id)}" data-product="${esc(c.product)}" data-cwd="${esc(p.repo_path)}">
     <div class="card-head"><h3>작업 시작</h3><button type="button" class="btn ghost sm" data-close>취소</button></div>
     <div class="small muted" style="margin-bottom:12px">${esc(c.name)} · ${esc(p.name)}</div>
     <div class="form-grid">
-      <div class="field"><label>모델</label><select name="model"><option value="">기본 모델 (${esc(def.provider ? `${def.provider} · ${def.model || ''}` : '설정 없음')})</option>${opts}</select></div>
-      <div class="field"><label>Effort</label><select name="effort"><option value="">기본</option>${EFFORTS.filter((e) => e !== 'default').map((e) => `<option>${e}</option>`).join('')}</select></div>
+      <div class="field"><label>모델</label><select name="model">${opts}</select></div>
+      <div class="field"><label>Effort</label><select name="effort">${effortOptions()}</select></div>
       <div class="field" style="grid-column:1/-1"><label>추가 지침</label><input name="instruction" placeholder="이번 작업에서 특별히 지킬 것 (선택) — 비우면 기본 지침만 갑니다" autocomplete="off"></div>
     </div>
     <p class="small muted">xita 가 이 할 일을 만드는 중으로 옮기고 저장소 폴더에서 일을 시작합니다. 지원하지 않는 effort 는 한 단계씩 낮춰 씁니다.</p>
@@ -3031,7 +3033,6 @@ async function settingsPage() {
   const providers = pv.providers || []
   const curP = s.advice_provider || ''
   const curM = s.advice_model || ''
-  const modelsOf = (id) => providers.find((p) => p.id === id)?.models || []
   const def = pv.default || {}
   const pathField = (k, label, hint) => `<div class="field"><label>${label}</label><div class="row"><input name="${k}" value="${esc(s[k] || '')}" placeholder="${hint}" style="flex:1">
     ${s[k] ? `<span class="chip" style="--c:${present[k] ? 'var(--green)' : 'var(--red)'}">${present[k] ? '있음' : '파일 없음'}</span>` : ''}</div></div>`
@@ -3060,13 +3061,7 @@ async function settingsPage() {
     <div class="card-head"><h3>AI 분석 모델</h3></div>
     <p class="small muted" style="margin:0 0 12px">수익 수치·크래시·리뷰 문장이 이 모델의 제공자에게 전송됩니다. 키·경로·코드는 보내지 않습니다.</p>
     <div class="row wrap" style="gap:8px">
-      <select name="advice_provider" data-act="advice-provider" style="min-width:200px">
-        <option value="">기본 모델 (${esc(def.provider ? `${def.provider} · ${def.model}` : '설정 없음')})</option>
-        ${providers.map((p) => `<option value="${esc(p.id)}"${p.id === curP ? ' selected' : ''}>${esc(p.id)}</option>`).join('')}
-      </select>
-      <select name="advice_model" style="min-width:220px" ${curP ? '' : 'disabled'}>
-        ${(curP ? modelsOf(curP) : []).map((m) => `<option${m === curM ? ' selected' : ''}>${esc(m)}</option>`).join('')}
-      </select>
+      <select name="advice_model" style="min-width:280px">${modelOptions({ groups: modelGroups(pv), value: curP && curM ? `${curP}/${curM}` : '', defaultLabel: `기본 모델 (${def.provider ? `${def.provider} · ${def.model}` : '설정 없음'})` })}</select>
       <span class="spacer"></span><button class="btn primary">저장</button>
     </div>
   </form>
@@ -3126,11 +3121,9 @@ async function updateCard() {
  * 영향 범위: 설정 화면. 옛 데몬은 경로가 없어 카드를 숨기고, 추천·Aside 목록이 없는 데몬이면 그 줄만 빠진다. */
 function sectionModelsCard(sm, providers) {
   if (!sm || sm.error || !sm.sections) return ''
-  const withModels = providers.filter((p) => p.models?.length)
-  const opts = (cur, rec) => `${rec ? `<option value="${esc(rec)}">추천: ${esc(rec)}</option>` : ''}<option value=""${cur ? '' : ' selected'}>분석 모델 따름</option>${withModels.map((p) => `<optgroup label="${esc(p.id)}">${p.models.map((m) => {
-    const v = `${p.id}/${m}`
-    return `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(m)}</option>`
-  }).join('')}</optgroup>`).join('')}`
+  // 공용 선택기 (2026-12-24) — 섹션 모델은 xita connect 목록, Aside 는 데몬이 주는 Aside 목록(평면) + 직접 입력
+  const groups = modelGroups({ providers })
+  const opts = (cur, rec) => modelOptions({ groups, value: cur, defaultLabel: '분석 모델 따름', recommended: rec })
   const recLine = (rec, cur, why) => rec
     ? `<div class="rec${rec === cur ? ' on' : ''}">${rec === cur ? '추천 모델 사용 중' : `추천: ${esc(rec)}`}${why ? ` — ${esc(why)}` : ''}</div>`
     : why ? `<div class="meta">추천: ${esc(why)} (연결된 모델 중 맞는 것이 없음)</div>` : ''
@@ -3138,10 +3131,7 @@ function sectionModelsCard(sm, providers) {
   const auto = sm.auto_research !== false
   const am = a.model || ''
   const asideModels = a.models || []
-  const asideOpts = `${a.recommended ? `<option value="${esc(a.recommended)}">추천: ${esc(a.recommended)}</option>` : ''}<option value=""${am ? '' : ' selected'}>Aside 기본 모델</option>
-    ${am && !asideModels.includes(am) ? `<option value="${esc(am)}" selected>${esc(am)}</option>` : ''}
-    ${asideModels.map((m) => `<option value="${esc(m)}"${m === am ? ' selected' : ''}>${esc(m)}</option>`).join('')}
-    <option value="__custom__">직접 입력…</option>`
+  const asideOpts = modelOptions({ groups: [{ id: '', models: asideModels, missing: false }], value: am, defaultLabel: 'Aside 기본 모델', recommended: a.recommended, custom: true })
   // 직접 입력 (2026-12-09): 고정 목록 밖의 Aside 연결 provider 모델 — 앱 SettingsView asideRows 와 같은 안내·예시
   const asideHint = a.model_hint || 'Aside 에 연결한 provider 이름/모델 id 로 적습니다. 예: openai/gpt-5.6-sol · aside/claude-sonnet-5 (공백 없이)'
   return `<form class="card section sec-models" data-act="save-sections">
@@ -3153,7 +3143,7 @@ function sectionModelsCard(sm, providers) {
       const on = x.enabled !== false && (auto || !x.toggle)
       return `<div class="list-row sec-row"><div class="main"${on ? '' : ' style="opacity:.5"'}><div class="title">${esc(x.label)}</div><div class="meta">${esc(x.hint || '')}</div>${recLine(x.recommended, x.value || '', x.why)}</div>
       <div class="sec-ctrl${sm.efforts ? ' sec-ctrl-aside' : ''}"><select name="sec:${esc(x.id)}" data-cur="${esc(x.value || '')}">${opts(x.value || '', x.recommended)}</select>
-      ${sm.efforts ? `<select name="eff:${esc(x.id)}" data-cur="${esc(x.effort || '')}" aria-label="${esc(x.label)} 생각 깊이"><option value="">생각 깊이: 기본</option>${sm.efforts.map((e) => `<option value="${esc(e)}"${e === x.effort ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select>` : ''}
+      ${sm.efforts ? `<select name="eff:${esc(x.id)}" data-cur="${esc(x.effort || '')}" aria-label="${esc(x.label)} 생각 깊이">${effortOptions({ efforts: sm.efforts, value: x.effort || '', defaultLabel: '생각 깊이: 기본' })}</select>` : ''}
       ${x.toggle ? `<input type="checkbox" class="switch" data-act="sec-on" data-id="${esc(x.id)}" aria-label="${esc(x.label)}" ${x.enabled !== false ? 'checked' : ''} ${auto ? '' : 'disabled'}>` : '<span class="switch-gap"></span>'}</div></div>`
     }).join('')}
       <div class="list-row"><div class="main"><div class="title">웹 조사는 Aside 로</div>
@@ -3161,7 +3151,7 @@ function sectionModelsCard(sm, providers) {
         <input type="checkbox" class="switch" name="aside_enabled" data-act="aside-on" aria-label="웹 조사는 Aside 로" ${a.installed && a.enabled !== false ? 'checked' : ''} ${a.installed ? '' : 'disabled'}></div>
       ${a.installed ? `<div class="list-row sec-row"><div class="main"><div class="title">Aside 모델</div>${recLine(a.recommended, am, '페이지를 여러 번 오가는 긴 조사라 속도와 품질의 균형')}</div>
         <div class="sec-ctrl sec-ctrl-aside"><select name="aside_model">${asideOpts}</select>
-        <select name="aside_effort"><option value="">생각 깊이: Aside 기본</option>${(a.efforts || []).map((e) => `<option${e === a.effort ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select></div></div>
+        <select name="aside_effort">${effortOptions({ efforts: a.efforts || [], value: a.effort || '', defaultLabel: '생각 깊이: Aside 기본' })}</select></div></div>
       <div class="list-row sec-row aside-custom" hidden><div class="main"><div class="title">Aside 모델 직접 입력</div><div class="meta">${esc(asideHint)}</div></div>
         <div class="sec-ctrl"><input name="aside_model_custom" placeholder="openai/gpt-5.6-sol" autocomplete="off" spellcheck="false"></div></div>` : ''}
     </div>
@@ -3336,7 +3326,7 @@ function mapFit(count, avail) {
  * 변경 이유: 세 화면이 같은 말을 쓰게.
  * 영향 범위: xita 웹 채팅 표시·입력. 모델에 보내는 인자·세션 기록은 그대로 (붙여넣기만 펼친 글을 보낸다). */
 const TOOL_KINDS = {
-  explore: new Set(['read_file', 'grep', 'glob', 'web_search', 'web_fetch', 'context_recall', 'memory_read', 'skill', 'clock', 'job_output', 'xita_work', 'xita_records', 'xita_projects', 'xita_store_listing']),
+  explore: new Set(['read_file', 'grep', 'glob', 'web_search', 'web_fetch', 'context_recall', 'memory_read', 'skill', 'clock', 'job_output', 'xita_work', 'xita_records', 'xita_projects', 'xita_store_listing', 'xita_marketing']),
   run: new Set(['shell', 'job_kill']),
   change: new Set(['edit_file', 'write_file']),
   agent: new Set(['agent']),
@@ -3635,6 +3625,88 @@ const workspaces = new Map()
 const wsMode = new Map()
 const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'default']
 const EFFORT_COLOR = { none: 'var(--blue)', low: 'var(--green)', medium: '#c9a400', high: 'var(--orange)', xhigh: 'var(--red)', max: 'var(--red)', ultra: 'var(--purple)' }
+
+/* 공용 모델·추론 선택기 (새, 2026-12-24 · 전 화면 적용 같은 날)
+ * 변경 전 정책: 모델·추론 고르기를 화면마다(작업 시작·기획 두 곳·설정의 분석·섹션별·Aside·대체 순서·기본 모델·채팅) 템플릿 안에서
+ *   따로 만들었다. 옵션 모양(평면 'provider · model' 과 provider 묶음이 섞임)·'기본' 표시·키 없음 표시가 화면마다 달랐다.
+ * 변경 후 정책: 모든 화면이 아래 조각만 쓴다. 값은 'provider/model'(빈 값 = 기본), id 가 빈 묶음은 값이 모델 이름 그대로인 평면 목록(Aside).
+ *   - modelGroups(providers 응답) / groupModels(평면 목록) → 묶음 [{ id, models, missing }]
+ *   - modelOptions: 추천 줄 · 기본 줄 · 목록 밖 지금 값(keepUnknown) · provider 별 optgroup(키 없음 표시) · 직접 입력(custom)
+ *   - effortOptions: 기본 줄 + 추론 목록 (MODEL_EFFORTS, 데몬이 목록을 주는 화면은 그 목록)
+ *   - modelMenuEntries / effortMenuEntries: 팝업 메뉴(showMenu) 항목 — provider 이름 줄 아래 모델, 지금 값에 체크
+ *   - modelEffortFields: '모델 ▾ 추론 ▾' 한 줄 (마케팅)
+ * 변경 이유: 같은 선택기를 화면마다 복사하지 않고 한 곳에서 고치게 (소유자 요청 2026-12-24). 앱 XitaAgent ModelPicker 와 짝.
+ * 영향 범위: 모델·추론을 고르는 xita 웹 모든 화면의 옵션 모양. 각 화면이 저장하는 값·API 는 그대로다. */
+/** 고를 수 있는 추론 (기본 줄은 따로 붙인다) — 앱 ModelChoices.efforts 와 같다 */
+const MODEL_EFFORTS = EFFORTS.filter((e) => e !== 'default')
+
+/** `GET /v1/providers` 응답 → 묶음 (모델이 있는 provider 만) */
+function modelGroups(pv) {
+  return (pv?.providers || []).filter((p) => (p.models || []).length).map((p) => ({ id: p.id, models: p.models, missing: p.key === 'missing' }))
+}
+
+/** 평면 'provider/model' 목록(채팅 세션) → 묶음. 처음 나온 순서를 지킨다 */
+function groupModels(flat) {
+  const out = []
+  for (const v of flat || []) {
+    const i = v.indexOf('/')
+    const id = i > 0 ? v.slice(0, i) : ''
+    const m = i > 0 ? v.slice(i + 1) : v
+    const g = out.find((x) => x.id === id)
+    if (g) g.models.push(m)
+    else out.push({ id, models: [m], missing: false })
+  }
+  return out
+}
+
+const groupValue = (g, m) => (g.id ? `${g.id}/${m}` : m)
+
+/** `<select>` 안의 `<option>` 들. defaultLabel 이 null 이면 기본 줄이 없다 */
+function modelOptions({ groups, value = '', defaultLabel = '기본 모델', recommended = '', custom = false, keepUnknown = true }) {
+  const known = groups.some((g) => g.models.some((m) => groupValue(g, m) === value))
+  const cur = value && !known && !keepUnknown ? '' : value
+  const opt = (v, label) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(label)}</option>`
+  let h = recommended ? `<option value="${esc(recommended)}">추천: ${esc(recommended)}</option>` : ''
+  if (defaultLabel != null) h += opt('', defaultLabel)
+  // 목록에 없는 지금 값(직접 입력한 값·연결이 끊긴 모델)도 보이게
+  if (cur && !known) h += opt(cur, cur)
+  h += groups.map((g) => {
+    const rows = g.models.map((m) => opt(groupValue(g, m), m)).join('')
+    return g.id ? `<optgroup label="${esc(g.id)}${g.missing ? ' (키 없음)' : ''}">${rows}</optgroup>` : rows
+  }).join('')
+  if (custom) h += '<option value="__custom__">직접 입력…</option>'
+  return h
+}
+
+/** 추론 `<option>` 들. 목록에 없는 값이면 기본 줄이 골라진다 */
+function effortOptions({ efforts = MODEL_EFFORTS, value = '', defaultLabel = '기본' } = {}) {
+  const cur = efforts.includes(value) ? value : ''
+  return `<option value=""${cur ? '' : ' selected'}>${esc(defaultLabel)}</option>${efforts.map((e) => `<option value="${esc(e)}"${e === cur ? ' selected' : ''}>${esc(e)}</option>`).join('')}`
+}
+
+/** 팝업 메뉴(showMenu) 항목: provider 이름 줄 아래 모델들, 지금 값에 체크 */
+function modelMenuEntries({ groups, value = '', run, empty = '고를 모델이 없습니다 — 설정에서 provider 를 연결하세요' }) {
+  const list = groups.filter((g) => g.models.length)
+  if (!list.length) return [{ hint: empty }]
+  return list.flatMap((g, i) => [
+    ...(i ? [{ sep: true }] : []),
+    ...(g.id ? [{ hint: `${g.id}${g.missing ? ' (키 없음)' : ''}` }] : []),
+    ...g.models.map((m) => {
+      const v = groupValue(g, m)
+      return { label: `${v === value ? '✓ ' : '\u2003'}${m}`, run: () => run(v) }
+    }),
+  ])
+}
+
+function effortMenuEntries({ efforts = MODEL_EFFORTS, value = '', run }) {
+  return efforts.map((e) => ({ label: `${e === value ? '✓ ' : '\u2003'}${e}`, run: () => run(e) }))
+}
+
+/** '모델 ▾ 추론 ▾' 한 줄 — 기억해 둔 값이 목록에서 사라졌으면 기본으로 돌린다 */
+function modelEffortFields({ providers, model = '', effort = '', efforts, modelDefault = '기본 모델', effortDefault = '기본' }) {
+  return `<label class="small muted">모델 <select name="model">${modelOptions({ groups: modelGroups(providers), value: model, defaultLabel: modelDefault, keepUnknown: false })}</select></label>
+    <label class="small muted">추론 <select name="effort">${effortOptions({ efforts: efforts || MODEL_EFFORTS, value: effort, defaultLabel: effortDefault })}</select></label>`
+}
 const SIDE_TABS = [['terminal', '터미널'], ['files', '탐색기'], ['git', 'Git'], ['browser', '브라우저']]
 
 /** 제품 폴더: 구성이 여럿이면 그 공통 상위 폴더(모노레포 맨 위), 아니면 저장소 폴더 */
@@ -4585,11 +4657,16 @@ class Workspace {
           { label: '이 대화 갈라치기 (새 대화로 복사해 이어가기)', run: () => this.fork() },
         ])
         break
+      // 공용 선택기 (2026-12-24) — 세션 모델 목록을 provider 별로 묶어 보인다. 고르면 전처럼 /models·/effort 를 보낸다
       case 'model':
-        showMenu(el, this.models.length ? this.models.map((m) => ({ label: `${m === `${this.status.provider}/${this.status.model}` || m === this.status.model ? '✓ ' : '\u2003'}${m}`, run: () => this.command(`/models ${m}`) })) : [{ hint: '고를 모델이 없습니다 — 설정에서 provider 를 연결하세요' }])
+        showMenu(el, modelMenuEntries({
+          groups: groupModels(this.models),
+          value: this.status.provider ? `${this.status.provider}/${this.status.model}` : this.status.model,
+          run: (v) => this.command(`/models ${v}`),
+        }))
         break
       case 'effort':
-        showMenu(el, EFFORTS.map((e) => ({ label: `${e === (this.status.effort || 'default') ? '✓ ' : '\u2003'}${e}`, run: () => this.command(`/effort ${e}`) })))
+        showMenu(el, effortMenuEntries({ efforts: EFFORTS, value: this.status.effort || 'default', run: (e) => this.command(`/effort ${e}`) }))
         break
       case 'metrics': showPopover(el, this.metricsHtml()); break
       case 'branch': await this.branchMenu(el); break
@@ -7783,6 +7860,159 @@ async function startListing(product, opts) {
   pollDeploy(r.job)
 }
 
+// ---- 마케팅 -------------------------------------------------------------------
+
+/* 제품 마케팅 탭 (새, 2026-12-24)
+ * 변경 전 정책: 없음. 홍보 콘텐츠는 채팅으로 따로 시켜야 했고 결과는 대화에만 남았다.
+ * 변경 후 정책: 채널(블로그·SNS·커뮤니티·숏폼 …)·개수·요청을 골라 '만들기'를 누르면 데몬이 무인 세션으로 콘텐츠를 만든다.
+ *   만든 콘텐츠는 이 탭에 쌓이고, 구역마다 복사 단추·이미지·영상 미리보기·받기, 상태(초안·사용함·보관)·고치기·삭제를 둔다.
+ *   만드는 동안 5초마다 다시 읽는다(입력 중이거나 창이 떠 있으면 미룬다). 제품 브리프는 접어서 보고 고친다.
+ * 변경 이유: 채널을 고르면 실제 제품 기반 콘텐츠가 한 번에 나오고 복사해 바로 쓰게 (소유자 요청 2026-12-24). xita 데스크탑 '마케팅'과 같은 짝.
+ * 영향 범위: 제품 화면 '마케팅' 탭, API `/v1/marketing/*`. 게시는 하지 않는다. */
+const MK_STATUS = { DRAFT: '초안', USED: '사용함', ARCHIVED: '보관' }
+const MK_STATUS_COLOR = { DRAFT: 'var(--blue)', USED: 'var(--green)', ARCHIVED: 'var(--text-3)' }
+const MK_RUN = { running: '만드는 중', done: '끝남', failed: '실패', stopped: '멈춤' }
+/** 보는 채널·상태 (open = 보관 뺀 전부) 와 마지막으로 읽은 탭 자료 */
+const mk = { channel: '', status: 'open', data: {} }
+let mkTimer = null
+
+function scheduleMarketingPoll(id, running) {
+  clearTimeout(mkTimer)
+  if (!running) return
+  mkTimer = setTimeout(async () => {
+    if (location.hash !== `#/p/${enc(id)}/marketing`) return
+    const typing = document.activeElement?.closest?.('#main') && /^(TEXTAREA|INPUT)$/.test(document.activeElement.tagName)
+    if (document.getElementById('modal') || typing) return scheduleMarketingPoll(id, true)
+    await render()
+  }, 5000)
+}
+
+const mkChannelLabel = (d, ch) => d.channels.find((c) => c.id === ch)?.label || ch
+
+async function marketingTab(id) {
+  const [d, pv] = await Promise.all([get(`/v1/marketing/${enc(id)}`), get('/v1/providers').catch(() => ({ providers: [] }))])
+  mk.data[id] = d
+  const running = (d.runs || []).find((r) => r.state === 'running')
+  scheduleMarketingPoll(id, running)
+  return mkMakeCard(id, d, pv, running) + mkRunsCard(id, d) + mkBriefCard(id, d) + mkListCard(id, d)
+}
+
+/** 이 기기에서 마지막으로 고른 만들기 모델·추론 (빈 값 = 기본) */
+const mkPickKey = 'xita.marketing.pick'
+const mkLastPick = () => { try { return JSON.parse(localStorage.getItem(mkPickKey) || '{}') } catch { return {} } }
+
+/* 만들기 모델·추론 (새, 2026-12-24) — 공용 선택기(modelEffortFields)로 고른다. '기본'은 설정 › 섹션별 모델의
+ *   '마케팅 콘텐츠' 값, 그것도 없으면 xita 기본 모델이다. 고른 값은 이 기기에 기억해 다음에도 그대로 보인다. */
+function mkMakeCard(id, d, pv, running) {
+  const picks = d.channels.map((c) => `<label class="pick" title="${esc(c.hint)}"><input type="checkbox" name="channels" value="${esc(c.id)}"><span>${esc(c.label)}</span></label>`).join('')
+  const base = pv.default?.provider ? `${pv.default.provider}/${pv.default.model || ''}` : ''
+  const modelDefault = d.model?.value ? `기본 · 설정: ${d.model.value}` : `기본 · xita 기본${base ? `: ${base}` : ''}`
+  const effortDefault = d.model?.effort ? `기본 · 설정: ${d.model.effort}` : '기본'
+  const last = mkLastPick()
+  return `<form class="card" data-act="mk-generate" data-product="${esc(id)}">
+    <div class="card-head"><h3>콘텐츠 만들기</h3><span class="small muted">실제 제품 기록·화면으로 만들고, 게시는 하지 않습니다</span></div>
+    <div class="picks">${picks}</div>
+    <div class="row wrap" style="margin-top:12px;gap:12px">
+      <label class="small muted">채널마다 <select name="count">${[1, 2, 3].map((n) => `<option value="${n}">${n}개</option>`).join('')}</select></label>
+      ${modelEffortFields({ providers: pv, model: last.model || '', effort: last.effort || '', efforts: d.model?.efforts, modelDefault, effortDefault })}
+    </div>
+    <textarea name="note" rows="2" style="margin-top:8px" placeholder="이번에 강조할 것 (선택) — 예: 연말 이벤트, 새로 넣은 위젯, 대학생 대상"></textarea>
+    ${d.has_repo ? '' : '<div class="small warn" style="margin-top:8px">저장소 폴더가 없어 기록과 스토어 문구만으로 만듭니다 — 실제 화면 이미지는 넣기 어렵습니다.</div>'}
+    <div class="row" style="margin-top:12px"><span class="small faint">채널을 고르면 글·이미지·영상 초안이 아래에 쌓입니다. 몇 분 걸립니다.</span><span class="spacer"></span>
+      <button class="btn primary sm"${running ? ' disabled' : ''}>${running ? '만드는 중…' : '만들기'}</button></div>
+  </form>`
+}
+
+function mkRunsCard(id, d) {
+  const runs = (d.runs || []).slice(0, 3)
+  if (!runs.length) return ''
+  const row = (r) => {
+    const labels = r.channels.map((c) => mkChannelLabel(d, c)).join(' · ')
+    const when = r.state === 'running' ? `${ago(r.started_at) || ''} 시작` : ago(r.finished_at) || ''
+    const spin = r.state === 'running' ? '<span class="btn sm" style="pointer-events:none"><span class="spin"></span></span>' : ''
+    const color = { running: 'var(--blue)', done: 'var(--green)', failed: 'var(--red)', stopped: 'var(--text-3)' }[r.state]
+    return `<div class="stack" style="padding:8px 0;border-top:1px solid var(--border)">
+      <div class="row wrap">${spin}<span class="chip" style="--c:${color}">${esc(MK_RUN[r.state] || r.state)}</span><b>${esc(labels)}</b>${r.count > 1 ? `<span class="small muted">채널마다 ${r.count}개</span>` : ''}<span class="small muted">${esc(r.model || '기본 모델')}${r.effort ? ` · ${esc(r.effort)}` : ''}</span><span class="small faint">${esc(when)}</span><span class="spacer"></span>
+        ${r.session ? `<a class="btn ghost sm" href="#/p/${enc(id)}/chat/${enc(r.session)}">대화 보기</a>` : ''}
+        ${r.state === 'running' ? `<button class="btn sm danger" type="button" data-act="mk-cancel" data-product="${esc(id)}" data-run="${esc(r.id)}">멈추기</button>` : ''}</div>
+      ${r.note ? `<div class="small muted">요청 · ${esc(r.note)}</div>` : ''}
+      ${r.report ? `<details><summary class="small muted">보고 보기</summary><div class="mk-text small" style="margin-top:6px">${esc(r.report)}</div></details>` : ''}
+    </div>`
+  }
+  return `<div class="card section"><div class="card-head"><h3>최근 만들기</h3></div>${runs.map(row).join('')}</div>`
+}
+
+function mkBriefCard(id, d) {
+  const b = d.brief
+  return `<details class="card section"${b ? '' : ' open'}>
+    <summary class="row"><b>제품 브리프</b><span class="small muted">${b ? `타깃·확인된 사실·말투 — ${esc(ago(b.updated_at) || '')} 수정` : '아직 없음'}</span></summary>
+    <form class="stack" data-act="mk-brief" data-product="${esc(id)}" style="margin-top:10px">
+      ${b ? '' : '<div class="small faint">처음 만들 때 AI 가 제품 기록과 저장소에서 확인한 사실로 씁니다. 직접 써 두면 그 내용을 기준으로 만듭니다.</div>'}
+      <textarea name="body" rows="12" placeholder="## 한 줄 정의&#10;## 핵심 타깃 (한 명)&#10;## 확인된 사실&#10;## 말투&#10;## 쓰지 않을 주장">${esc(b?.body || '')}</textarea>
+      <div class="row"><span class="spacer"></span><button class="btn sm">브리프 저장</button></div>
+    </form>
+  </details>`
+}
+
+function mkListCard(id, d) {
+  const items = d.items || []
+  const shownStatus = (it) => (mk.status === 'open' ? it.status !== 'ARCHIVED' : mk.status === 'all' || it.status === mk.status)
+  const byChannel = (it) => !mk.channel || it.channel === mk.channel
+  const list = items.filter((it) => shownStatus(it) && byChannel(it))
+  const used = [...new Set(items.map((it) => it.channel))]
+  const chans = [['', '전체'], ...d.channels.filter((c) => used.includes(c.id)).map((c) => [c.id, c.label])]
+  const seg = (act, pairs, cur) => `<div class="segmented">${pairs.map(([k, l]) => `<button type="button" class="${k === cur ? 'on' : ''}" data-act="${act}" data-v="${esc(k)}">${esc(l)}</button>`).join('')}</div>`
+  const head = `<div class="section-head"><h2>콘텐츠 <span class="muted small">${items.length}개</span></h2>
+    ${items.length ? seg('mk-channel', chans, mk.channel) + seg('mk-status', [['open', '진행'], ['DRAFT', '초안'], ['USED', '사용함'], ['ARCHIVED', '보관'], ['all', '전체']], mk.status) : ''}</div>`
+  if (!items.length) return `<div class="section">${head}<div class="card empty">아직 만든 콘텐츠가 없습니다. 위에서 채널을 고르고 만들기를 누르세요. 채팅에서 "블로그 글 써줘"처럼 시켜도 여기에 쌓입니다.</div></div>`
+  const body = list.length ? list.map((it) => mkItem(id, it)).join('') : '<div class="card empty">이 조건에 맞는 콘텐츠가 없습니다.</div>'
+  return `<div class="section">${head}<div class="stack-lg">${body}</div></div>`
+}
+
+function mkFile(f) {
+  const dl = `<button class="btn ghost sm" type="button" data-act="mk-download" data-url="${esc(f.url)}" data-name="${esc(f.name)}">받기</button>`
+  if (f.mime.startsWith('image/')) return `<figure class="mk-file"><img class="mk-thumb" data-asset-src="${esc(f.url)}" alt="${esc(f.name)}"><figcaption class="row small"><span class="ellipsis muted">${esc(f.name)}</span><span class="spacer"></span>${dl}</figcaption></figure>`
+  if (f.mime.startsWith('video/')) return `<figure class="mk-file mk-file-video"><video class="mk-thumb" controls preload="metadata" data-asset-src="${esc(f.url)}"></video><figcaption class="row small"><span class="ellipsis muted">${esc(f.name)}</span><span class="spacer"></span>${dl}</figcaption></figure>`
+  return `<figure class="mk-file"><div class="mk-thumb asset-file">${icon('file', 'icon')}</div><figcaption class="row small"><span class="ellipsis muted">${esc(f.name)}</span><span class="spacer"></span>${dl}</figcaption></figure>`
+}
+
+function mkItem(id, it) {
+  const attrs = `data-product="${esc(id)}" data-id="${esc(it.id)}"`
+  const secs = it.sections.map((s, i) => `<div class="mk-sec">
+      <div class="row"><b class="small">${esc(s.title || '본문')}</b><span class="spacer"></span><button class="btn ghost sm" type="button" data-act="mk-copy" ${attrs} data-i="${i}">복사</button></div>
+      <div class="mk-text">${esc(s.text)}</div></div>`).join('')
+  const next = it.status === 'USED' ? ['DRAFT', '초안으로'] : ['USED', '사용함 표시']
+  const shelf = it.status === 'ARCHIVED' ? ['DRAFT', '꺼내기'] : ['ARCHIVED', '보관']
+  return `<div class="card mk-item">
+    <div class="card-head"><span class="chip" style="--c:var(--purple)">${esc(it.channel_label)}</span><h3>${esc(it.title)}</h3>
+      <span class="chip" style="--c:${MK_STATUS_COLOR[it.status] || 'var(--text-3)'}">${esc(MK_STATUS[it.status] || it.status)}</span></div>
+    <div class="small muted">${it.angle ? `${esc(it.angle)} · ` : ''}${esc(modified(it.created_at) || '')}${it.used_at ? ` · ${esc(modified(it.used_at))} 사용` : ''}</div>
+    ${it.files.length ? `<div class="mk-files">${it.files.map(mkFile).join('')}</div>` : ''}
+    <div class="stack" style="margin-top:12px">${secs}</div>
+    <div class="row wrap" style="margin-top:12px">
+      <button class="btn sm" type="button" data-act="mk-copy" ${attrs} data-i="all">전체 복사</button>
+      <button class="btn sm" type="button" data-act="mk-set" ${attrs} data-status="${next[0]}">${next[1]}</button>
+      <button class="btn sm" type="button" data-act="mk-set" ${attrs} data-status="${shelf[0]}">${shelf[1]}</button>
+      <span class="spacer"></span>
+      <button class="btn ghost sm" type="button" data-act="mk-edit" ${attrs}>고치기</button>
+      <button class="btn ghost sm danger" type="button" data-act="mk-delete" ${attrs}>삭제</button>
+    </div>
+  </div>`
+}
+
+const mkItemOf = (el) => (mk.data[el.dataset.product]?.items || []).find((x) => x.id === el.dataset.id)
+
+async function mkDownload(url, name) {
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+  if (!res.ok) throw new ApiError('파일을 받지 못했습니다')
+  const href = URL.createObjectURL(await res.blob())
+  const a = Object.assign(document.createElement('a'), { href, download: name })
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(href), 10_000)
+}
+
 // ---- 문서 ---------------------------------------------------------------------
 
 const DOC_KIND = { runbook: '운영 문서', playbook: '플레이북', policy: '정책', reference: '참고', 'design-system': '디자인 시스템', spec: '기획서', plan: '기획', ideas: '아이디어', backlog: '백로그', overview: '개요', 'owner-todo': '내 할 일', review: '리뷰', worklog: '작업 기록', guide: '가이드', doc: '문서' }
@@ -7874,9 +8104,9 @@ async function fileURL(path) {
     return null
   }
 }
-/** 화면의 에셋 미리보기(`[data-asset-src]`)에 파일을 채운다 — 화면을 그린 뒤 부른다 */
+/** 화면의 에셋 미리보기(`[data-asset-src]`)에 파일을 채운다 — 화면을 그린 뒤 부른다. 영상(마케팅 첨부)도 같은 길 */
 async function hydrateAssetThumbs() {
-  for (const img of document.querySelectorAll('img[data-asset-src]')) {
+  for (const img of document.querySelectorAll('img[data-asset-src], video[data-asset-src]')) {
     const url = await fileURL(img.dataset.assetSrc)
     if (url) img.src = url
     img.removeAttribute('data-asset-src')
@@ -8033,14 +8263,15 @@ async function planListPage() {
   const def = pv.default || {}
   const defLabel = def.provider ? `${def.provider} · ${def.model || ''}` : '설정 없음'
   const [guides, assets] = await Promise.all([libraryGuides(), libraryAssets()])
-  const modelOpts = (pv.providers || []).flatMap((x) => (x.models || []).map((m) => `<option value="${esc(`${x.id}/${m}`)}">${esc(`${x.id} · ${m}`)}${x.key === 'missing' ? ' (키 없음)' : ''}</option>`)).join('')
-  const effortOpts = EFFORTS.filter((e) => e !== 'default').map((e) => `<option>${e}</option>`).join('')
+  // 공용 선택기 (2026-12-24)
+  const modelOpts = modelOptions({ groups: modelGroups(pv), defaultLabel: `기본 모델 (${defLabel})` })
+  const effortOpts = effortOptions()
   return `<div class="page-head"><div class="titles"><h1>기획</h1><div class="subtitle">아이디어 한 줄로 시작해 단계별로 기획을 완성합니다. 확정하면 제품·마일스톤·할 일이 만들어집니다.</div></div></div>
     <form class="card section" data-act="plan-new"><div class="card-head"><h3>새 기획</h3></div>
       <textarea name="idea" rows="2" data-plan-input placeholder="예: 버스 도착 시간을 위젯으로 알려 주는 앱"></textarea>
       <div class="form-grid" style="margin-top:8px">
-        <div class="field"><label>모델</label><select name="model"><option value="">기본 모델 (${esc(defLabel)})</option>${modelOpts}</select></div>
-        <div class="field"><label>추론 (effort)</label><select name="effort"><option value="">기본</option>${effortOpts}</select></div>
+        <div class="field"><label>모델</label><select name="model">${modelOpts}</select></div>
+        <div class="field"><label>추론 (effort)</label><select name="effort">${effortOpts}</select></div>
       </div>
       <div class="field" style="margin-top:10px"><label>가이드 <span class="faint">— 기획 내내 따르는 지침 (문서 화면에서 올려 둔 것)</span></label>${guidePicks(guides)}</div>
       <div class="field" style="margin-top:10px"><label>참고 에셋 <span class="faint">— 그림은 매 단계 AI 에 함께 보입니다</span></label>${assetPicks(assets)}</div>
@@ -8071,8 +8302,9 @@ async function planPage(id) {
   const lastSrc = [...p.messages].reverse().find((m) => m.role === 'assistant' && m.source && m.source !== 'rule')?.source
   const curModel = p.provider ? (p.model ? `${p.provider}/${p.model}` : p.provider) : (lastSrc || '자동 선택')
   const curSel = p.provider && p.model ? `${p.provider}/${p.model}` : ''
-  const modelOpts = (pv.providers || []).flatMap((x) => (x.models || []).map((m) => `<option value="${esc(`${x.id}/${m}`)}"${curSel === `${x.id}/${m}` ? ' selected' : ''}>${esc(`${x.id} · ${m}`)}${x.key === 'missing' ? ' (키 없음)' : ''}</option>`)).join('')
-  const effortOpts = EFFORTS.filter((e) => e !== 'default').map((e) => `<option${(p.effort || '') === e ? ' selected' : ''}>${e}</option>`).join('')
+  // 공용 선택기 (2026-12-24) — 기본 줄은 '자동 (지금 모델)', 추론 기본 줄은 '추론 기본'
+  const modelOpts = modelOptions({ groups: modelGroups(pv), value: curSel, defaultLabel: `자동 (${curModel})` })
+  const effortOpts = effortOptions({ value: p.effort || '', defaultLabel: '추론 기본' })
   /* 이 기획이 고른 가이드·에셋 이름 (새, 2026-12-21) — 고른 것이 있을 때만 읽는다 */
   const [guideNames, assetNames] = await Promise.all([
     p.guides?.length ? libraryGuides().then((g) => p.guides.map((id) => g.find((x) => x.id === id)?.name || id)) : [],
@@ -8093,7 +8325,7 @@ async function planPage(id) {
       ? `<span class="small faint ellipsis" style="max-width:320px" title="${esc(p.workdir)}">${esc(p.workdir)}</span>`
       : ''
   const modelCtl = drafting
-    ? `<span class="plan-model-picker" data-id="${esc(id)}"><select data-kind="model" title="기획 진행 모델"><option value="">자동 (${esc(curModel)})</option>${modelOpts}</select><select data-kind="effort" title="추론 강도"><option value="">추론 기본</option>${effortOpts}</select></span>`
+    ? `<span class="plan-model-picker" data-id="${esc(id)}"><select data-kind="model" title="기획 진행 모델">${modelOpts}</select><select data-kind="effort" title="추론 강도">${effortOpts}</select></span>`
     : `<span class="small faint">모델 ${esc(curModel)}${p.effort ? ' · ' + esc(p.effort) : ''}</span>`
   return `<div class="page-head"><div class="titles"><h1>${esc(v.name)}</h1><div class="subtitle">${chip(String(p.status).toUpperCase())} ${p.product ? `<a href="#/p/${enc(p.product)}">만든 제품 보기</a>${p.workdir ? ` · <a href="#/p/${enc(p.product)}/chat">채팅 시작</a>` : ''}` : ''}</div>${libLine ? `<div class="small faint">${esc(libLine)}</div>` : ''}</div>
     <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">${modelCtl}${portfolioCtl}${workdirCtl}${drafting ? `<button class="btn danger sm" data-act="plan-abandon" data-id="${esc(id)}">중단</button>` : ''}</div></div>
@@ -8235,6 +8467,45 @@ const actions = {
   async 'listing-upload'(el) {
     await startListing(el.dataset.product, { dry_run: false, no_images: $('#listing-no-images')?.checked ?? false })
   },
+  'mk-channel'(el) { mk.channel = el.dataset.v; render() },
+  'mk-status'(el) { mk.status = el.dataset.v; render() },
+  async 'mk-copy'(el) {
+    const it = mkItemOf(el)
+    if (!it) return
+    const text = el.dataset.i === 'all' ? it.body : it.sections[Number(el.dataset.i)]?.text || ''
+    const ok = await copyText(text)
+    if (ok) toast('복사했습니다', 'ok')
+    else prompt('복사하세요', text)
+  },
+  async 'mk-set'(el) {
+    await put(`/v1/marketing/${enc(el.dataset.product)}/items/${enc(el.dataset.id)}`, { status: el.dataset.status })
+    toast(el.dataset.status === 'USED' ? '사용함으로 표시했습니다' : el.dataset.status === 'ARCHIVED' ? '보관했습니다' : '초안으로 돌렸습니다', 'ok')
+    await render()
+  },
+  'mk-edit'(el) {
+    const it = mkItemOf(el)
+    if (!it) return
+    openModal(`<form class="stack" data-act="mk-edit" data-product="${esc(el.dataset.product)}" data-id="${esc(it.id)}" style="min-width:min(720px,90vw)">
+      <h3>${esc(it.channel_label)} 콘텐츠 고치기</h3>
+      <label class="small muted">제목</label><input name="title" value="${esc(it.title)}">
+      <label class="small muted">본문 — '## ' 로 시작하는 줄이 복사 구역의 제목이 됩니다</label><textarea name="body" rows="22">${esc(it.body)}</textarea>
+      <div class="row"><span class="spacer"></span><button class="btn sm" type="button" data-close>취소</button><button class="btn primary sm">저장</button></div>
+    </form>`)
+  },
+  async 'mk-delete'(el) {
+    const it = mkItemOf(el)
+    if (!confirm(`'${it?.title || el.dataset.id}' 콘텐츠를 삭제할까요? 첨부한 이미지·영상도 삭제됩니다.`)) return
+    await post(`/v1/marketing/${enc(el.dataset.product)}/items/${enc(el.dataset.id)}/delete`)
+    toast('삭제했습니다', 'ok')
+    await render()
+  },
+  async 'mk-cancel'(el) {
+    if (!confirm('콘텐츠 만들기를 멈출까요? 이미 저장한 콘텐츠는 남습니다.')) return
+    await post(`/v1/marketing/${enc(el.dataset.product)}/runs/${enc(el.dataset.run)}/cancel`)
+    toast('멈추라고 했습니다', 'ok')
+    setTimeout(render, 1500)
+  },
+  async 'mk-download'(el) { await mkDownload(el.dataset.url, el.dataset.name) },
   'plan-attach'(el) { el.parentElement.querySelector('input[data-plan-file]')?.click() },
   'guide-new'() { openGuideModal() },
   async 'guide-edit'(el) {
@@ -8582,21 +8853,28 @@ const actions = {
     const p = (state.providers?.providers || []).find((x) => x.id === el.dataset.id)
     if (!p) return
     if (!p.models?.length) throw new ApiError('모델 목록이 비어 있습니다 — 먼저 모델을 새로고침하세요')
-    showMenu(el, [{ hint: `${p.id} 의 기본 모델` }, { sep: true }, ...p.models.map((m) => ({
-      label: m,
-      run: async () => {
+    // 공용 선택기 (2026-12-24) — 이 provider 묶음 하나, 지금 기본 모델에 체크
+    const d = state.providers?.default || {}
+    showMenu(el, [{ hint: `${p.id} 의 기본 모델` }, { sep: true }, ...modelMenuEntries({
+      groups: [{ id: '', models: p.models, missing: false }],
+      value: d.provider === p.id ? d.model || '' : '',
+      run: async (m) => {
         await put('/v1/providers/default', { provider: p.id, model: m })
         toast(`기본 모델: ${p.id} · ${m}`, 'ok')
         render()
       },
-    }))])
+    })])
   },
   async 'fb-add'(el) {
     const chain = state.providers?.fallback?.chain || []
-    const items = (state.providers?.providers || []).flatMap((p) => (p.models || [])
-      .filter((m) => !chain.includes(`${p.id}/${m}`))
-      .map((m) => ({ label: `${p.id} · ${m}${p.key === 'missing' ? ' (키 없음)' : ''}`, run: () => saveFallback([...chain, `${p.id}/${m}`], `대체 순서에 ${m} 를 더했습니다`) })))
-    showMenu(el, items.length ? [{ hint: '끝에 더할 모델' }, { sep: true }, ...items] : [{ hint: '더할 모델이 없습니다 — 먼저 모델을 연결하세요' }])
+    // 공용 선택기 (2026-12-24) — 이미 순서에 든 모델은 빼고 provider 별로 보인다
+    const groups = modelGroups(state.providers).map((g) => ({ ...g, models: g.models.filter((m) => !chain.includes(`${g.id}/${m}`)) }))
+    const entries = modelMenuEntries({
+      groups,
+      run: (v) => saveFallback([...chain, v], `대체 순서에 ${v.slice(v.indexOf('/') + 1)} 를 더했습니다`),
+      empty: '더할 모델이 없습니다 — 먼저 모델을 연결하세요',
+    })
+    showMenu(el, entries[0]?.hint && entries.length === 1 ? entries : [{ hint: '끝에 더할 모델' }, { sep: true }, ...entries])
   },
   async 'fb-move'(el) {
     const chain = [...(state.providers?.fallback?.chain || [])]
@@ -8743,6 +9021,31 @@ const forms = {
     toast('문구를 저장했습니다. 스토어에는 아직 올라가지 않았습니다', 'ok')
     await render()
   },
+  async 'mk-generate'(f) {
+    const channels = [...f.querySelectorAll('input[name="channels"]:checked')].map((x) => x.value)
+    if (!channels.length) {
+      f.querySelector('button:not([type="button"])').disabled = false
+      return toast('채널을 하나 이상 고르세요', 'error')
+    }
+    const pick = { model: f.elements.model?.value || '', effort: f.elements.effort?.value || '' }
+    await post(`/v1/marketing/${enc(f.dataset.product)}/generate`, { channels, count: Number(f.elements.count.value) || 1, note: f.elements.note.value.trim(), ...pick })
+    try { localStorage.setItem(mkPickKey, JSON.stringify(pick)) } catch {}
+    toast('만들기 시작했습니다. 끝나면 아래에 쌓입니다', 'ok')
+    await render()
+  },
+  async 'mk-brief'(f) {
+    const body = f.elements.body.value.trim()
+    if (!body) return toast('브리프가 비었습니다', 'error')
+    await put(`/v1/marketing/${enc(f.dataset.product)}/brief`, { body })
+    toast('브리프를 저장했습니다', 'ok')
+    await render()
+  },
+  async 'mk-edit'(f) {
+    await put(`/v1/marketing/${enc(f.dataset.product)}/items/${enc(f.dataset.id)}`, { title: f.elements.title.value, body: f.elements.body.value })
+    closeModal()
+    toast('고쳤습니다', 'ok')
+    await render()
+  },
   async 'plan-new'(f) {
     const idea = f.elements.idea.value.trim()
     const sel = f.elements.model.value
@@ -8859,9 +9162,12 @@ const forms = {
     toast('섹션별 모델을 저장했습니다', 'ok')
     render()
   },
+  /* 분석 모델 저장 (변경, 2026-12-24) — 공용 선택기 한 칸('provider/model', 빈 값 = 기본)을 저장 값 두 개로 나눠 보낸다 (전과 같은 값) */
   async 'save-advice'(f) {
-    const provider = f.elements.advice_provider.value
-    await put('/v1/portfolio/settings', { settings: { advice_provider: provider, advice_model: provider ? f.elements.advice_model.value : '' } })
+    const v = f.elements.advice_model.value
+    const i = v.indexOf('/')
+    const [provider, model] = i > 0 ? [v.slice(0, i), v.slice(i + 1)] : ['', '']
+    await put('/v1/portfolio/settings', { settings: { advice_provider: provider, advice_model: model } })
     toast('분석 모델을 저장했습니다', 'ok')
     render()
   },
@@ -9063,12 +9369,6 @@ document.addEventListener('change', (ev) => {
   }
   if (el.matches('select[data-act="activity-product"]')) {
     location.hash = `#/activity/${el.dataset.tab}${el.value ? `/${enc(el.value)}` : ''}`
-  }
-  if (el.matches('select[data-act="advice-provider"]')) {
-    const models = (state.providers?.providers || []).find((p) => p.id === el.value)?.models || []
-    const m = el.form.elements.advice_model
-    m.innerHTML = models.map((x) => `<option>${esc(x)}</option>`).join('')
-    m.disabled = !el.value
   }
 })
 

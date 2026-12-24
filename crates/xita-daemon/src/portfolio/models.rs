@@ -35,6 +35,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("growth", "성장 담당", "유입·전환·판매 수치로 병목을 진단하고 마케팅·스토어 문구·가격 제안을 바로 쓸 초안과 함께"),
     ("discover", "새 제품 발굴", "트렌드·스토어·경쟁 조사에서 새 제품 아이디어"),
     ("planning", "기획 위저드", "새 제품 기획 대화"),
+    ("marketing", "마케팅 콘텐츠", "제품 마케팅 탭의 콘텐츠 만들기 — 채널별 글·이미지·영상 초안"),
     ("triage", "정리 담당", "조사원들의 제안을 모아 겹치는 것을 합치고, 이미 있는 할 일과 겹치면 뺀다"),
 ];
 
@@ -86,6 +87,11 @@ const RECOMMEND: &[(&str, &[&str], &str)] = &[
         "planning",
         &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
         "기획 대화는 긴 맥락을 다뤄서 상위급",
+    ),
+    (
+        "marketing",
+        &["claude-sonnet-5-5", "claude-opus-5-5", "glm-5.3", "qwen3.8-max"],
+        "문장의 질과 사실 확인이 결과를 좌우하고 렌더 도구를 여러 번 부르는 긴 작업이라 상위급, 비용을 생각해 중상위부터",
     ),
     (
         "triage",
@@ -154,8 +160,8 @@ fn recommend(cfg: Option<&config::Config>, section: &str) -> (Option<String>, &'
  *   `auto_research = false` 면 섹션 전부(크래시·조언 제안 포함)를 건너뛰고 출시·버전 맞추기만 한다. 기획 위저드는 직접 여는 것이라 끄는 대상이 아니다.
  * 변경 이유: 소유자 요청 (2026-11-03) — 안 쓰는 섹션을 끄고, 자동 조사를 아예 끌 수 있게.
  * 영향 범위: 자가 관리 한 바퀴가 돌리는 섹션. 기본(값 없음)은 모두 켬이라 지금과 같다. */
-/// 끄고 켤 수 없는 섹션 (직접 여는 것)
-const ALWAYS_ON: &[&str] = &["planning"];
+/// 끄고 켤 수 없는 섹션 (직접 여는 것). 마케팅 콘텐츠는 화면에서 만들 때만 돈다 (2026-12-24)
+const ALWAYS_ON: &[&str] = &["planning", "marketing"];
 
 /// 이 섹션을 이번 바퀴에 돌리나 (자동 조사 전체 + 섹션 스위치)
 pub fn section_on(s: &settings::PortfolioSettings, section: &str) -> bool {

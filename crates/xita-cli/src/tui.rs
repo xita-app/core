@@ -3846,6 +3846,7 @@ const EXPLORE_TOOLS: &[&str] = &[
     "xita_records",
     "xita_projects",
     "xita_store_listing",
+    "xita_marketing",
 ];
 
 /// 묶음 안 항목(`→ 이름 …` · `← 이름 …`)의 종류. 성공한 수정 결과(diff)는 첫 낱말이 도구 이름이 아니라 수정이다.

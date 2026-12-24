@@ -130,6 +130,8 @@ const READ_ONLY: &[&str] = &[
     "xita_records",
     "xita_store_listing",
     "xita_store_listing_set",
+    "xita_marketing",
+    "xita_marketing_save",
     "xita_decision_add",
     "xita_decision_edit",
     "xita_insight_add",

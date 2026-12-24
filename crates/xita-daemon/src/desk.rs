@@ -15,6 +15,8 @@
 
 mod exec;
 
+pub(crate) use exec::unattended_turn;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};

@@ -368,6 +368,22 @@ xita cli `xita connect` · `/models` 와 같은 코드(`xita_harness::connect`)�
 - `dry_run`: 아무것도 올리지 않는다. 올릴 내용·점검 결과를 로그와 `result.problems` 로, Play 키가 있으면 라이브 차이를 `result.live: {checked, changed, langs: [{lang, state: same|changed|new|live_only, fields: [{field, ours, live}]}]}` 로 준다 (`ours`·`live` 는 처음 다른 줄). 스토어에만 있는 언어는 올려도 그대로 둔다.
 - 에이전트: `xita_store_listing`(읽기) · `xita_store_listing_set`(한 언어의 칸만 고치기) · `xita_store_listing_upload`(승인 요청 `store.listing`, `dry_run` 은 정책표와 상관없이 바로). 결과는 `xita_records kind=approval`. xita 웹: 제품 › 등록정보. xita 데스크탑은 승인만 받는다.
 
+### 마케팅 (`/v1/marketing/*`)
+
+제품마다 홍보 채널을 골라 바로 가져다 쓸 글·이미지·영상을 만들고 모아 둔다. 게시는 하지 않는다 — 소유자가 복사해서 쓴다.
+
+- 채널(고정): `blog` 블로그 · `instagram` 인스타그램 · `threads` 스레드 · `x` X · `community` 국내 커뮤니티 · `reddit` 레딧 · `shortform` 숏폼 · `launch` 런칭 플랫폼.
+- 콘텐츠: artifact `<제품 id>-mk-<YYYYMMDD>-<uniq>` (`kind: marketing`, `channel`, `status: DRAFT|USED|ARCHIVED`, `name`, `angle`, `batch`, `used_at`). 본문은 `## ` 구역으로 나눈 마크다운이고 화면은 구역마다 복사 단추를 단다. 첨부(이미지·영상·자막: png·jpg·webp·gif·mp4·mov·webm·srt·vtt, 하나 100MB, 콘텐츠 하나에 16개)는 `<workspace>/assets/<콘텐츠 id>/`.
+- 브리프: artifact `<제품 id>-marketing-brief` (`kind: marketing-brief`) 한 편 — 타깃·확인된 사실·말투·쓰지 않을 주장. 만들기마다 먼저 읽는다.
+- 쓰기는 journal 에 남아 `xita_undo` 로 되돌린다. 첨부 파일은 되돌리지 않는다(삭제는 파일도 지운다).
+- `GET /v1/marketing/{product}` → `{product, name, has_repo, channels: [{id, label, hint}], model: {section: "marketing", value, effort, efforts}, statuses, brief: {body, updated_at}|null, items: [{id, channel, channel_label, status, title, angle, batch, created_at, updated_at, used_at, body, sections: [{title, text}], files: [{name, bytes, mime, url}]}], runs: [{id, channels, count, note, session, model, effort, state: running|done|failed|stopped, started_at, finished_at, report}]}`. 콘텐츠는 새것부터. `model.value`·`model.effort` 는 설정 › 섹션별 모델의 '마케팅 콘텐츠' 값(빈 값 = xita 기본), `efforts` 는 고를 수 있는 깊이.
+- `PUT /v1/marketing/{product}/brief` body `{body}` → GET 과 같은 응답. 통째로 바꾼다.
+- `PUT /v1/marketing/{product}/items/{id}` body `{title?, body?, status?}` → `{item}`. 준 것만. `USED` 로 처음 바꾸면 `used_at` 을 남긴다.
+- `POST /v1/marketing/{product}/items/{id}/delete` → `{op_id}`. `GET …/items/{id}/files/{name}` → 첨부 원본(토큰 필요, 웹은 받아서 object URL 로 붙인다).
+- `POST /v1/marketing/{product}/generate` body `{channels: [id], count=1 (1~3), note?, model?: "provider/model", effort?}` → `{run}`. 모델·깊이는 요청 → 섹션별 모델 `marketing`(`[portfolio.models]`·`[portfolio.efforts]`) → xita 기본 순서. 연결 안 된 provider·목록에 없는 모델·모르는 깊이는 시작하지 않고 오류. 제품 저장소(없으면 workspace)에서 무인 세션(auto·hands-off·attended=false, origin `marketing`)을 열어 `marketing` 스킬을 따르는 턴을 돌린다. 에이전트가 `xita_marketing_save` 로 콘텐츠를 저장한다. 제품마다 한 번에 하나(`MARKETING_BUSY`). 진행·보고는 데몬 메모리에만 있고(제품마다 최근 10개) 재시작하면 사라진다 — 저장한 콘텐츠는 남는다. `run.session` 으로 그 대화를 열어 지켜볼 수 있다.
+- `POST /v1/marketing/{product}/runs/{run}/cancel` → 도는 만들기를 멈춘다.
+- 에이전트: `xita_marketing`(브리프·목록·본문 읽기) · `xita_marketing_save`(콘텐츠 만들기·고치기, `channel=brief` 는 브리프). 채팅에서 "블로그 글 써줘" 처럼 시켜도 같은 곳에 쌓인다. 스킬은 하네스 스킬 폴더의 `marketing`(채널별 지침·렌더 스크립트). xita 웹: 제품 › 마케팅. xita 데스크탑: 제품 › 현황 › 마케팅.
+
 ### 광고 ID (`/v1/portfolio/adids/{product}`)
 
 옛 대시보드·웹 콘솔의 광고 ID 화면 이식. 앱 저장소의 `AdIds.kt`(`REAL_BANNER`·`REAL_INTERSTITIAL`·`REAL_REWARDED`)와 매니페스트의 APPLICATION_ID 를 고친다. 커밋하지 않는다.

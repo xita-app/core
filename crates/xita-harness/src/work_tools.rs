@@ -3,9 +3,9 @@
 //! 쓰기 도구는 전부 Exclusive (순서 보장). 출시(SHIPPED)처럼 사람이 승인해야 하는 이동은 도메인이 거부한다.
 //!
 //! ## Model Experience
-//! - What the model sees: xita_* 도구 스키마 (작업 항목·마일스톤·결정·인사이트·메모·출시·기능·출시 준비·제품·스토어 등록정보·시작/마침·되돌리기).
+//! - What the model sees: xita_* 도구 스키마 (작업 항목·마일스톤·결정·인사이트·메모·출시·기능·출시 준비·제품·스토어 등록정보·마케팅 콘텐츠·시작/마침·되돌리기).
 //!   `product` 는 생략할 수 있고, 생략하면 작업 폴더에 연결된 제품이 들어간다 (system 끝 `# Current product`).
-//! - Token effect: 스키마 약 3,000 토큰 (제품 추가·수정·인사이트 상태 도구가 약 500, 등록정보 도구 3개가 약 450). 결과는 짧은 JSON (`xita_work_start` 만 handoff 마크다운).
+//! - Token effect: 스키마 약 3,450 토큰 (제품 추가·수정·인사이트 상태 도구가 약 500, 등록정보 도구 3개가 약 450, 마케팅 도구 2개가 약 450). 결과는 짧은 JSON (`xita_work_start` 만 handoff 마크다운).
 //! - KV Cache effect: 스키마는 고정이라 모든 세션이 같다 (기본 제품은 스키마가 아니라 실행 때 넣는다).
 
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use xita_domain::Workspace;
 use xita_domain::adids;
 use xita_domain::approvals;
 use xita_domain::listing;
+use xita_domain::marketing;
 use xita_domain::records;
 use xita_domain::work::{self, ChangeEdit, NewChange, Written};
 use xita_llm::{BoxFuture, ToolCall, ToolSpec};
@@ -879,6 +880,109 @@ pub fn register(r: &mut Registry, ws: &Workspace, ctx: Context) {
                 {
                     v["owner_quote_rejected"] = json!(e);
                 }
+                Ok(v)
+            },
+        },
+        /* 마케팅 콘텐츠 도구 (새, 2026-12-24)
+         * 변경 전 정책: 없음. 홍보 글·이미지를 만들어도 대화 답에만 남아 제품별로 모으거나 다시 꺼낼 곳이 없었다.
+         * 변경 후 정책: `xita_marketing` 으로 제품 브리프와 이미 만든 콘텐츠(채널·각도)를 읽고, `xita_marketing_save` 로 채널별
+         *   콘텐츠(본문 + 렌더한 이미지·영상·자막)나 브리프를 제품 레코드에 저장한다. 게시는 하지 않는다 — 소유자가 화면에서 복사해 쓴다.
+         *   쓰기는 `xita_undo` 로 되돌린다(첨부 파일은 남는다). 기록 도구라 읽기 전용 목록에 넣어 ask·plan 에서도 묻지 않는다.
+         * 변경 이유: 제품 화면의 마케팅 메뉴가 채널을 고르면 에이전트가 콘텐츠를 만들어 넣게 (소유자 요청 2026-12-24).
+         * 영향 범위: 에이전트 도구 스키마 약 450 토큰 증가 (도구 목록이 바뀌어 기존 세션은 다음 요청에서 prefix cache 를 한 번 놓친다),
+         *   workspace artifacts 문서(kind marketing·marketing-brief)와 assets 폴더. */
+        WorkTool {
+            ws: ws.clone(),
+            ctx: ctx.clone(),
+            name: "xita_marketing",
+            description: "Show a product's marketing brief (target, verified facts, voice, claims to avoid) and its marketing contents (id, channel, status, title, angle, files), newest first. Pass id for one content's full body and file paths. Read it before making new content so angles do not repeat.",
+            parameters: json!({"type": "object", "properties": {
+                "product": product_prop(),
+                "id": str_prop("one content id, optional")
+            }, "additionalProperties": false}),
+            safe: true,
+            run: |ws, a| {
+                let p = product(a)?;
+                let file_rows = |id: &str| -> Vec<Value> {
+                    marketing::files(ws, id)
+                        .into_iter()
+                        .map(|(n, b)| json!({"name": n, "bytes": b, "path": marketing::files_dir(ws, id).join(&n)}))
+                        .collect()
+                };
+                if let Some(id) = s(a, "id") {
+                    let d = marketing::get(ws, p, id).map_err(|e| e.to_string())?;
+                    return Ok(json!({"id": d.id(), "channel": d.get_str("channel"), "status": d.get_str("status"),
+                        "title": d.get_str("name"), "angle": d.get_str("angle"), "body": d.body, "files": file_rows(id)}));
+                }
+                let brief = marketing::brief(ws, p).map_err(|e| e.to_string())?.map(|d| d.body);
+                let items: Vec<Value> = marketing::list(ws, p)
+                    .map_err(|e| e.to_string())?
+                    .iter()
+                    .take(40)
+                    .map(|d| {
+                        json!({"id": d.id(), "channel": d.get_str("channel"), "status": d.get_str("status"),
+                        "title": d.get_str("name"), "angle": d.get_str("angle"), "created_at": d.get_str("created_at"),
+                        "files": marketing::files(ws, d.id()).into_iter().map(|(n, _)| n).collect::<Vec<_>>()})
+                    })
+                    .collect();
+                let channels: serde_json::Map<String, Value> =
+                    marketing::CHANNELS.iter().map(|c| (c.id.to_string(), json!(c.label))).collect();
+                let mut v = json!({"product": p, "brief": brief, "channels": channels, "items": items});
+                if v["brief"].is_null() {
+                    v["hint"] = json!(
+                        "No marketing brief yet. Write one from verified product facts with xita_marketing_save channel=brief."
+                    );
+                }
+                Ok(v)
+            },
+        },
+        WorkTool {
+            ws: ws.clone(),
+            ctx: ctx.clone(),
+            name: "xita_marketing_save",
+            description: "Save marketing content into the product's marketing tab, ready for the owner to copy and post (it never posts). A new content needs channel, title, angle and body. body is Markdown split into '## ' sections the owner copies one by one. files: absolute paths of rendered images, videos or subtitles to attach (png, jpg, webp, gif, mp4, mov, webm, srt, vtt; 100MB each). Pass id to change an existing content: only the fields you pass change. channel brief replaces the product's marketing brief (body only).",
+            parameters: json!({"type": "object", "properties": {
+                "product": product_prop(),
+                "id": str_prop("content id to change; omit to create"),
+                "channel": {"type": "string", "enum": ["blog", "instagram", "threads", "x", "community", "reddit", "shortform", "launch", "brief"]},
+                "title": str_prop("short title shown in the list"),
+                "angle": str_prop("the one angle or hook this content takes, one line"),
+                "body": str_prop("the content, Markdown with '## ' sections"),
+                "files": {"type": "array", "items": {"type": "string"}, "description": "absolute file paths to attach"},
+                "batch": str_prop("generation run id from the request, if given")
+            }, "additionalProperties": false}),
+            safe: false,
+            run: |ws, a| {
+                let p = product(a)?;
+                if s(a, "channel") == Some("brief") {
+                    return marketing::save_brief(ws, p, req(a, "body")?).map(written).map_err(|e| e.to_string());
+                }
+                let files = a["files"]
+                    .as_array()
+                    .map(|v| {
+                        v.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|f| !f.is_empty())
+                            .map(PathBuf::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let save = marketing::Save {
+                    product: p.to_string(),
+                    id: s(a, "id").map(str::to_string),
+                    channel: s(a, "channel").map(str::to_string),
+                    title: s(a, "title").map(str::to_string),
+                    angle: s(a, "angle").map(str::to_string),
+                    body: s(a, "body").map(str::to_string),
+                    files,
+                    batch: s(a, "batch").map(str::to_string),
+                };
+                let w = marketing::save(ws, &save).map_err(|e| e.to_string())?;
+                let id = w.doc.id().to_string();
+                let mut v = written(w);
+                v["files"] = json!(marketing::files(ws, &id).into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+                v["hint"] = json!("Saved to the product's marketing tab. Tell the owner in one line what you saved.");
                 Ok(v)
             },
         },
@@ -1926,6 +2030,51 @@ mod tests {
         assert!(tool.execute(json!({"banner": "nope"})).await.is_error, "형식 오류");
         assert!(tool.execute(json!({"rewarded": unit})).await.is_error, "없는 상수");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /* 마케팅 콘텐츠 도구 (새, 2026-12-24): 브리프·콘텐츠 저장 → 목록·본문 읽기 → 고치기 → 되돌리기, 첨부 복사 */
+    #[tokio::test]
+    async fn marketing_content_is_saved_read_edited_and_undone() {
+        let (r, ws) = setup("marketing");
+        let empty = call(&r, "xita_marketing", json!({})).await;
+        assert!(empty["brief"].is_null() && empty["hint"].is_string(), "{empty}");
+        assert_eq!(empty["channels"]["shortform"], "숏폼");
+
+        let brief = call(&r, "xita_marketing_save", json!({"channel": "brief", "body": "## 타깃\n웹소설 독자"})).await;
+        assert_eq!(brief["id"], "novel-marketing-brief");
+
+        let render = ws.root().join("render");
+        std::fs::create_dir_all(&render).unwrap();
+        std::fs::write(render.join("cover.png"), b"png").unwrap();
+        let saved = call(
+            &r,
+            "xita_marketing_save",
+            json!({
+                "channel": "instagram", "title": "캐러셀 1", "angle": "출근길 독자",
+                "body": "## 캡션\n오늘도 한 화", "files": [render.join("cover.png")], "batch": "run-1"
+            }),
+        )
+        .await;
+        let id = saved["id"].as_str().unwrap().to_string();
+        assert_eq!(saved["status"], "DRAFT");
+        assert_eq!(saved["files"], json!(["cover.png"]));
+
+        let listed = call(&r, "xita_marketing", json!({})).await;
+        assert!(listed["brief"].as_str().unwrap().contains("웹소설"));
+        assert_eq!(listed["items"][0]["angle"], "출근길 독자");
+        let one = call(&r, "xita_marketing", json!({"id": id})).await;
+        assert!(one["body"].as_str().unwrap().contains("오늘도 한 화"));
+        assert!(one["files"][0]["path"].as_str().unwrap().ends_with("cover.png"));
+
+        let edited = call(&r, "xita_marketing_save", json!({"id": id, "title": "캐러셀 1 (수정)"})).await;
+        call(&r, "xita_undo", json!({"op_id": edited["op_id"]})).await;
+        let back = call(&r, "xita_marketing", json!({"id": id})).await;
+        assert_eq!(back["title"], "캐러셀 1");
+
+        let tool = r.get("xita_marketing_save").unwrap();
+        assert!(tool.execute(json!({"channel": "blog", "title": "t"})).await.is_error, "본문 없는 새 콘텐츠");
+        assert!(tool.execute(json!({"channel": "brief"})).await.is_error, "본문 없는 브리프");
+        let _ = std::fs::remove_dir_all(ws.root());
     }
 
     #[tokio::test]

@@ -526,6 +526,11 @@ pub fn set_insight_status(ws: &Workspace, id: &str, status: &str) -> Result<Writ
  * 변경 이유: 등록정보 리허설 결과를 에이전트가 읽고, 이미 workspace 로 옮긴 planner 문서를 찾을 수 있게 (포트폴리오 도구 이식, 2026-11-06).
  * 영향 범위: `xita_records` 결과만. 쓰기 없음.
  */
+/* 문서 목록에서 마케팅 콘텐츠 빼기 (변경, 2026-12-24)
+ * 변경 전 정책: `document` 는 제품에 붙은 artifact 를 종류와 상관없이 모두 돌려줬다.
+ * 변경 후 정책: 마케팅 콘텐츠(kind marketing)는 뺀다 — `xita_marketing` 이 채널·각도·첨부까지 따로 보여 준다. 브리프는 제품 설명이라 남긴다.
+ * 변경 이유: 콘텐츠가 쌓이면 문서 목록이 홍보 초안으로 가득 차 실제 기획 문서를 찾기 어렵다.
+ * 영향 범위: `xita_records kind=document` 결과만. */
 pub fn list(ws: &Workspace, kind: &str, product: Option<&str>) -> Result<Json> {
     if !["decision", "insight", "release", "capability", "workbench", "approval", "document"].contains(&kind) {
         return Err(DomainError::Invalid(
@@ -542,7 +547,10 @@ pub fn list(ws: &Workspace, kind: &str, product: Option<&str>) -> Result<Json> {
         .into_iter()
         .filter(|d| match kind {
             "workbench" => true,
-            "document" => d.get_str("product").is_none() || product.is_none() || d.get_str("product") == product,
+            "document" => {
+                d.get_str("kind") != Some(crate::marketing::KIND)
+                    && (d.get_str("product").is_none() || product.is_none() || d.get_str("product") == product)
+            }
             "approval" => crate::approvals::is_action(d) && (product.is_none() || d.get_str("product") == product),
             _ => product.is_none() || d.get_str("product") == product,
         })

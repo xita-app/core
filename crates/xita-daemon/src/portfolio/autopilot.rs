@@ -1371,11 +1371,17 @@ fn md_files(dir: &Path, limit: usize) -> Vec<PathBuf> {
 }
 
 /// workspace 에서 이 제품에 붙은 문서 (이름, 본문). 기획서·옮겨 온 스펙 등. 등록정보는 Play 설명을 따로 읽으므로 뺀다
+/* 마케팅 콘텐츠 제외 (변경, 2026-12-24)
+ * 변경 전 정책: 제품에 붙은 artifact 는 등록정보만 빼고 모두 경쟁 조사의 제품 프로필 입력이었다.
+ * 변경 후 정책: 마케팅 콘텐츠(kind marketing)도 뺀다. 마케팅 브리프는 제품 설명이라 그대로 넣는다.
+ * 변경 이유: 홍보 글은 제품이 무엇인지가 아니라 홍보 문장이고, 쌓이면 문서 예산(DOCS_TOTAL)을 차지한다.
+ * 영향 범위: 경쟁 조사의 제품 프로필 입력 문서 목록. */
 fn workspace_docs(ws: &Workspace, pid: &str) -> Vec<(String, String)> {
+    let skipped = [xita_domain::listing::KIND, xita_domain::marketing::KIND];
     ws.list("artifact")
         .unwrap_or_default()
         .into_iter()
-        .filter(|d| d.get_str("product") == Some(pid) && d.get_str("kind") != Some(xita_domain::listing::KIND))
+        .filter(|d| d.get_str("product") == Some(pid) && !d.get_str("kind").is_some_and(|k| skipped.contains(&k)))
         .map(|d| (d.get_str("name").unwrap_or(d.id()).to_string(), d.body.clone()))
         .collect()
 }

@@ -847,7 +847,7 @@ async fn process(st: Shared, id: String, e: Entry, cancel: Cancel) -> Outcome {
         batch_prompt(product, name, repo.as_deref(), &ids, &load(&root), e.ship)
     };
     hold(&live);
-    let end = hands_off_turn(&st, &live, input, &cancel).await;
+    let end = hands_off_turn(&st, &live, input, ORIGIN, &cancel).await;
     release(&live);
     reap(&st, &sid, &live);
     // 실패한 턴의 글은 오류 문구다: 앞의 답과 섞지 않는다
@@ -863,7 +863,42 @@ async fn process(st: Shared, id: String, e: Entry, cancel: Cancel) -> Outcome {
     Outcome { ok, text, session: Some(sid) }
 }
 
-async fn hands_off_turn(st: &Shared, live: &Arc<Live>, input: String, cancel: &Cancel) -> TurnEnd {
+/* 보고함 밖의 무인 턴 (새, 2026-12-24)
+ * 변경 전 정책: 무인 처리 턴(auto·hands-off·attended=false, 끝나면 원복)은 보고함 즉시 처리만 띄웠다.
+ * 변경 후 정책: 다른 기능도 같은 규칙으로 무인 턴을 띄운다 — 작업 폴더에서 새 세션(auto)을 열고, 연 세션 id 를 `opened` 로 먼저
+ *   알린 뒤 턴을 돌리고, 끝나면 세션을 거둔다. 턴의 `origin` 은 부른 쪽이 정한다.
+ *   모델·생각 깊이(`choice`)를 주면 그것으로 세션을 연다(모르는 값이면 세션을 열지 못했다고 돌려준다). 비면 xita 기본 모델.
+ * 변경 이유: 마케팅 메뉴의 콘텐츠 생성이 보고함과 같은 안전 규칙(바깥 게시 금지)으로, 고른 모델로 돌게 (소유자 요청 2026-12-24).
+ * 영향 범위: 새로 연 세션 하나의 그 턴. 보고함 처리 경로는 그대로다(origin "desk"). */
+pub(crate) async fn unattended_turn(
+    st: &Shared,
+    cwd: PathBuf,
+    choice: crate::Choice,
+    input: String,
+    origin: &str,
+    cancel: &Cancel,
+    opened: impl FnOnce(&str),
+) -> TurnEnd {
+    let open = Open { choice, cwd: Some(cwd), mode: Some(Mode::Auto.as_str().into()), ..Default::default() };
+    let (sid, live) = match st.open(&open, true) {
+        Ok(x) => x,
+        Err(err) => {
+            return TurnEnd {
+                ok: false,
+                text: format!("세션을 열지 못했습니다: {}", api_msg(err)),
+                answers: Vec::new(),
+            };
+        }
+    };
+    opened(&sid);
+    hold(&live);
+    let end = hands_off_turn(st, &live, input, origin, cancel).await;
+    release(&live);
+    reap(st, &sid, &live);
+    end
+}
+
+async fn hands_off_turn(st: &Shared, live: &Arc<Live>, input: String, origin: &str, cancel: &Cancel) -> TurnEnd {
     let stopped = || TurnEnd { ok: false, text: STOPPED_TEXT.into(), answers: Vec::new() };
     let guard = tokio::select! {
         g = live.runner.clone().lock_owned() => g,
@@ -889,7 +924,7 @@ async fn hands_off_turn(st: &Shared, live: &Arc<Live>, input: String, cancel: &C
         guard,
         input,
         Vec::new(),
-        Some(ORIGIN.into()),
+        Some(origin.into()),
         Some(Box::new(restore)),
     );
     let res = tokio::select! {

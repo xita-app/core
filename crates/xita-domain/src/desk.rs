@@ -496,7 +496,14 @@ pub fn apply(d: &mut Desk, id: &str, item: Option<&Value>, step: Step, by: &str,
  * 변경 후 정책: 처리를 시작할 때 같은 제품에서 같은 범위(ship)로 맡긴 제안을 모두 이 제안에 모은다. 끝까지 승인한 처리면 아직 답하지
  *   않은 그 제품의 승인 보고도 함께 모아, 앱마다 처리 하나·보고 하나가 되게 한다. 모인 제안은 대표의 상태를 따라간다.
  * 변경 이유: 여러 사항이면 묶어서 처리하고 묶어서 보고한다 (사용자 요청 2026-12-23).
- * 영향 범위: 보고함 처리의 시작. 제품 없는 제안과 하나만 맡긴 제안은 전과 같다. */
+ * 영향 범위: 보고함 처리의 시작. 제품 없는 제안과 하나만 맡긴 제안은 전과 같다.
+ *
+ * (변경, 2026-12-24) 맡긴 제안만 모으기
+ * 변경 전 정책: 끝까지 승인한 처리면 같은 제품의 아직 답하지 않은 승인 보고(reported)까지 모아, 이미 처리된 제안이 새 처리
+ *   프롬프트에 다시 들어갔다.
+ * 변경 후 정책: 줄에 선(queued) 제안만 모은다. 이미 보고된 제안은 자기 보고로 남는다.
+ * 변경 이유: 고른 것만 처리해야 한다 — 고르지 않은 제안이 함께 처리되는 것으로 보였다 (사용자 요청 2026-12-24).
+ * 영향 범위: ship 처리의 시작. 같은 제품의 reported 카드는 더 이상 묶이지 않고 '확인할 보고'에 그대로 남는다. */
 pub fn gather(d: &mut Desk, id: &str) {
     let product = |e: &Entry| e.item["product"].as_str().unwrap_or_default().to_string();
     let Some((name, ship)) = d.advice.get(id).map(|e| (product(e), e.ship)) else { return };
@@ -507,7 +514,7 @@ pub fn gather(d: &mut Desk, id: &str) {
         .advice
         .iter()
         .filter(|(k, e)| k.as_str() != id && e.lead.is_none() && e.ship == ship && product(e) == name)
-        .filter(|(_, e)| e.status == "queued" || (ship && e.status == "reported"))
+        .filter(|(_, e)| e.status == "queued")
         .map(|(k, _)| k.clone())
         .collect();
     let mut with = d.advice.get(id).map(|e| e.with.clone()).unwrap_or_default();

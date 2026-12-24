@@ -206,9 +206,12 @@ fn may_ship(st: &Shared, addr: std::net::SocketAddr) -> Result<(), Fail> {
 struct ApproveReq {
     #[serde(default)]
     ids: Vec<String>,
-    /// 이번에는 뺀 제안. 지우지 않고 30일 뒤 다시 올린다
+    /// 미룰 제안('모두 나중에'). 지우지 않고 30일 뒤 다시 올린다
     #[serde(default)]
     later: Vec<String>,
+    /// 체크를 뺀 제안. 폐기한다(삭제, 이유 unneeded)
+    #[serde(default)]
+    drop: Vec<String>,
     /// 거짓이면 작업만 하고 내보내지 않는다. 없으면 참
     ship: Option<bool>,
 }
@@ -218,8 +221,23 @@ struct ApproveReq {
  * 변경 후 정책: 고른 제안을 모두 줄에 넣은 뒤 처리를 시작한다. 같은 제품이면 처리 하나로 모인다(gather). 하나라도 맡길 수 없으면
  *   아무것도 맡기지 않는다.
  * 변경 이유: 같은 앱의 제안은 묶어서 승인·처리·보고한다 (사용자 요청 2026-12-23).
- * 영향 범위: `POST /v1/desk/approve`. 승인 범위와 규칙은 `process` 의 `ship: true` 와 같다. */
-fn queue_all(root: &Path, ids: &[String], later: &[String], ship: bool) -> Result<Vec<(String, Value)>, Fail> {
+ * 영향 범위: `POST /v1/desk/approve`. 승인 범위와 규칙은 `process` 의 `ship: true` 와 같다.
+ *
+ * (변경, 2026-12-24) 체크를 뺀 제안은 폐기
+ * 변경 전 정책: 앱 보고에서 체크를 뺀 제안은 `later` 로 받아 30일 뒤 다시 올렸다.
+ * 변경 후 정책: 체크를 뺀 제안은 `drop` 으로 받아 삭제(이유 unneeded)한다. 옛 숨기기 목록에 넣고, 만들어 둔 아이디어 할 일은
+ *   취소한다(카드의 삭제와 같다). `later` 는 '모두 나중에'에만 쓴다. 하나라도 지울 수 없으면 아무것도 바꾸지 않는다.
+ * 변경 이유: 고른 것만 처리하고 고르지 않은 것은 버린다 (사용자 요청 2026-12-24).
+ * 영향 범위: `POST /v1/desk/approve` 의 `drop`. 옛 화면이 보내는 `later` 는 전처럼 미룬다.
+ *   돌려주는 값: (맡긴 제안, 지운 제안). */
+#[allow(clippy::type_complexity)]
+fn queue_all(
+    root: &Path,
+    ids: &[String],
+    later: &[String],
+    drop: &[String],
+    ship: bool,
+) -> Result<(Vec<(String, Value)>, Vec<(String, Value)>), Fail> {
     let d = load(root);
     let find = |list: &[String], skip: &[(String, Value)]| -> Result<Vec<(String, Value)>, Fail> {
         let mut out: Vec<(String, Value)> = Vec::new();
@@ -235,7 +253,9 @@ fn queue_all(root: &Path, ids: &[String], later: &[String], ship: bool) -> Resul
     };
     let items = find(ids, &[])?;
     let later = find(later, &items)?;
-    if items.is_empty() && later.is_empty() {
+    let taken: Vec<(String, Value)> = items.iter().chain(&later).cloned().collect();
+    let dropped = find(drop, &taken)?;
+    if items.is_empty() && later.is_empty() && dropped.is_empty() {
         return Err(Fail::new("DESK_EMPTY", "승인할 제안을 고르지 않았습니다"));
     }
     let at = now();
@@ -245,6 +265,11 @@ fn queue_all(root: &Path, ids: &[String], later: &[String], ship: bool) -> Resul
         for (id, item) in &later {
             apply(d, id, Some(item), Step::Later { until: until.clone() }, "owner", &at)?;
         }
+        for (id, item) in &dropped {
+            let step =
+                Step::Delete { reason: "unneeded".into(), note: "일괄 승인에서 체크를 뺐습니다".into() };
+            apply(d, id, Some(item), step, "owner", &at)?;
+        }
         for (id, item) in &items {
             apply(d, id, Some(item), Step::Queue, "owner", &at)?;
             if let Some(e) = d.advice.get_mut(id) {
@@ -253,7 +278,7 @@ fn queue_all(root: &Path, ids: &[String], later: &[String], ship: bool) -> Resul
         }
         Ok(())
     })?;
-    Ok(items)
+    Ok((items, dropped))
 }
 
 async fn post_approve(
@@ -267,8 +292,13 @@ async fn post_approve(
         return fail_json(&f);
     }
     let _g = actions().lock().await;
-    match queue_all(st.ws.root(), &req.ids, &req.later, ship) {
-        Ok(items) => {
+    match queue_all(st.ws.root(), &req.ids, &req.later, &req.drop, ship) {
+        Ok((items, dropped)) => {
+            // 카드의 삭제와 같이: 옛 숨기기 목록, 만들어 둔 아이디어 할 일 취소
+            for (id, item) in &dropped {
+                set_dismissed(st.ws.root(), id, true);
+                follow_change(&st.ws, item, true);
+            }
             for (id, item) in &items {
                 executor(&st).enqueue(&exec::lane(item), id);
             }
@@ -494,7 +524,7 @@ mod tests {
             for id in ["m1", "m2"] {
                 d.advice.insert(id.into(), entry(id, "discussing", AT));
             }
-            // 전에 승인했지만 끝맺지 못한 보고는 함께, 작업만 맡긴 보고는 그대로
+            // 전에 승인해 이미 보고된 제안은 이번 승인에 끌려오지 않는다 (2026-12-24)
             d.advice.insert("r1".into(), Entry { ship: true, ..entry("r1", "reported", AT) });
             d.advice.insert("local".into(), entry("local", "reported", AT));
             let other = Entry { item: item("o1", Some("other")), ship: true, ..entry("o1", "reported", AT) };
@@ -502,9 +532,9 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(queue_all(&root, &["m1".into(), "nope".into()], &[], true).unwrap_err().code, "DESK_UNKNOWN");
+        assert_eq!(queue_all(&root, &["m1".into(), "nope".into()], &[], &[], true).unwrap_err().code, "DESK_UNKNOWN");
         assert_eq!(load(&root).advice["m1"].status, "discussing", "하나라도 모르면 아무것도 맡기지 않는다");
-        assert_eq!(queue_all(&root, &[], &[], true).unwrap_err().code, "DESK_EMPTY");
+        assert_eq!(queue_all(&root, &[], &[], &[], true).unwrap_err().code, "DESK_EMPTY");
 
         type Runs = Vec<(String, Vec<String>)>;
         let runs: Arc<Mutex<Runs>> = Arc::default();
@@ -518,27 +548,67 @@ mod tests {
             })
         };
         let ex = exec::Exec::new(root.clone(), job);
-        for (id, it) in queue_all(&root, &["m1".into(), "m2".into()], &[], true).unwrap() {
+        let (queued, dropped) = queue_all(&root, &["m1".into(), "m2".into()], &[], &[], true).unwrap();
+        assert!(dropped.is_empty());
+        for (id, it) in queued {
             ex.enqueue(&exec::lane(&it), &id);
         }
         wait_until("한 번에 보고", || load(&root).advice["m1"].status == "reported").await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(*runs.lock().unwrap(), [("m1".to_string(), vec!["m2".to_string(), "r1".to_string()])]);
+        assert_eq!(*runs.lock().unwrap(), [("m1".to_string(), vec!["m2".to_string()])], "고른 제안만 모은다");
 
         let v = overview(&root, dates::today(), dates::now_secs());
         let mut shown = ids(&v["reports"]);
         shown.sort();
-        assert_eq!(shown, ["local", "m1", "o1"], "모인 제안은 따로 보이지 않는다");
+        assert_eq!(shown, ["local", "m1", "o1", "r1"], "모인 제안은 따로 보이지 않고, 전의 보고는 그대로 남는다");
         let c = v["reports"].as_array().unwrap().iter().find(|c| c["id"] == "m1").unwrap().clone();
-        assert_eq!((c["with"].as_array().unwrap().len(), &c["with"][0]["title"]), (2, &json!("제안 m2")));
+        assert_eq!((c["with"].as_array().unwrap().len(), &c["with"][0]["title"]), (1, &json!("제안 m2")));
 
         update(&root, |d| apply(d, "m1", None, Step::Done, "owner", AT)).unwrap();
         let d = load(&root);
         assert!(
-            ["m1", "m2", "r1"].iter().all(|id| d.advice[*id].status == "done") && d.advice["o1"].status == "reported"
+            ["m1", "m2"].iter().all(|id| d.advice[*id].status == "done")
+                && ["o1", "r1"].iter().all(|id| d.advice[*id].status == "reported")
         );
         update(&root, |d| apply(d, "m1", None, Step::Reopen, "owner", AT)).unwrap();
-        assert_eq!(load(&root).advice.keys().collect::<Vec<_>>(), ["local", "o1"], "모두 결정할 것으로 돌아간다");
+        assert_eq!(load(&root).advice.keys().collect::<Vec<_>>(), ["local", "o1", "r1"], "모두 결정할 것으로 돌아간다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 앱 보고에서 체크를 뺀 제안은 폐기하고, '모두 나중에'만 30일 뒤로 미룬다
+    #[test]
+    fn unchecked_items_are_dropped_and_later_still_postpones() {
+        let root = tmp("drop");
+        update(&root, |d| {
+            for id in ["k1", "k2", "k3", "l1"] {
+                d.advice.insert(id.into(), entry(id, "discussing", AT));
+            }
+            d.advice.insert("busy".into(), entry("busy", "processing", AT));
+            Ok(())
+        })
+        .unwrap();
+        // 지울 수 없는 것이 하나라도 있으면 아무것도 바꾸지 않는다
+        let err = queue_all(&root, &["k1".into()], &[], &["k2".into(), "busy".into()], true).unwrap_err();
+        assert_eq!(err.code, "DESK_BUSY");
+        assert_eq!(load(&root).advice["k1"].status, "discussing");
+        assert_eq!(load(&root).advice["k2"].status, "discussing");
+
+        let (queued, dropped) =
+            queue_all(&root, &["k1".into()], &["l1".into()], &["k2".into(), "k3".into()], true).unwrap();
+        assert_eq!(queued.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["k1"]);
+        assert_eq!(dropped.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["k2", "k3"]);
+        let d = load(&root);
+        assert_eq!(d.advice["k1"].status, "queued");
+        for id in ["k2", "k3"] {
+            assert_eq!(d.advice[id].status, "deleted");
+            assert_eq!(d.advice[id].reason.as_deref(), Some("unneeded"));
+        }
+        assert_eq!(d.advice["l1"].status, "later", "later 는 전처럼 미룬다");
+        // 체크를 모두 빼고 지우기만 해도 받는다
+        update(&root, |d| apply(d, "k1", None, Step::Cancel, "owner", AT)).unwrap();
+        let (q, x) = queue_all(&root, &[], &[], &["k1".into()], true).unwrap();
+        assert!(q.is_empty() && x.len() == 1);
+        assert_eq!(load(&root).advice["k1"].status, "deleted");
         let _ = std::fs::remove_dir_all(&root);
     }
 

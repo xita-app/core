@@ -1083,8 +1083,8 @@ const deskReports = (list) => list.map((c) => deskCard(c, 'reports')).join('')
  *
  * (변경, 2026-12-23) 앱마다 최종 보고 카드 하나
  * 변경 전 정책: 앱 머리 아래에 제안 카드가 낱장으로 이어졌고, 조사원마다의 제안을 직접 견줘야 했다.
- * 변경 후 정책: 정리 담당이 취합한 결론·설명과 효과순 항목을 카드 하나로 보인다. 항목의 체크를 빼면 이번에는 하지 않고 30일 뒤 다시
- *   올라온다. 정리 담당이 뺀 것과 이유, 제안 원문은 접어 둔다. 최종 보고가 아직 없으면 항목만 묶어 보인다.
+ * 변경 후 정책: 정리 담당이 취합한 결론·설명과 효과순 항목을 카드 하나로 보인다. 항목의 체크를 빼고 승인하면 그 항목은
+ *   폐기한다(2026-12-24, 전에는 30일 뒤 다시 올라왔다). 정리 담당이 뺀 것과 이유, 제안 원문은 접어 둔다. 최종 보고가 아직 없으면 항목만 묶어 보인다.
  * 변경 이유: 취합한 최종 보고 하나를 보고 정하게 (사용자 요청 2026-12-23). xita 데스크탑과 같은 구성·문구.
  * 영향 범위: 보고함 결정할 것·다음 보고, 현황 요약, 제품 개요 '이 제품 제안'. */
 function deskDecideList(list) {
@@ -1135,7 +1135,12 @@ function deskAppCard(p, cards) {
     <div class="desk-tools">${b('ship', `${int(n)}건 승인`, 'btn primary sm', !n)}${b('work', '작업만 하고 배포 안 함', 'btn sm', !n)}${b('later', '모두 나중에', 'btn ghost sm')}</div></div>`
 }
 
-/** mode: ship = 배포까지, work = 작업만, later = 모두 30일 뒤로. 체크를 뺀 항목은 30일 뒤 다시 올라온다 */
+/* mode: ship = 배포까지, work = 작업만, later = 모두 30일 뒤로.
+ * (변경, 2026-12-24) 체크를 뺀 항목은 폐기
+ * 변경 전 정책: 체크를 뺀 항목은 later 로 보내 30일 뒤 다시 올라왔다.
+ * 변경 후 정책: 체크를 뺀 항목은 drop 으로 보내 폐기한다. '모두 나중에'만 later 로 미룬다.
+ * 변경 이유: 고른 것만 처리하고 고르지 않은 것은 버린다 (사용자 요청 2026-12-24). 앱 DeskAppCard 와 같다.
+ * 영향 범위: 보고함 앱 보고 카드의 승인·작업만 단추. */
 async function deskApproveAll(p, mode) {
   const key = `p:${p}`
   if (state.deskBusy.has(key)) return
@@ -1144,14 +1149,16 @@ async function deskApproveAll(p, mode) {
   const on = mode === 'later' ? [] : rows.filter((r) => !deskOff.has(r.id))
   const off = rows.filter((r) => !on.includes(r))
   const ids = flat(on)
-  const later = flat(off)
-  if (mode === 'ship' && !confirm(`${productName(p)}: 제안 ${on.length}건을 한 번에 처리합니다. 검증을 통과하면 커밋·푸시하고 스토어 문구 반영과 앱 프로덕션 배포(심사 제출)를 한 번만 하고, 보고도 하나로 옵니다. 아직 푸시하지 않은 이전 커밋도 함께 올라갑니다. 가격 변경과 돈 쓰는 광고는 하지 않고 초안만 만들어 묻습니다.${off.length ? ` 체크를 뺀 ${off.length}건은 30일 뒤 다시 올라옵니다.` : ''}`)) return
-  if (mode === 'work' && !confirm(processNote({ product: p }, false))) return
+  const later = mode === 'later' ? flat(off) : []
+  const drop = mode === 'later' ? [] : flat(off)
+  const skipped = off.length ? ` 체크를 뺀 ${off.length}건은 폐기합니다.` : ''
+  if (mode === 'ship' && !confirm(`${productName(p)}: 제안 ${on.length}건을 한 번에 처리합니다. 검증을 통과하면 커밋·푸시하고 스토어 문구 반영과 앱 프로덕션 배포(심사 제출)를 한 번만 하고, 보고도 하나로 옵니다. 아직 푸시하지 않은 이전 커밋도 함께 올라갑니다. 가격 변경과 돈 쓰는 광고는 하지 않고 초안만 만들어 묻습니다.${skipped}`)) return
+  if (mode === 'work' && !confirm(processNote({ product: p }, false) + skipped)) return
   state.deskBusy.add(key)
   state.deskErr.delete(key)
   paintDesk()
   try {
-    await post('/v1/desk/approve', { ids, later, ship: mode === 'ship' })
+    await post('/v1/desk/approve', { ids, later, drop, ship: mode === 'ship' })
     rows.forEach((r) => deskOff.delete(r.id))
     await loadDesk().catch(() => {})
     if (on.length) toast(`제안 ${on.length}건을 한 번에 맡겼습니다`, 'ok', { href: '#/desk/working', label: '처리 중 보기' })

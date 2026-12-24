@@ -4970,12 +4970,20 @@ class Workspace {
    * 변경 후 정책: 다시 그리는 동안(bulk) 줄마다의 스크롤·미니맵·진행 줄 갱신을 멈추고 끝에 한 번만 한다.
    *   `.long` 을 그리기 전에 미리 켜고, 시작 전에 한 프레임 양보해 "대화 불러오는 중" 표시가 먼저 그려지게 한다.
    * 변경 이유: 앱·웹 채팅 내역 로딩이 느리고 멈춘 것처럼 보임 (소유자 2026-11-30).
-   * 영향 범위: 그려지는 결과·순서는 같다. 따라가기가 켜져 있을 때만 끝에 맨 아래로 간다(줄마다 가지 않는다). */
+   * 영향 범위: 그려지는 결과·순서는 같다. 따라가기가 켜져 있을 때만 끝에 맨 아래로 간다(줄마다 가지 않는다).
+   *
+   * (변경, 2026-12-23) 다시 그릴 때 턴 시각 줄(`.turn-meta`)도 지운다
+   * 변경 전 정책: `.msg`·변경 파일·하위 세션 묶음만 지웠다. 답만 있는 턴의 시각 줄은 `.msg` 가 아닌 별도 노드라 지워지지 않아,
+   *   다른 대화를 열거나 새 대화를 열어도 앞 대화의 "YYYY-MM-DD HH:mm – … · N초 작업함" 줄이 그대로 남았고
+   *   다시 그릴 때마다 한 벌씩 더 쌓였다.
+   * 변경 후 정책: `.turn-meta` 도 함께 지운다. 새 대화는 늘 빈 화면에서 시작한다.
+   * 변경 이유: 새 대화에 지난 대화의 턴 시각 줄만 남아 있었다 (소유자 지적 2026-12-23).
+   * 영향 범위: 웹 채팅의 기록 다시 그리기(대화 전환·새 대화·다시 열기). 그려지는 결과·순서는 그대로다. */
   async rebuild(lines) {
     this.box = null
     this.segStartAt = null
     this.items = []
-    this.log.querySelectorAll('.msg, .ws-turn-files, .ws-subs').forEach((n) => n.remove())
+    this.log.querySelectorAll('.msg, .ws-turn-files, .ws-subs, .turn-meta').forEach((n) => n.remove())
     // 오래된 줄은 화면에 없을 때 레이아웃을 미룬다 — 그리는 동안에도 적용되게 먼저 켠다 (drawMap 이 같은 값을 다시 맞춘다)
     this.log.classList.toggle('long', lines.length > 80)
     const loading = this.el.querySelector('.ws-loading')

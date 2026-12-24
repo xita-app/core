@@ -7812,20 +7812,33 @@ async function docsPage() {
     ${rows || assetCard || '<div class="card empty">아직 문서가 없습니다.</div>'}${assetCard}`
 }
 
+/* 에셋 카드 (변경, 2026-12-23)
+ * 변경 전 정책: 이름·종류·크기만 보이고 지우는 길은 우클릭 메뉴뿐이었다 — 우클릭이 된다는 걸 모르면 지울 수 없었다.
+ * 변경 후 정책: 카드 오른쪽 위에 삭제 단추(×)를 둔다. 누르면 확인을 받고 지운다(파일도 함께). 우클릭 메뉴도 그대로다.
+ * 변경 이유: 올린 에셋을 눈에 보이는 단추로 지우게 (소유자 요청 2026-12-23).
+ * 영향 범위: 문서 화면 에셋 카드. 지우는 동작(확인·API)은 그대로다. */
 function libraryAssetCard(a) {
   const src = `/v1/portfolio/assets/${enc(a.id)}/file`
   return `<div class="asset" data-ctx="asset" data-id="${esc(a.id)}" title="${esc(a.name)}">${a.image
     ? `<img class="asset-thumb" data-asset-src="${esc(src)}" alt="">`
     : `<div class="asset-thumb asset-file">${icon('file', 'icon')}</div>`}
-    <div class="asset-name ellipsis">${esc(a.name)}</div>
+    <div class="asset-line"><div class="asset-name ellipsis">${esc(a.name)}</div>
+      <button type="button" class="btn ghost sm asset-del" data-act="asset-delete" data-id="${esc(a.id)}" title="에셋 삭제" aria-label="${esc(a.name)} 에셋 삭제">${icon('x', 'icon')}</button></div>
     <div class="small faint">${esc(a.mime || '')}${a.size ? ` · ${fileSize(a.size)}` : ''}</div></div>`
 }
 
+/* 문서 한 편 (변경, 2026-12-23)
+ * 변경 전 정책: 문서는 읽기만 했다 — 가이드도 이름·본문을 고칠 수 없어 바꾸려면 지우고 다시 올려야 했다.
+ * 변경 후 정책: 가이드 문서면 머리줄에 '가이드 수정' 단추를 둔다 — 올리기와 같은 창에 지금 이름·본문을 채워 열고,
+ *   저장하면 같은 문서를 고친다(기획이 골라 둔 id 가 그대로다).
+ * 변경 이유: 등록해 둔 가이드의 내용·오타를 고칠 수 있게 (소유자 요청 2026-12-23).
+ * 영향 범위: 문서 화면의 가이드 한 편. 다른 종류의 문서는 그대로 읽기만 한다. */
 async function docPage(id) {
   const { doc } = await get(`/v1/portfolio/docs/${enc(id)}`)
+  const edit = doc.kind === 'guide' ? `<button class="btn sm" data-act="guide-edit" data-id="${esc(doc.id)}">가이드 수정</button>` : ''
   return `<div class="page-head" data-ctx="doc" data-id="${esc(doc.id)}"><div class="titles"><h1>${esc(doc.name)}</h1>
       <div class="subtitle"${stamp(doc.updated_at) ? ` title="마지막 수정 ${esc(stamp(doc.updated_at))}"` : ''}>${esc(DOC_KIND[doc.kind] || doc.kind)}${doc.product ? ` · <a href="#/p/${enc(doc.product)}">${esc(productName(doc.product))}</a>` : ''}${doc.updated_at ? ` · ${esc(modifiedLabel(doc.updated_at) || '')}` : ''}</div></div>
-    <a class="btn sm" href="#/docs">목록</a></div>
+    <div class="row" style="gap:8px">${edit}<a class="btn sm" href="#/docs">목록</a></div></div>
     <div class="card"><div class="msg assistant" style="max-width:none">${renderMd(doc.body || '', { preview: false, diagrams: true })}</div></div>`
 }
 
@@ -7883,25 +7896,29 @@ function assetPicks(assets) {
     : '<div class="small faint">올린 에셋이 없습니다 — 문서 화면에서 올려 두면 여기서 고릅니다.</div>'
 }
 
-/* 가이드 올리기 창 — 이름과 본문을 직접 쓰거나 글 파일(.md·.txt)을 고른다. 파일을 고르면 비어 있는 칸만 채운다 */
-function openGuideModal() {
+/* 가이드 올리기·수정 창 — 이름과 본문을 직접 쓰거나 글 파일(.md·.txt)을 고른다. 파일을 고르면 비어 있는 칸만 채운다.
+ * `g` 를 주면 수정이다(지금 이름·본문을 채우고 같은 문서를 고친다) — 모달·파일 불러오기는 올리기와 같다. */
+function openGuideModal(g) {
+  const editing = !!g
   openModal(`<form data-act="guide-save">
-    <div class="card-head"><h3>가이드 올리기</h3><button type="button" class="btn ghost sm" data-close>취소</button></div>
-    <div class="field"><label>이름</label><input name="name" placeholder="예: 게임 개발 가이드" required autocomplete="off"></div>
+    <div class="card-head"><h3>${editing ? '가이드 수정' : '가이드 올리기'}</h3><button type="button" class="btn ghost sm" data-close>취소</button></div>
+    ${editing ? `<input type="hidden" name="guide_id" value="${esc(g.id)}">` : ''}
+    <div class="field"><label>이름</label><input name="name" placeholder="예: 게임 개발 가이드" required autocomplete="off" value="${editing ? esc(g.name) : ''}"></div>
     <div class="field" style="margin-top:10px"><label>본문 (마크다운) <span class="faint">— 기획 AI 가 매 단계 따르는 지침</span></label>
-      <textarea name="body" rows="12" required style="font-family:var(--mono, ui-monospace, monospace)"></textarea></div>
+      <textarea name="body" rows="12" required style="font-family:var(--mono, ui-monospace, monospace)">${editing ? esc(g.body || '') : ''}</textarea></div>
     <div class="row" style="gap:8px;margin-top:10px"><button type="button" class="btn ghost sm" data-act="guide-pick">글 파일에서 불러오기</button><input type="file" hidden data-guide-file accept=".md,.markdown,.txt,text/plain,text/markdown">
       <span class="small faint">불러온 파일이 이름·본문 칸을 채웁니다 (이미 쓴 칸은 두고)</span></div>
-    <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn primary">올리기</button></div></form>`)
+    <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn primary">${editing ? '저장' : '올리기'}</button></div></form>`)
 }
 
 async function saveGuide(f) {
+  const id = f.elements.guide_id?.value || ''
   const name = f.elements.name.value.trim()
   const body = f.elements.body.value.trim()
   if (!name || !body) return
-  const r = await post('/v1/portfolio/guides', { name, body })
+  const r = id ? await post(`/v1/portfolio/guides/${enc(id)}`, { name, body }) : await post('/v1/portfolio/guides', { name, body })
   closeModal()
-  toast(`'${r.guide?.name || name}' 가이드를 올렸습니다`, 'ok')
+  toast(id ? `'${r.guide?.name || name}' 가이드를 고쳤습니다` : `'${r.guide?.name || name}' 가이드를 올렸습니다`, 'ok')
   if (!location.hash.startsWith('#/docs')) location.hash = '#/docs'
   else await render()
 }
@@ -8220,8 +8237,13 @@ const actions = {
   },
   'plan-attach'(el) { el.parentElement.querySelector('input[data-plan-file]')?.click() },
   'guide-new'() { openGuideModal() },
+  async 'guide-edit'(el) {
+    const { doc } = await get(`/v1/portfolio/docs/${enc(el.dataset.id)}`)
+    openGuideModal({ id: doc.id, name: doc.name, body: doc.body || '' })
+  },
   'guide-pick'(el) { el.parentElement.querySelector('input[data-guide-file]')?.click() },
   'asset-upload'(el) { el.closest('.page-head')?.querySelector('input[data-asset-file]')?.click() },
+  'asset-delete'(el) { return deleteAsset(el.dataset.id) },
   async 'sync-all'() {
     if (!confirm('모든 앱 저장소를 git pull --ff-only 로 당기고 스토어 정보를 다시 모읍니다. 커밋 수로 정해지는 빌드 번호가 그만큼 오릅니다.')) return
     await post('/v1/portfolio/sync')

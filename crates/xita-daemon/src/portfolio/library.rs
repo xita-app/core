@@ -36,6 +36,7 @@ const BODY_MAX: usize = MAX_ASSET_BYTES * 2;
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/v1/portfolio/guides", get(guides_req).post(guide_create_req))
+        .route("/v1/portfolio/guides/{id}", post(guide_update_req))
         .route("/v1/portfolio/assets", get(assets_req).post(asset_create_req).layer(DefaultBodyLimit::max(BODY_MAX)))
         .route("/v1/portfolio/assets/{id}/file", get(asset_file_req))
         .route("/v1/portfolio/assets/{id}/delete", post(asset_delete_req))
@@ -175,30 +176,74 @@ struct GuideReq {
  * 영향 범위: workspace artifacts 문서 하나. 기존 문서는 건드리지 않는다. */
 async fn guide_create_req(State(st): State<Shared>, body: Option<Json<GuideReq>>) -> Json<Value> {
     let Some(Json(req)) = body else { return fail("LIBRARY", "이름과 본문이 필요합니다") };
-    let name = req.name.trim();
-    if name.is_empty() {
-        return fail("LIBRARY", "가이드 이름을 적어 주세요");
-    }
-    if name.chars().count() > 200 {
-        return fail("LIBRARY", "가이드 이름이 너무 깁니다 (200자까지)");
-    }
-    if req.body.trim().is_empty() {
-        return fail("LIBRARY", "가이드 본문이 비었습니다");
-    }
-    if req.body.chars().count() > MAX_GUIDE_CHARS {
-        return fail("LIBRARY", format!("가이드가 너무 깁니다 ({MAX_GUIDE_CHARS}자까지)"));
-    }
+    let (name, body) = match check_guide(&req.name, &req.body) {
+        Ok(v) => v,
+        Err(e) => return fail("LIBRARY", e),
+    };
     let id = format!("guide-{}-{}", now_ymd(), uniq_suffix());
     let mut d = Doc::default();
-    d.set("name", name);
+    d.set("name", name.as_str());
     d.set("kind", GUIDE_KIND);
     d.set("status", "ACTIVE");
-    d.body = req.body.trim().to_string();
+    d.body = body;
     let saved =
         st.ws.journal("artifact", &id, &format!("가이드 올림: {name}")).and_then(|_| st.ws.upsert("artifact", &id, d));
     match saved {
         Ok(d) => Json(json!({"ok": true, "guide": guide_row(&d)})),
         Err(e) => fail("LIBRARY", e.to_string()),
+    }
+}
+
+/// 가이드 이름·본문 검사 — 앞뒤 공백을 떼고 돌려준다 (올리기·수정이 같은 규칙)
+fn check_guide(name: &str, body: &str) -> Result<(String, String), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("가이드 이름을 적어 주세요".into());
+    }
+    if name.chars().count() > 200 {
+        return Err("가이드 이름이 너무 깁니다 (200자까지)".into());
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return Err("가이드 본문이 비었습니다".into());
+    }
+    if body.chars().count() > MAX_GUIDE_CHARS {
+        return Err(format!("가이드가 너무 깁니다 ({MAX_GUIDE_CHARS}자까지)"));
+    }
+    Ok((name.to_string(), body.to_string()))
+}
+
+/* 가이드 수정 (새, 2026-12-23)
+ * 변경 전 정책: 가이드는 올리기만 했고 이름·본문을 고칠 수 없었다 — 바꾸려면 지우고 다시 올려야 했고, 다시 올리면 문서 id 가
+ *   새로 생겨 그 가이드를 골라 둔 기획은 그것을 잃었다.
+ * 변경 후 정책: 같은 id 의 가이드 문서에서 이름·본문만 바꾼다(검사 규칙은 올리기와 같다). 가이드가 아니거나 없으면 거절한다.
+ *   updated_at·revision 은 upsert 가 갱신하고 created_at·id 는 그대로다.
+ * 변경 이유: 등록해 둔 가이드의 내용·오타를 고칠 수 있게 (소유자 요청 2026-12-23).
+ * 영향 범위: workspace artifact 문서 하나. 그 가이드를 고른 기획은 같은 id 를 계속 본다(수정 시각부터 새 본문). */
+fn update_guide(ws: &Workspace, id: &str, name: &str, body: &str) -> Result<Doc, String> {
+    let (name, body) = check_guide(name, body)?;
+    let Some(mut d) = guide_doc(ws, id) else {
+        return Err("가이드를 찾을 수 없습니다".into());
+    };
+    d.set("name", name.as_str());
+    d.body = body;
+    ws.journal("artifact", id, &format!("가이드 수정: {name}"))
+        .and_then(|_| ws.upsert("artifact", id, d))
+        .map_err(|e| e.to_string())
+}
+
+async fn guide_update_req(
+    State(st): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<GuideReq>>,
+) -> Json<Value> {
+    let Some(Json(req)) = body else { return fail("LIBRARY", "이름과 본문이 필요합니다") };
+    if !valid_id(&id) {
+        return fail("LIBRARY", "가이드를 찾을 수 없습니다");
+    }
+    match update_guide(&st.ws, &id, &req.name, &req.body) {
+        Ok(d) => Json(json!({"ok": true, "guide": guide_row(&d)})),
+        Err(e) => fail("LIBRARY", e),
     }
 }
 
@@ -327,5 +372,38 @@ mod tests {
         assert_eq!(mime_of("a.bin", &bytes), ("image/png".into(), true));
         assert_eq!(mime_of("loop.mp3", b"id3".as_slice()), ("audio/mpeg".into(), false));
         assert_eq!(mime_of("x.unknown", b"abc".as_slice()), ("application/octet-stream".into(), false));
+    }
+
+    #[test]
+    fn updating_a_guide_keeps_its_id_and_rejects_bad_input() {
+        let root = std::env::temp_dir().join(format!("xita-guide-{}", uniq_suffix()));
+        let ws = Workspace::open(&root);
+        let mut d = Doc::default();
+        d.set("name", "옛 이름");
+        d.set("kind", GUIDE_KIND);
+        d.set("status", "ACTIVE");
+        d.body = "옛 본문".into();
+        ws.upsert("artifact", "guide-1", d).unwrap();
+
+        let up = update_guide(&ws, "guide-1", " 새 이름 ", " 새 본문 ").unwrap();
+        assert_eq!(up.get_str("name"), Some("새 이름"));
+        assert_eq!(up.body, "새 본문");
+        assert_eq!(up.id(), "guide-1", "id 는 그대로");
+        let back = guide_doc(&ws, "guide-1").unwrap();
+        assert_eq!(back.body.trim(), "새 본문", "다시 읽어도 새 본문");
+
+        assert!(update_guide(&ws, "guide-1", " ", "본문").is_err(), "빈 이름 거절");
+        assert!(update_guide(&ws, "guide-1", "이름", "  ").is_err(), "빈 본문 거절");
+        assert!(update_guide(&ws, "guide-1", &"가".repeat(201), "본문").is_err(), "긴 이름 거절");
+        assert!(update_guide(&ws, "guide-없음", "이름", "본문").is_err(), "없는 가이드 거절");
+
+        let mut other = Doc::default();
+        other.set("name", "운영 문서");
+        other.set("kind", "runbook");
+        other.body = "본문".into();
+        ws.upsert("artifact", "runbook", other).unwrap();
+        assert!(update_guide(&ws, "runbook", "이름", "본문").is_err(), "가이드가 아닌 문서는 고치지 않는다");
+        assert_eq!(ws.read("artifact", "runbook").unwrap().unwrap().body.trim(), "본문", "그 문서는 그대로");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

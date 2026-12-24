@@ -381,6 +381,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .asset-file { display: grid; place-items: center; color: var(--text-3); }
 .asset-file svg { width: 22px; height: 22px; }
 .asset-name { font-size: 13px; font-weight: 520; }
+/* 에셋 삭제 단추 (새, 2026-12-23) — 이름 줄 오른쪽의 작은 ×. 지우는 동작은 우클릭 메뉴와 같다 */
+.asset-line { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.asset-line .asset-name { flex: 1; min-width: 0; }
+.asset .asset-del { flex: none; height: 22px; padding: 0 5px; color: var(--text-3); }
+.asset .asset-del:hover { color: var(--red); background: var(--surface-2); }
+.asset .asset-del svg { width: 14px; height: 14px; }
 .picks { display: flex; flex-wrap: wrap; gap: 8px; }
 .pick { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); font-size: 13px; cursor: pointer; }
 .pick:hover { border-color: var(--border-strong); }

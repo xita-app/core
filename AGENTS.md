@@ -38,9 +38,9 @@
 
 | 위치 | 내용 |
 | --- | --- |
-| `core` (여기) | Rust: xita cli(`xita`), `xitad` 데몬, 하네스, workspace 코어 둘(`xita-domain`: 에이전트 도구용, `xita-ws`: xita 데스크탑용 — 옛 xita-core 를 옮긴 것). `scripts/release.sh`(macOS·리눅스 릴리스)·`scripts/build-linux.sh`·`scripts/install.sh`(공통 설치), brew cask. `docs/`: 계약(`docs/PORTFOLIO.md`)·도메인맵(`docs/domain/xita-agent-os/index.md`)·설계(`docs/plans/`) |
+| `core` (여기) | Rust: xita cli(`xita`), `xitad` 데몬, 하네스, workspace 코어 둘(`xita-domain`: 에이전트 도구용, `xita-ws`: xita 데스크탑용 — 옛 xita-core 를 옮긴 것). `scripts/release.sh`(macOS·리눅스 릴리스)·`scripts/build-linux.sh`·`scripts/install.sh`(공통 설치), brew cask. `docs/`: 계약(`docs/PORTFOLIO.md`)·설계(`docs/plans/`). 도메인맵(`docs/domain/`)은 로컬에만 두고 git 에 넣지 않는다 |
 | `../desktop` | SwiftUI 앱. `XitaManage`(관리 화면, 본체) · `XitaCoreBridge`(xitad `/v1/ws/…` 클라이언트) · `Xita`(진입점·데몬 연결·에이전트 대화 창) |
-| 옛 `xita` 저장소 | TS 서버·옛 macOS 앱·xita 웹. 참고용. 도구·문서는 옮겼다 (도메인맵도 이제 여기 `docs/` 를 고친다) |
+| 옛 `xita` 저장소 | TS 서버·옛 macOS 앱·xita 웹. 참고용. 도구·문서는 옮겼다 (도메인맵도 이제 여기 `docs/domain/` 을 고친다. 커밋하지 않는다) |
 
 # 고치고 확인하는 순서
 

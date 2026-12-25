@@ -71,6 +71,8 @@ const MAX_PX: f32 = 2048.0;
 const MAX_SRC: usize = 1 << 20;
 /// 로컬 이미지 파일 크기 상한 (10 MiB)
 const MAX_IMG_FILE: u64 = 10 * 1024 * 1024;
+/// 줄이려고 풀어 볼 PNG 의 최대 화소 수 (풀면 256 MiB). 넘으면 원본을 그대로 보낸다
+const MAX_SHRINK_PIXELS: u64 = 64 * 1024 * 1024;
 /// base64 청크 크기 (kitty 규격: 4096 이하, 마지막 말고는 4의 배수)
 const CHUNK: usize = 4096;
 /// 셀 픽셀 크기를 모를 때 가정하는 값
@@ -282,17 +284,57 @@ fn png_picture(png: &[u8], cols: usize, cell: (u32, u32)) -> Option<Image> {
     }
     let used_cols = ((sw * scale / cw).ceil() as usize).clamp(1, cols);
     let rows = ((sh * scale / ch).ceil() as usize).clamp(1, MAX_ROWS);
+    // 셀 픽셀을 모르면(기본값) 실제 화면이 더 촘촘할 수 있어 두 배 여유를 둔다
+    let density = if cell == DEFAULT_CELL { 2.0 } else { 1.0 };
+    let small = shrink_png(png, (sw as u32, sh as u32), sw * scale * density);
     let mut s = state();
     let mut id = (key as u32) & 0x00FF_FFFF;
     while id == 0 || s.used.contains(&id) {
         id = (id + 1) & 0x00FF_FFFF;
     }
     s.used.insert(id);
-    let apc = transmit(id, used_cols, rows, png);
+    let apc = transmit(id, used_cols, rows, small.as_deref().unwrap_or(png));
     s.pending.extend(apc);
     let img = Image { id, cols: used_cols, rows };
     s.cache.insert(key, Some(img));
     Some(img)
+}
+
+/* 큰 PNG 를 표시 크기에 맞춰 줄이기
+ * 변경 전 정책: 로컬 PNG 를 원본 화소 그대로 보냈다. 파일은 작아도 터미널은 풀어 놓은 크기로 들고 있어
+ *   (2240×3882 = 33 MB) 몇 장이면 터미널의 그림 저장 한도를 넘고, 밀려난 그림은 다시 보내지 않아 빈칸이 됐다.
+ * 변경 후 정책: 원본 폭이 보이는 폭(`shown` 픽셀)의 2배 이상이면 정수 배로 평균해 줄여 보낸다. 보이는 폭보다
+ *   작아지지는 않는다. 해독하지 못하거나 화소가 [`MAX_SHRINK_PIXELS`] 를 넘으면 None — 원본을 그대로 보낸다.
+ * 변경 이유: 보이지 않는 화소가 전송·터미널 메모리·그리기 시간을 쓰지 않게.
+ * 영향 범위: 대화에 나온 로컬 PNG. 칸·행 수(자리)와 svg·Mermaid 그림은 그대로. */
+fn shrink_png(png: &[u8], (width, height): (u32, u32), shown: f32) -> Option<Vec<u8>> {
+    let factor = (width as f32 / shown.max(1.0)) as u32;
+    if factor < 2 || u64::from(width) * u64::from(height) > MAX_SHRINK_PIXELS {
+        return None;
+    }
+    // 해독기가 어떤 입력에 패닉해도 TUI 는 원본을 보낼 뿐이다
+    std::panic::catch_unwind(|| {
+        let big = tiny_skia::Pixmap::decode_png(png).ok()?;
+        let mut small = tiny_skia::Pixmap::new(big.width().div_ceil(factor), big.height().div_ceil(factor))?;
+        let (bw, bh) = (big.width() as usize, big.height() as usize);
+        let (sw, f) = (small.width() as usize, factor as usize);
+        // 두 Pixmap 모두 투명도가 곱해진 값이라 그냥 평균하면 된다
+        for (i, out) in small.data_mut().chunks_exact_mut(4).enumerate() {
+            let (x0, y0) = (i % sw * f, i / sw * f);
+            let (x1, y1) = ((x0 + f).min(bw), (y0 + f).min(bh));
+            let mut sum = [0u32; 4];
+            for y in y0..y1 {
+                for px in big.data()[(y * bw + x0) * 4..(y * bw + x1) * 4].chunks_exact(4) {
+                    sum.iter_mut().zip(px).for_each(|(s, v)| *s += u32::from(*v));
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)) as u32;
+            out.iter_mut().zip(sum).for_each(|(o, s)| *o = ((s + n / 2) / n) as u8);
+        }
+        small.encode_png().ok()
+    })
+    .ok()
+    .flatten()
 }
 
 /// 캐시를 보고, 없으면 PNG 로 그려 전송 APC 를 쌓아 둔다 ([`flush`] 가 그리기 전에 보낸다)
@@ -620,6 +662,30 @@ mod tests {
         assert_eq!(image_file_at("https://example.com/a.png", 40, (8, 16)), None);
         assert_eq!(image_file_at(dir.join("missing.png").to_str().unwrap(), 40, (8, 16)), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_png_shrinks_to_the_shown_size() {
+        // 왼쪽 절반 빨강, 오른쪽 절반 투명한 1001×400
+        let mut pix = tiny_skia::Pixmap::new(1001, 400).unwrap();
+        for (i, px) in pix.data_mut().chunks_exact_mut(4).enumerate() {
+            if i % 1001 < 500 {
+                px.copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        let png = pix.encode_png().unwrap();
+        // 보이는 폭 250 → 4로 나눈다 (나머지 화소도 버리지 않는다)
+        let small = tiny_skia::Pixmap::decode_png(&shrink_png(&png, (1001, 400), 250.0).unwrap()).unwrap();
+        assert_eq!((small.width(), small.height()), (251, 100));
+        let px = |x: u32| {
+            let c = small.pixel(x, 50).unwrap();
+            (c.red(), c.green(), c.blue(), c.alpha())
+        };
+        assert_eq!(px(0), (255, 0, 0, 255));
+        assert_eq!(px(250), (0, 0, 0, 0));
+        // 2배가 안 되면, 또는 해독할 수 없으면 원본을 쓴다
+        assert!(shrink_png(&png, (1001, 400), 501.0).is_none());
+        assert!(shrink_png(&png[..40], (1001, 400), 100.0).is_none());
     }
 
     #[test]

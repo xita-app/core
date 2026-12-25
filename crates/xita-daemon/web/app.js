@@ -142,6 +142,7 @@ const EVENT_LABEL = {
 // ---- 도우미 -----------------------------------------------------------------
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const unesc = (v) => v.replace(/&(amp|lt|gt|quot|#39);/g, (_, n) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" }[n]))
 const $ = (sel, root = document) => root.querySelector(sel)
 
 function usd(n) {
@@ -251,6 +252,7 @@ const ICONS = {
   file: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  refresh: '<path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4.5V11h-6.5"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
   desk: '<path d="M4 13.5 6.5 5h11l2.5 8.5V19a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M4 13.5h4.5l1.5 2.5h4l1.5-2.5H20M9 9h6"/>',
   chat: '<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-2.9-.4-4.1-1L3 20l1-5.4A8.5 8.5 0 1 1 21 11.5z"/>',
@@ -3744,27 +3746,44 @@ async function openStream(method, path, body) {
   return res
 }
 
-/** SSE 본문을 이벤트(이름, 데이터)로 나눠 넘긴다 */
-async function readSse(res, onEvent) {
+/** 채팅 스트림이 이만큼 조용하면 죽은 연결로 본다 (데몬은 15초마다 살아 있다는 신호를 보낸다) */
+const SSE_IDLE = 45000
+
+/** SSE 본문을 이벤트(이름, 데이터)로 나눠 넘긴다. `idle` 동안 아무것도 오지 않거나 `signal` 이 끊으면 던진다 */
+async function readSse(res, onEvent, { idle = 0, signal } = {}) {
   const reader = res.body.getReader()
   const dec = new TextDecoder()
   let buf = ''
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buf += dec.decode(value, { stream: true })
-    let i
-    while ((i = buf.indexOf('\n\n')) >= 0) {
-      const block = buf.slice(0, i)
-      buf = buf.slice(i + 2)
-      let name = 'message'
-      const data = []
-      for (const line of block.split('\n')) {
-        if (line.startsWith('event:')) name = line.slice(6).trim()
-        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
+  let timer = null
+  let broken = null
+  const cut = (why) => { broken ??= new ApiError(why); reader.cancel().catch(() => {}) }
+  const onAbort = () => cut('연결을 새로 맺습니다')
+  if (signal?.aborted) onAbort()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    for (;;) {
+      if (idle) timer = setTimeout(() => cut('데몬에서 신호가 오지 않습니다'), idle)
+      const { value, done } = await reader.read()
+      clearTimeout(timer)
+      if (broken) throw broken
+      if (done) break
+      buf += dec.decode(value, { stream: true })
+      let i
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const block = buf.slice(0, i)
+        buf = buf.slice(i + 2)
+        let name = 'message'
+        const data = []
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) name = line.slice(6).trim()
+          else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
+        }
+        if (data.length) onEvent(name, data.join('\n'))
       }
-      if (data.length) onEvent(name, data.join('\n'))
     }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -3781,10 +3800,35 @@ function clip(s, n) {
  *   xita 데스크탑 채팅과 같은 범위다.
  * 변경 이유: 답을 글로만 보이지 말고 형식을 갖춰 보이게 (소유자 2026-11-04).
  * 영향 범위: xita 웹 채팅의 답 표시. 대화 내용은 그대로. */
+/* svg 원문을 담은 그림 주소 (새, 2026-12-25)
+ * 변경 전 정책: 그림 주소는 빈칸이 없을 때만 그림으로 봤다. `![이름](data:image/svg+xml;utf8,<svg …>)` 처럼 svg 를 그대로
+ *   적은 주소, 코드 블록 없이 적은 <svg>…</svg>, 목록 안에 들여 쓴 코드 블록은 원문이 글로 보였다.
+ * 변경 후 정책: svg 를 그대로 적은 주소는 부호로 바꿔 <img> 로 그린다 (여러 줄이어도). 줄 처음의 <svg>…</svg> 는
+ *   ```svg 블록과 같게, 목록 안에 들여 쓴 코드 블록은 목록 다음의 코드 블록으로 그린다. 닫히지 않은 svg 는 글 그대로 둔다.
+ * 변경 이유: 답에 넣은 그림이 기호째 보였다 (소유자 2026-12-25).
+ * 영향 범위: 채팅 답과 문서의 표시만. <img> 안의 svg 는 스크립트가 돌지 않고 바깥 자원도 읽지 못한다. */
+const SVG_IMAGE = /!\[([^\]\n]*)\]\(\s*data:image\/svg\+xml[^,)<]*,\s*(&lt;svg[\s\S]*?&lt;\/svg&gt;)\s*\)/g
+const BARE_SVG = /^\s*<svg[\s>]/
+
+function svgUrl(svg) {
+  // 색(%23)만 미리 부호로 바꿔 적은 것도 있다. 부호가 아닌 %(width="100%")면 그대로 쓴다
+  let s = svg
+  try { s = decodeURIComponent(svg) } catch { /* 그대로 */ }
+  if (!/^<svg[^>]*\sxmlns=/.test(s)) s = s.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"')
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(s)}`
+}
+
+/** `i` 줄에서 열린 svg 가 닫히는 줄. 닫히지 않으면 -1 */
+function svgEnd(lines, i) {
+  for (let k = i; k < lines.length; k++) if (lines[k].includes('</svg>')) return k
+  return -1
+}
+
 function inlineMd(s) {
-  const codes = []
+  const codes = [], images = []
   let h = esc(s).replace(/`([^`\n]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`)
   h = h
+    .replace(SVG_IMAGE, (_, alt, svg) => `\u0001${images.push(`<img src="${svgUrl(unesc(svg))}" alt="${alt}" loading="lazy">`) - 1}\u0001`)
     .replace(/!\[([^\]\n]*)\]\(((?:https?:\/\/|data:image\/)[^)\s]+)\)/g, '<img src="$2" alt="$1" loading="lazy">')
     .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
     .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
@@ -3803,7 +3847,7 @@ function inlineMd(s) {
     return p
       ? `<code class="md-path" data-path="${p.path}"${p.line ? ` data-line="${p.line}"` : ''} role="link" tabindex="0" title="탐색기에서 열기">${codes[i]}</code>`
       : `<code>${codes[i]}</code>`
-  })
+  }).replace(/\u0001(\d+)\u0001/g, (_, i) => images[i])
 }
 
 const MD_PREVIEW = new Set(['html', 'svg'])
@@ -3950,7 +3994,7 @@ function mdBlocks(lines, from = 0, { preview = true, diagrams = false } = {}) {
   const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l)
   const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
   const listRe = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
-  const blockStart = (l, next) => /^\s*(```|~~~)/.test(l) || /^#{1,6}\s/.test(l) || /^\s*>/.test(l) || listRe.test(l)
+  const blockStart = (l, next) => /^\s*(```|~~~)/.test(l) || BARE_SVG.test(l) || /^#{1,6}\s/.test(l) || /^\s*>/.test(l) || listRe.test(l)
     || /^\s*([-*_])(\s*\1){2,}\s*$/.test(l) || (l.includes('|') && next != null && isTableSep(next))
   while (i < lines.length) {
     const l = lines[i]
@@ -3995,6 +4039,14 @@ function mdBlocks(lines, from = 0, { preview = true, diagrams = false } = {}) {
       }
       continue
     }
+    if (BARE_SVG.test(l)) {
+      const end = svgEnd(lines, i)
+      if (end >= 0) {
+        out.push(renderMd(['```svg', ...lines.slice(i, end + 1), '```'].join('\n'), { preview }))
+        i = end + 1
+        continue
+      }
+    }
     const hd = l.match(/^(#{1,6})\s+(.*)$/)
     if (hd) { out.push(`<h${hd[1].length + 2 > 6 ? 6 : hd[1].length + 2} class="md-h">${inlineMd(hd[2].replace(/\s#+\s*$/, ''))}</h${hd[1].length + 2 > 6 ? 6 : hd[1].length + 2}>`); i++; continue }
     if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out.push('<hr>'); i++; continue }
@@ -4017,7 +4069,7 @@ function mdBlocks(lines, from = 0, { preview = true, diagrams = false } = {}) {
       // 들여쓰기로 겹친 목록
       const stack = []
       let html = ''
-      while (i < lines.length && (listRe.test(lines[i]) || (/^\s{2,}\S/.test(lines[i]) && stack.length))) {
+      while (i < lines.length && (listRe.test(lines[i]) || (/^\s{2,}\S/.test(lines[i]) && !/^\s*(```|~~~)/.test(lines[i]) && stack.length))) {
         const m = lines[i].match(listRe)
         if (!m) { html = html.replace(/<\/li>$/, `<br>${inlineMd(lines[i].trim())}</li>`); i++; continue }
         const depth = m[1].replace(/\t/g, '  ').length, ordered = /\d/.test(m[2])
@@ -4045,7 +4097,12 @@ function mdBlocks(lines, from = 0, { preview = true, diagrams = false } = {}) {
       continue
     }
     const para = []
-    while (i < lines.length && lines[i].trim() && !(para.length && blockStart(lines[i], lines[i + 1]))) para.push(lines[i++])
+    while (i < lines.length && lines[i].trim() && !(para.length && blockStart(lines[i], lines[i + 1]))) {
+      // 여러 줄에 걸친 svg 주소는 한 줄로 모은다
+      const end = /\(\s*data:image\/svg\+xml[^,)<]*,\s*<svg[\s>]/.test(lines[i]) ? svgEnd(lines, i) : i
+      para.push(lines.slice(i, Math.max(i, end) + 1).join('\n'))
+      i = Math.max(i, end) + 1
+    }
     out.push(`<p>${para.map(inlineMd).join('<br>')}</p>`)
   }
   return out.list
@@ -4238,6 +4295,8 @@ class Workspace {
     // 데몬 연결 · 내 턴 스트림이 끊겨 지켜보기로 이어 받는 중
     this.conn = true
     this.adoptOwn = false
+    this.ownStream = null // 읽는 중인 내 턴 스트림 (AbortController)
+    this.refreshing = false
     this.turnErr = false
     // 자동완성: 명령 후보 · 열린 팝업 · 폴더 목록 캐시
     this.cmds = []
@@ -4260,6 +4319,7 @@ class Workspace {
             <button class="btn ghost sm ws-title" data-ws="sessions" title="이 폴더의 대화"></button>
             <button class="btn ghost sm" data-ws="new" title="새 대화">새 대화</button>
             <span class="spacer"></span>
+            <button type="button" class="icon-btn sm" data-ws="refresh" title="이 대화 새로고침 (작업은 멈추지 않습니다)" aria-label="이 대화 새로고침">${icon('refresh', '')}</button>
             <button type="button" class="icon-btn sm ws-more" data-ws="more" title="대화 메뉴 (전체 복사 · 이름 바꾸기 · 갈라치기)" aria-label="대화 메뉴">⋯</button>
           </div>
           <!-- 제안 막대 — 보고함 제안의 대화를 보고 있으면 그 제안을 바로 처리·할 일로·삭제 (renderDeskBar) -->
@@ -4695,6 +4755,7 @@ class Workspace {
       case 'git-reload': await this.gitLoad(); break
       case 'git-commit': await this.gitCommit(); break
       case 'jump': this.toBottom(); break
+      case 'refresh': await this.refresh(); break
       case 'web-reload': { const f = this.el.querySelector('.ws-web iframe'); if (f) f.src = f.src } break
       case 'web-tab': window.open(this.el.querySelector('.ws-web iframe')?.src || 'about:blank', '_blank', 'noopener'); break
     }
@@ -4803,6 +4864,7 @@ class Workspace {
     const loop = async () => {
       let wait = 1000
       let first = true
+      let again = false // 한 번 붙었다가 다시 붙는 것 — 그사이 지나간 턴이 있을 수 있어 대화를 다시 읽는다
       while (!ac.signal.aborted && this.sid === sid) {
         let ok = false
         try {
@@ -4812,11 +4874,12 @@ class Workspace {
           if (res.status === 404) { this.setConn(true); this.add('notice', '이 대화를 찾을 수 없습니다 · 목록에서 다른 대화를 열어 주세요'); return }
           if (res.ok) {
             ok = true
-            if (!this.conn) { this.setConn(true); guard(() => this.reload()) }
+            if (again || !this.conn) { this.setConn(true); guard(() => this.reload()) }
+            again = true
             guard(() => this.checkRelease())
             wait = 1000
             first = true
-            await readSse(res, (name, data) => { if (this.sid === sid) this.observe(name, data) })
+            await readSse(res, (name, data) => { if (this.sid === sid) this.observe(name, data) }, { idle: SSE_IDLE })
           }
         } catch {}
         if (ac.signal.aborted) return
@@ -4913,6 +4976,45 @@ class Workspace {
     }
     await this.refreshSessions().catch(() => {})
     this.refreshOwner()
+  }
+
+  /* 이 대화만 새로고침 (새, 2026-12-26)
+   * 변경 전 정책: 표시가 어긋나면 페이지 전체를 새로고침해야 했다.
+   * 변경 후 정책: 머리줄의 새로고침 단추가 이 대화의 기록을 다시 받아 그리고, 화면 연결(내 턴 스트림·지켜보기)을 새로 맺는다.
+   *   도는 턴이 있으면 데몬이 시작 시각과 함께 다시 알려 주므로 작업 중 표시·질문·승인 카드가 돌아온다. 턴은 멈추지 않고,
+   *   쓰던 글·붙인 파일·사이드바는 그대로 둔다. 기록을 받지 못하면 화면을 바꾸지 않는다.
+   * 변경 이유: 작업 중 표시가 안 보일 때 채팅 안에서 바로 최신으로 맞추게 (소유자 2026-12-26).
+   * 영향 범위: xita 웹 채팅 화면. 보낸 말이 아직 데몬에 닿는 중이면 아무것도 바꾸지 않는다. */
+  async refresh() {
+    if (!this.sid || this.refreshing) return
+    const sid = this.sid
+    const btn = this.el.querySelector('[data-ws="refresh"]')
+    this.refreshing = true
+    btn.disabled = true
+    btn.classList.add('spinning')
+    try {
+      const view = await get(`/v1/sessions/${enc(sid)}/view`)
+      if (this.sid !== sid || (this.busy && !this.watching && !this.ownStream)) return
+      this.watcher?.abort()
+      this.ownStream?.abort()
+      this.ownStream = null
+      this.adoptOwn = true // 도는 턴이 이 화면이 보낸 것이어도 지켜보기로 받는다
+      this.nextTurn = null
+      this.watching = false
+      this.approvals = []
+      this.questions = []
+      this.setBusy(false)
+      await this.apply(view, 'open')
+      if (this.sid !== sid) return
+      this.watch()
+      await this.refreshSessions()
+      this.refreshOwner()
+    } finally {
+      this.refreshing = false
+      btn.disabled = false
+      btn.classList.remove('spinning')
+    }
+    await this.drainIfIdle()
   }
 
   observe(name, data) {
@@ -5943,12 +6045,30 @@ class Workspace {
   async stream(input, images, opened) {
     this.lastReason = ''
     this.turn = newTurn()
+    this.adoptOwn = false
     this.setBusy(true)
+    /* 끊긴 내 턴 알아채기 (변경, 2026-12-26)
+     * 변경 전 정책: 끝 이벤트(summary·error) 없이 스트림이 닫혀도 턴이 끝난 것으로 봤고, 신호 없이 죽은 연결은 알아채지 못했다.
+     *   끊긴 뒤 데몬 확인(adopt)까지 실패하면 지켜보기가 내 턴을 계속 걸러, 턴이 도는데 작업 중 표시가 없었다.
+     * 변경 후 정책: 끝 이벤트가 없었거나 SSE_IDLE 동안 조용하면 끊긴 것으로 보고, 그때부터 다음 턴을 보낼 때까지 내 턴도
+     *   지켜보기로 받는다(adoptOwn). 새로고침 단추가 끊은 것(taken)이면 정리는 refresh 가 한다.
+     * 변경 이유: 작업 중 표시가 안 보이고 페이지를 새로고침해야 보임 (소유자 2026-12-26).
+     * 영향 범위: xita 웹 채팅에서 내 턴 스트림이 끝 이벤트 없이 끊긴 경우. 정상으로 끝난 턴은 전과 같다. */
+    const own = new AbortController()
     let lost = false
+    let taken = false
+    let ended = false
     try {
       const res = opened ?? await openStream('POST', `/v1/sessions/${enc(this.sid)}/turn`, { input, images, origin: this.origin })
-      await readSse(res, (name, data) => this.handle(name, data))
+      this.ownStream = own
+      await readSse(res, (name, data) => {
+        if (name === 'summary' || name === 'error') ended = true
+        this.handle(name, data)
+      }, { idle: SSE_IDLE, signal: own.signal })
+      lost = !ended
     } catch (e) {
+      taken = own.signal.aborted
+      if (taken) return
       // HTTP 응답이 아닌 실패(연결 끊김)면 데몬에서 턴이 아직 돌 수 있다
       lost = !e.status
       /* 끊김 안내 (변경, 2026-12-03)
@@ -5972,12 +6092,16 @@ class Workspace {
       } else if (lost) this.dropNotice = this.add('notice', '연결이 끊겼다가 다시 붙는 중 — 대화를 다시 맞추고 있습니다')
       else this.add('error', e.message || String(e))
     } finally {
-      // 턴이 끝나면 남은 확인·질문 카드를 닫는다
-      this.approvals = []
-      this.questions = []
-      this.setBusy(false)
-      // 이번 턴에 생긴 서브에이전트 하위 세션을 대화 꼭대기 목록에 반영한다
-      this.renderSubsIndex()
+      if (!taken) {
+        this.ownStream = null
+        this.adoptOwn = lost
+        // 턴이 끝나면 남은 확인·질문 카드를 닫는다
+        this.approvals = []
+        this.questions = []
+        this.setBusy(false)
+        // 이번 턴에 생긴 서브에이전트 하위 세션을 대화 꼭대기 목록에 반영한다
+        this.renderSubsIndex()
+      }
     }
     const failed = this.turnErr
     this.playNext()
@@ -6151,7 +6275,8 @@ class Workspace {
    * 영향 범위: xita 웹 채팅에서 내 턴 스트림이 HTTP 응답 없이 끊겼을 때만. */
   async adopt() {
     let s = null
-    try { s = await get(`/v1/sessions/${enc(this.sid)}`) } catch { this.setConn(false); return }
+    // 확인하지 못하면 지켜보기를 새로 붙인다 — 붙으면 도는 턴을 데몬이 다시 알려 준다 (stream 의 2026-12-26 주석)
+    try { s = await get(`/v1/sessions/${enc(this.sid)}`) } catch { this.setConn(false); this.watch(); return }
     if (s?.busy && !this.busy) {
       this.adoptOwn = true
       this.watching = true

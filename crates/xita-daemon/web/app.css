@@ -878,6 +878,7 @@ textarea[data-plan-input] { width: 100%; box-sizing: border-box; display: block;
 .icon-btn.stop { color: var(--red); }
 .icon-btn.stop:hover { background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); }
 .ws-head .icon-btn { width: 28px; height: 28px; }
+.icon-btn.spinning svg { animation: spin .8s linear infinite; }
 /* 대기열: 입력창 바로 위에 쌓인 카드 */
 .ws-queue { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px 0; }
 .ws-queue[hidden], .ws-attach[hidden], .ws-owner[hidden] { display: none; }

@@ -1051,8 +1051,7 @@ fn permissions_command(runner: &mut Runner, args: &[&str]) -> CommandResult {
                     "nothing is always allowed (press r on an ask-mode approval)"
                 )]);
             }
-            let mut out =
-                vec![crate::tr!("항상 허용 (ask 모드에서 묻지 않음):", "always allowed (not asked in ask mode):")];
+            let mut out = vec![crate::tr!("항상 허용 (다시 묻지 않음):", "always allowed (not asked again):")];
             out.extend(list.iter().map(|k| format!("  {k}")));
             out.push(crate::tr!("지우기: /permissions clear [종류]", "remove: /permissions clear [kind]"));
             CommandResult::say(out)

@@ -4181,7 +4181,7 @@ class InputRecall {
   }
 }
 
-/** 도구 실행 확인 선택지 — 번호 고정 (xita cli·데스크톱 앱과 같은 문구). 심각한 작업은 3번을 숨긴다 */
+/** 도구 실행 확인 선택지 — 번호 고정 (xita cli·데스크톱 앱과 같은 문구). 심각한 작업은 3번을 숨기고, 처음 보는 주소는 3번부터 고른다 */
 const APPROVAL_CHOICES = [
   [1, '예, 이번만', 'allow'],
   [2, '예, 이 세션 동안 같은 종류는 묻지 않기', 'always'],
@@ -4190,14 +4190,15 @@ const APPROVAL_CHOICES = [
   [5, '아니요, 다르게 하라고 말하기', 'deny'],
 ]
 const approvalSevere = (summary) => String(summary || '').startsWith('⚠ 다시 확인')
+const approvalNewHost = (summary) => String(summary || '').startsWith('⚠ 처음 보는 주소')
 const approvalChoices = (summary) => APPROVAL_CHOICES.filter(([n]) => !(approvalSevere(summary) && n === 3))
-/** 심각한 작업 요약을 판정 이유·왜 줄(head)과 나머지(body)로 나눈다 */
+/** 다시 묻는 작업의 요약을 판정 이유·왜·감지 줄(head)과 나머지(body)로 나눈다 */
 function approvalSplit(summary) {
   const s = String(summary || '')
-  if (!approvalSevere(s)) return { head: [], body: s }
+  if (!approvalSevere(s) && !approvalNewHost(s)) return { head: [], body: s }
   const lines = s.split('\n')
   const head = [lines.shift()]
-  if (lines[0]?.startsWith('왜:')) head.push(lines.shift())
+  while (/^(왜|감지):/.test(lines[0] ?? '')) head.push(lines.shift())
   return { head, body: lines.join('\n') }
 }
 /** 글자 속 백틱 부분은 코드 모양으로 (나머지는 escape) — 승인 범위 글자 */
@@ -6693,8 +6694,9 @@ class Workspace {
       if (focused || !document.activeElement || document.activeElement === document.body) this.input.focus()
       return
     }
-    if (this.apFor !== a.id) { this.apFor = a.id; this.apPick = 1; this.apNote = null }
+    if (this.apFor !== a.id) { this.apFor = a.id; this.apPick = approvalNewHost(a.summary) ? 3 : 1; this.apNote = null }
     const severe = approvalSevere(a.summary)
+    const flag = severe ? '다시 확인' : approvalNewHost(a.summary) ? '처음 보는 주소' : ''
     const more = this.approvals.length - 1
     const err = this.apErr?.id === a.id ? this.apErr.message : ''
     const noting = this.apNote != null
@@ -6710,9 +6712,9 @@ class Workspace {
     const hint = this.apSending ? '보내는 중…'
       : noting ? '↩ 보내기 (빈 칸이면 그냥 거절) · Esc 목록으로'
         : severe ? '↑↓ 고르기 · ↩ 확정 · 1·2·4·5 · Esc 거절' : '↑↓ 고르기 · ↩ 확정 · 1–5 · Esc 거절'
-    box.classList.toggle('severe', severe)
-    box.innerHTML = `<div class="ap-head">${severe ? '<span class="ap-warn" aria-hidden="true">⚠</span>' : icon('check', 'ap-icon')}
-        <span class="ap-title">${esc(a.name)} 실행을 허용할까요?</span>${severe ? '<span class="ap-flag">다시 확인</span>' : ''}
+    box.classList.toggle('severe', !!flag)
+    box.innerHTML = `<div class="ap-head">${flag ? '<span class="ap-warn" aria-hidden="true">⚠</span>' : icon('check', 'ap-icon')}
+        <span class="ap-title">${esc(a.name)} 실행을 허용할까요?</span>${flag ? `<span class="ap-flag">${flag}</span>` : ''}
         <span class="spacer"></span>${more > 0 ? `<span class="ap-more">+${more} 대기</span>` : ''}</div>
       ${head.map((l, i) => `<div class="ap-why${i === 0 ? ' first' : ''}">${esc(l)}</div>`).join('')}
       ${body ? `<pre class="ap-body">${esc(body)}</pre>` : ''}

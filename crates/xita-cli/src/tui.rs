@@ -1659,6 +1659,16 @@ fn approval_choices(summary: &str) -> Vec<u8> {
     APPROVAL_CHOICES.iter().map(|c| c.0).filter(|n| !(severe && *n == 3)).collect()
 }
 
+/// 다시 묻는 요청인가 (심각한 작업, 처음 보는 주소) — 경고색과 이유 줄로 그린다
+fn approval_warns(summary: &str) -> bool {
+    summary.starts_with("⚠ 다시 확인") || summary.starts_with("⚠ 처음 보는 주소")
+}
+
+/// 맨 앞 요청에서 처음 고를 번호. 처음 보는 주소는 한 번 허용하면 다시 묻지 않게 3번(앞으로 항상)부터
+fn first_pick(app: &App) -> u8 {
+    if app.approvals.front().is_some_and(|a| a.summary.starts_with("⚠ 처음 보는 주소")) { 3 } else { 1 }
+}
+
 /* 승인 범위 표시 (새)
  * 변경 전 정책: 2·3번은 "같은 종류" 라고만 적혀, 실제로 무엇을 더 묻지 않게 되는지 보이지 않았다.
  * 변경 후 정책: 승인 요청에 범위(`scope`, 예: "`cargo` 로 시작하는 명령"·"파일 수정 전부"·"`xita_deploy` 도구", 심각한 작업은
@@ -1818,9 +1828,9 @@ fn edit_line(text: &mut Vec<char>, cur: &mut usize, ev: Event) {
 /// 맨 앞 승인 요청에 답하고 대화에 고른 것을 한 줄 남긴다 (`pick` = 목록 번호, 5번은 메모와 함께 거절)
 fn answer_approval(app: &mut App, runner: &Arc<Backend>, pick: u8, note: Option<String>) {
     use xita_harness::permissions::Decision;
-    app.approval_pick = 1;
     app.approval_note = None;
     let Some(PendingApproval { id, name, .. }) = app.approvals.pop_front() else { return };
+    app.approval_pick = first_pick(app);
     let (decision, mark) = match (pick, &note) {
         (1, _) => (Decision::Allow, t("허용 (이번만)", "allowed (this once)").to_string()),
         (2, _) => (Decision::Always, t("이 세션 동안 같은 종류 허용", "allowed this kind for the session").to_string()),
@@ -1843,7 +1853,7 @@ fn answer_approval(app: &mut App, runner: &Arc<Backend>, pick: u8, note: Option<
 /// 승인 요청 창: 도구·요약(심각한 작업은 경고색)·번호 목록·키 안내 (5번을 고르면 메모 입력칸)
 fn draw_approval(f: &mut ratatui::Frame, app: &App, over: Rect) {
     let Some(PendingApproval { name, summary, scope, .. }) = app.approvals.front() else { return };
-    let severe = summary.starts_with("⚠ 다시 확인");
+    let severe = approval_warns(summary);
     let choices = approval_choices(summary);
     let note = app.approval_note.as_ref();
     // 테두리·제목·목록·(입력칸)·안내는 늘 보이게 하고, 요약은 남는 자리만큼 (최대 8줄)
@@ -1865,7 +1875,7 @@ fn draw_approval(f: &mut ratatui::Frame, app: &App, over: Rect) {
     lines.extend(body.iter().enumerate().map(|(i, l)| {
         let style = match (severe, i) {
             (true, 0) => Style::default().fg(th().orange).add_modifier(Modifier::BOLD),
-            (true, _) => Style::default().fg(th().yellow),
+            (true, _) if ["왜:", "감지:"].iter().any(|p| l.starts_with(p)) => Style::default().fg(th().yellow),
             _ => Style::default(),
         };
         Line::styled(format!("   {l}"), style)
@@ -3520,6 +3530,9 @@ async fn on_ui_msg(app: &mut App, msg: UiMsg, runner: &Arc<Backend>, tx: &mpsc::
                     notify(app, &tr!("{name} 실행 승인을 기다립니다", "waiting for approval: {name}"));
                     app.arrivals += 1;
                     app.approvals.push_back(PendingApproval { id, name, summary, scope, seq: app.arrivals });
+                    if app.approvals.len() == 1 {
+                        app.approval_pick = first_pick(app);
+                    }
                     set_phase(app, t("승인 대기", "waiting for approval"));
                 }
                 /* 답이 와서 닫힌 카드 (새, 2026-11-16)
@@ -3528,11 +3541,12 @@ async fn on_ui_msg(app: &mut App, msg: UiMsg, runner: &Arc<Backend>, tx: &mpsc::
                  * 변경 이유: 남은 리스크 정리 — 답이 끝난 카드가 남지 않게 (소유자 2026-11-16).
                  * 영향 범위: 데몬에 붙은(Remote) xita cli 의 카드. 이 화면이 먼저 답했으면 이미 빠져 있어 아무 일도 없다. */
                 AgentEvent::CardClosed { id, .. } => {
-                    if app.approvals.front().is_some_and(|a| a.id == id) {
-                        app.approval_pick = 1;
+                    let front = app.approvals.front().is_some_and(|a| a.id == id);
+                    app.approvals.retain(|a| a.id != id);
+                    if front {
+                        app.approval_pick = first_pick(app);
                         app.approval_note = None;
                     }
-                    app.approvals.retain(|a| a.id != id);
                     app.questions.retain(|q| q.id != id);
                 }
                 AgentEvent::Steered { text } => {
@@ -6165,6 +6179,10 @@ mod tests {
         on_approval_event(&mut app, key(KeyCode::Enter), &runner);
         assert_eq!(app.approvals.len(), 2);
         assert_eq!(app.approval_pick, 1, "다음 요청은 1번부터");
+        // 처음 보는 주소: 다섯 가지를 다 고를 수 있고, 한 번 허용하면 다시 묻지 않게 3번부터
+        let host = "⚠ 처음 보는 주소: a.example — 토큰으로 외부 주소 호출\n감지: 변수 $T → 요청 헤더\n$ curl a.example";
+        assert_eq!(approval_choices(host).len(), 5);
+        assert!(approval_warns(host) && approval_warns(severe) && !approval_warns("$ ls"));
         assert!(app.entries.last().is_some_and(|e| e.text.starts_with("? shell · ")));
         // 심각한 작업: 3번이 없고 3 키는 무시, ↓ 는 2 → 4 로 건너뛴다
         let rows = screen(&mut app);

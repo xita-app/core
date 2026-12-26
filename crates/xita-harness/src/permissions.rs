@@ -76,6 +76,9 @@ const NOTE_MAX: usize = 2_000;
 /// 심각한 작업 승인 열쇠의 앞머리 (이 열쇠는 세션 안에서만 허용하고 settings.toml 에 남기지 않는다)
 const SEVERE_KEY: &str = "severe:";
 
+/// 보내기를 허용한 주소의 앞머리 (`send:api.example.com`, 여럿이면 쉼표로 잇는다). 계속 허용하면 settings.toml 에 남는다
+const SEND_KEY: &str = "send:";
+
 /// 심각한 작업의 종류: 판정 이유에서 대상(`: …`)과 괄호 설명을 뗀 앞부분 ("폴더 통째 삭제: src" → "폴더 통째 삭제")
 fn severe_kind(why: &str) -> &str {
     let head = why.split(':').next().unwrap_or(why);
@@ -98,6 +101,9 @@ pub fn scope_label(key: &str) -> String {
         } else {
             crate::tr!("`{word}` 로 시작하는 명령", "commands starting with `{word}`")
         };
+    }
+    if let Some(hosts) = key.strip_prefix(SEND_KEY) {
+        return crate::tr!("`{hosts}` 로 보내기", "sending to `{hosts}`");
     }
     if key == "files" {
         return crate::tr!("파일 수정 전부", "every file edit");
@@ -452,6 +458,19 @@ impl Approvals {
             }
             return tx.send((d, note)).is_ok();
         }
+        // 주소 여럿을 한 번에 허용하면 주소마다 따로 남긴다
+        if let Some(hosts) = key.strip_prefix(SEND_KEY).filter(|h| h.contains(',')) {
+            for host in hosts.split(',') {
+                self.keep(&d, format!("{SEND_KEY}{host}"));
+            }
+        } else {
+            self.keep(&d, key);
+        }
+        tx.send((d, note)).is_ok()
+    }
+
+    /// 지속 허용을 남긴다 (Always 는 이 세션, Remember 는 settings.toml 까지)
+    fn keep(&self, d: &Decision, key: String) {
         match d {
             Decision::Always => {
                 self.always.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key);
@@ -468,7 +487,6 @@ impl Approvals {
             }
             _ => {}
         }
-        tx.send((d, note)).is_ok()
     }
 
     /*
@@ -584,30 +602,57 @@ impl Approvals {
      *   plan 거절로 넘긴다. 반출이 "이 세션 동안 허용"으로 통과해 카드를 띄우지 않은 호출은 평소 카드가 그대로 한 번 뜬다.
      * 변경 이유: 같은 호출에 카드 두 장은 불필요한 확인이다 (소유자 2026-12-10).
      * 영향 범위: leak 가드가 Ask 를 낸 호출의 ask·plan 모드 흐름. auto 는 원래 평소 카드가 없다.
+     *
+     * 처음 보는 주소와 감지 이유 (2026-12-26)
+     * 변경 전 정책: 반출 카드는 모두 심각한 작업이라 세션마다 다시 물었고, 카드에는 종류만 보였다.
+     * 변경 후 정책: 받는 곳으로 판단하는 반출([`crate::leak::Exfil::once`])은 "⚠ 처음 보는 주소" 카드로 묻고, 열쇠 `send:<주소>` 를 다른 허용처럼
+     *   "앞으로 항상" 으로 남길 수 있다(`/permissions` 로 지운다). 서브에이전트도 허용한 주소는 통과한다. 비밀 내용·DNS·모르는 주소는 전처럼
+     *   "⚠ 다시 확인" 이고 세션 안에서만 허용한다. 카드와 거절 문구에 "감지:" 줄(무엇을 어디에 실었는지, 값은 없음)을 넣는다.
+     * 변경 이유: 같은 주소를 거듭 묻지 않고, 왜 걸렸는지 보고 고르게 한다.
+     * 영향 범위: leak 가드가 Ask 를 낸 호출의 카드 글과 허용 범위.
      */
-    pub fn exfil_ask(&self, call: &ToolCall, why: &str) -> PreTool {
+    pub fn exfil_ask(&self, call: &ToolCall, e: &crate::leak::Exfil) -> PreTool {
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-        if self.mode() == Mode::Plan && mutating(&call.name, &args) {
+        if (self.mode() == Mode::Plan && mutating(&call.name, &args)) || self.exfil_allowed(e) {
             return PreTool::Allow;
         }
-        let key = format!("{SEVERE_KEY}{}", severe_kind(why));
-        if self.always.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&key) {
-            return PreTool::Allow;
-        }
+        let title = e.title();
         if !self.attended.load(Ordering::SeqCst) {
             return PreTool::Deny(format!(
-                "held by the leak guard ({why}): this sends data or a secret off this machine and nobody is attending \
-                 this run. Do not run it or work around it; tell the owner what you wanted to send where, and why."
+                "held by the leak guard ({title}; detected: {}): this sends data or a secret off this machine and nobody \
+                 is attending this run. Do not run it or work around it; tell the owner what you wanted to send where, \
+                 and why.",
+                e.why
             ));
         }
-        let reason = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty());
-        let body = crate::leak::redact(&summary(&call.name, &args)).0;
+        let mut text = format!("⚠ {}: {title}", if e.once { "처음 보는 주소" } else { "다시 확인" });
+        if let Some(r) = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
+            text.push_str(&format!("\n왜: {r}"));
+        }
+        if !e.why.is_empty() {
+            text.push_str(&format!("\n감지: {}", e.why));
+        }
+        text.push_str(&format!("\n{}", summary(&call.name, &args)));
         self.exfil_asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(call.id.clone());
-        let text = match reason {
-            Some(r) => format!("⚠ 다시 확인: {why}\n왜: {r}\n{body}"),
-            None => format!("⚠ 다시 확인: {why}\n{body}"),
-        };
-        self.ask(call, key, text)
+        self.ask(call, Self::exfil_key(e), crate::leak::redact(&text).0)
+    }
+
+    fn exfil_key(e: &crate::leak::Exfil) -> String {
+        if e.once {
+            format!("{SEND_KEY}{}", e.hosts.join(","))
+        } else {
+            format!("{SEVERE_KEY}{}", severe_kind(&e.kind))
+        }
+    }
+
+    /// 이미 허용한 반출인가: 받는 곳을 모두 허용했거나, 이 세션 동안 같은 종류를 허용했다
+    pub fn exfil_allowed(&self, e: &crate::leak::Exfil) -> bool {
+        let always = self.always.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !e.once {
+            return always.contains(&Self::exfil_key(e));
+        }
+        let remembered = self.remembered.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        e.hosts.iter().map(|h| format!("{SEND_KEY}{h}")).all(|k| always.contains(&k) || remembered.contains(&k))
     }
 
     /* 판정 (2026-11-25)

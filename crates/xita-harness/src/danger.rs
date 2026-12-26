@@ -515,7 +515,7 @@ pub(crate) fn commands(cmd: &str) -> Vec<Vec<String>> {
     out
 }
 
-fn split_words(s: &str) -> Vec<String> {
+pub(crate) fn split_words(s: &str) -> Vec<String> {
     let mut words = Vec::new();
     let (mut w, mut q, mut any) = (String::new(), None::<char>, false);
     for c in s.chars() {

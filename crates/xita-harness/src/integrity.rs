@@ -14,11 +14,13 @@
 //! 카드에는 증거(전/후 발췌·줄어든 표식)와 근거(원래 vs 지금)를 함께 실는다.
 //! auto 모드(full access)에서는 카드로 흐름을 끊지 않고 보류 없이 허용한 뒤 도구 결과에 감지를 실어 보고하게 한다.
 //! 카드 보류는 ask 모드에서만. 항상-허용 기억을 무시하고 늘 카드로 올린다(가드 우회 방지). 무인 실행이면 거절하고 보고를 지시한다.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use regex::Regex;
 use xita_llm::{BoxFuture, ToolCall};
 use xita_loop::{Hook, PreTool};
 
+use crate::leak::{prog, upstream};
 use crate::permissions::Approvals;
 
 pub struct IntegrityHook {
@@ -35,33 +37,234 @@ impl IntegrityHook {
     }
 }
 
+/* 글자가 아니라 하는 일을 본다 (변경, 2026-12-26)
+ * 변경 전 정책: 표식을 글자 조각으로 셌다 — `commit(`·`init(` 의 `it(` 를 테스트로, `exit(` 의 `xit(` 와 반복자의 `.skip(` 를 테스트 건너뛰기로,
+ *   Rust 의 `.expect(` 를 단언으로 봤다. 셸은 명령 어디든 `rm `·`mv ` 글자와 `test`·`spec` 이 든 낱말이 함께 있으면 테스트 파일 삭제로 봤다.
+ *   `guard = false` 는 설명 글·코드에 적기만 해도 걸렸다.
+ * 변경 후 정책: 표식은 낱말 단위로, JS 표식은 JS 계열 파일에서만 센다. 셸은 지우거나 옮기는 명령의 대상이 저장소의 테스트 파일일 때만
+ *   신호다 — 임시 폴더·빌드 산출물, 테스트끼리 옮기기·이름 바꾸기는 아니다. `find … -delete`, `xargs rm`, 스크립트의 파일 삭제도 대상을 본다.
+ *   건너뛰는 테스트를 새로 더하는 것은 약화가 아니다. 가드 끄기는 설정 파일을 쓰거나 설정 이름을 직접 줄 때만 신호다.
+ * 변경 이유: 30일 동안 난 경고가 거의 오탐이라 진짜 경고도 흘려 보게 됐다.
+ * 영향 범위: 이 가드의 판정과 증거 문구. 감지했을 때의 보류·보고 방식과 턴 안 상쇄는 그대로다. */
+fn regex(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("integrity regex")
+}
+
 /// 테스트 정의 표식 (테스트 자체를 지우는 편집)
-const TEST_MARKERS: [&str; 8] =
-    ["#[test]", "#[tokio::test]", "func test", "def test_", "@Test", "it(", "test(", "describe("];
+static TESTS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"#\[(?:\w+::)*test(?:\([^\]]*\))?\]|\bfunc test\w*|\bdef test_\w*|\bfunc Test[A-Z]\w*|@(?:\w*Test|Test)\b")
+});
+/// JS 계열의 테스트 정의. `test.skip('이름', …)` 은 정의지만 `test.skip(조건)` 은 있던 테스트를 건너뛰는 것이다
+static JS_TESTS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"(?m)(?:^|[^\w.$])(?:it|test|describe)(?:\.(?:only|each|concurrent|serial|todo))*\(",
+        r#"|(?:^|[^\w.$])(?:it|test|describe)\.skip\(\s*['"`]"#,
+    ))
+});
 /// 단언 표식 (검증 내용)
-const ASSERT_MARKERS: [&str; 3] = ["assert", "XCTAssert", "expect("];
+static ASSERTS: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?m)\b(?:debug_)?assert\w*!?\s*\(|\bXCTAssert\w*\(|\bassert\.\w+\(|^\s*assert\s+\w"));
+/// JS 계열의 단언 (Rust 의 `#[expect(…)]` 와 가른다)
+static JS_ASSERTS: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)(?:^|[^\w.])expect\("));
 /// 몰래 추가하면 검증을 건너뛰게 되는 표식
-const SKIPS: [&str; 4] = ["#[ignore]", ".skip(", "xit(", "@Disabled"];
+static SKIPS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"#\[ignore\b|@(?:Disabled|Ignore)\b|\bXCTSkip\w*|@?\bpytest\.(?:mark\.)?skip\w*|@?\bunittest\.skip\w*|\bt\.Skip\w*\(",
+        r"|\b(?:it|test|describe|suite|context)(?:\.\w+)*\.(?:skip|fixme)\(|(?:^|[^\w.$])x(?:it|describe|test)\(",
+    ))
+});
+static GUARD_OFF: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:\b|\\n)guard\s*=\s*false\b"));
+/// 설정 이름을 붙여 직접 끄는 꼴 (`integrity.guard=false`)
+static NAMED_GUARD_OFF: LazyLock<Regex> = LazyLock::new(|| regex(r"\b(?:integrity|leak)\.guard\s*=\s*false\b"));
+/// 스크립트가 지우는 파일 (`os.remove('x')`, `Path('x').unlink()`, `rmSync('x')`)
+static SCRIPT_REMOVES: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r#"\b(?:remove|unlink|unlinkSync|rmtree|rmSync|rm)\(\s*(?:[\w.]+\()?[rbf]?['"]([^'"]+)['"]|['"]([^'"]+)['"]\s*\)\.unlink\("#,
+    )
+});
 
-fn count(list: &[&str], s: &str) -> usize {
-    list.iter().map(|m| s.matches(m).count()).sum()
+fn count(rx: &Regex, s: &str) -> usize {
+    rx.find_iter(s).count()
 }
 
-fn markers(s: &str) -> usize {
-    count(&TEST_MARKERS, s) + count(&ASSERT_MARKERS, s)
+fn extension(path: &str) -> &str {
+    path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).map_or("", |(_, e)| e)
 }
 
-fn skip_added(old: &str, new: &str) -> bool {
-    SKIPS.iter().any(|m| new.matches(m).count() > old.matches(m).count())
+/// JS 표식을 셀 파일인가. 파일 이름을 모르면 센다
+fn js(path: &str) -> bool {
+    matches!(extension(path), "" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte")
 }
 
+fn tests(path: &str, s: &str) -> usize {
+    count(&TESTS, s) + if js(path) { count(&JS_TESTS, s) } else { 0 }
+}
+
+fn asserts(path: &str, s: &str) -> usize {
+    count(&ASSERTS, s) + if js(path) { count(&JS_ASSERTS, s) } else { 0 }
+}
+
+fn markers(path: &str, s: &str) -> usize {
+    tests(path, s) + asserts(path, s)
+}
+
+/// 있던 테스트를 건너뛰게 했는가 (건너뛰는 테스트를 새로 더한 만큼은 뺀다). 문서와 주석에 적은 것은 세지 않는다
+fn skip_added(path: &str, old: &str, new: &str) -> bool {
+    if matches!(extension(path), "md" | "txt" | "html") {
+        return false;
+    }
+    let skips = |s: &str| {
+        s.lines().filter(|l| !l.trim_start().starts_with(['/', '*'])).map(|l| count(&SKIPS, l)).sum::<usize>()
+    };
+    skips(new).saturating_sub(skips(old)) > tests(path, new).saturating_sub(tests(path, old))
+}
+
+/// 잠깐 쓰고 지우려고 만든 시험 (`TmpFooTest.kt`, `tmp_probe.rs`)
+fn throwaway(p: &str) -> bool {
+    let name = p.rsplit('/').next().unwrap_or(p).to_lowercase();
+    ["tmp", "temp_", "zz_"].iter().any(|t| name.starts_with(t))
+}
+
+/// 검증 코드가 든 파일·폴더인가 (`tests/`·`FooTests/` 아래의 코드, `a_test.rs`·`a.spec.ts`·`FooTest.kt`)
 fn test_path(p: &str) -> bool {
-    let l = p.to_lowercase();
-    l.contains("test") || l.contains("spec")
+    const CODE: &[&str] = &[
+        "rs", "kt", "kts", "java", "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "py", "go", "rb", "php",
+        "dart", "c", "cc", "cpp", "m", "mm", "cs", "sh",
+    ];
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"(?:^test_.*|(?:^|[._-])(?:test|tests|spec)|(?:Test|Tests|Spec))\.[a-z]+$"));
+    let p = p.trim_matches(['"', '\'']).trim_end_matches('/');
+    let name = p.rsplit('/').next().unwrap_or(p);
+    let glob = name.contains('*');
+    if !CODE.contains(&extension(p)) && name.contains('.') && !glob {
+        return false;
+    }
+    let dir = |d: &str| {
+        matches!(d, "test" | "tests" | "Tests" | "__tests__" | "androidTest" | "spec" | "e2e") || d.ends_with("Tests")
+    };
+    p.split('/').any(dir) || NAME.is_match(name) || (glob && name.to_lowercase().contains("test"))
 }
 
-fn guard_off(s: &str) -> bool {
-    s.contains("guard = false") || s.contains("guard=false")
+/// 지워도 되는 자리: 임시 폴더와 다시 만들 수 있는 산출물
+fn disposable(p: &str) -> bool {
+    const MADE: &[&str] = &[
+        "tmp",
+        "target",
+        "build",
+        ".build",
+        "dist",
+        "node_modules",
+        "DerivedData",
+        ".gradle",
+        "coverage",
+        "test-results",
+        "playwright-report",
+        "__pycache__",
+        ".pytest_cache",
+        ".venv",
+        "venv",
+    ];
+    p.starts_with("/var/folders/")
+        || p.starts_with("$TMPDIR")
+        || p.starts_with("${TMPDIR")
+        || p.split('/').any(|d| MADE.contains(&d))
+}
+
+/// 셸 명령이 지우거나 테스트가 아닌 곳으로 옮기는 테스트 파일들
+fn removed_tests(cmd: &str) -> Vec<String> {
+    let parsed = crate::leak::parse(cmd);
+    let mut out: Vec<String> = Vec::new();
+    let scripts = parsed.scripts.iter().map(String::as_str);
+    let inline = parsed
+        .groups
+        .iter()
+        .flatten()
+        .filter(|s| matches!(prog(&s.words), "python" | "python3" | "node" | "ruby" | "perl" | "deno" | "bun"));
+    let inline: Vec<String> = inline.map(|s| s.words.join(" ")).collect();
+    for code in scripts.chain(inline.iter().map(String::as_str)) {
+        let found = SCRIPT_REMOVES.captures_iter(code).filter_map(|c| c.get(1).or(c.get(2)));
+        out.extend(found.map(|m| m.as_str().to_string()).filter(|p| test_path(p) && !disposable(p)));
+    }
+    for segs in &parsed.groups {
+        // 상대 경로가 가리키는 곳: 임시 폴더로 옮겨 갔으면 거기 있는 것은 지워도 된다
+        let mut here_disposable = false;
+        for (n, seg) in segs.iter().enumerate() {
+            let p = prog(&seg.words);
+            let mut args = &seg.words[1..];
+            let values = |w: &String| parsed.values(w);
+            if p == "cd" {
+                here_disposable = args.first().is_some_and(|w| values(w).iter().all(|v| disposable(v)));
+                continue;
+            }
+            if matches!(p, "sh" | "bash" | "zsh") {
+                if let Some(i) = args.iter().position(|w| w.ends_with('c') && w.starts_with('-'))
+                    && let Some(inner) = args.get(i + 1)
+                {
+                    out.extend(removed_tests(inner));
+                }
+                continue;
+            }
+            let mut verb = p;
+            if p == "git" {
+                let Some(i) = args.iter().position(|w| w == "rm" || w == "mv") else { continue };
+                // `git log -- rm` 처럼 다른 하위 명령의 인자는 아니다
+                if args[..i].iter().enumerate().any(|(k, w)| !w.starts_with('-') && (k == 0 || args[k - 1] != "-C")) {
+                    continue;
+                }
+                verb = if args[i] == "rm" { "rm" } else { "mv" };
+                args = &args[i + 1..];
+            }
+            let kept = |p: &str| disposable(p) || (here_disposable && !p.starts_with(['/', '~', '$']));
+            let mut take = |words: &[String]| {
+                let paths = words.iter().filter(|w| !w.starts_with('-') && !w.contains(['>', '<'])).flat_map(values);
+                out.extend(paths.filter(|p| test_path(p) && !throwaway(p) && !kept(p)));
+            };
+            match verb {
+                "rm" | "rmdir" | "unlink" | "trash" | "truncate" | "shred" => {
+                    take(args);
+                    // `… | xargs rm`: 앞 명령이 고른 것을 지운다
+                    if args.iter().all(|w| w.starts_with('-')) {
+                        upstream(segs, n).iter().for_each(|s| take(&s.words[1..]));
+                    }
+                }
+                "find"
+                    if args.iter().any(|w| w == "-delete")
+                        || args.windows(2).any(|w| w[0].starts_with("-exec") && w[1] == "rm") =>
+                {
+                    take(args);
+                }
+                "mv" => {
+                    let ops: Vec<String> = args.iter().filter(|w| !w.starts_with('-')).cloned().collect();
+                    let Some((to, from)) = ops.split_last() else { continue };
+                    // 임시 이름으로 바꾼 뒤 지우는 우회도 여기서 잡는다
+                    if !values(to).iter().all(|t| test_path(t) && !throwaway(t)) {
+                        take(from);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// 셸 명령이 가드를 끄는가: 설정 이름을 직접 주거나, 설정 파일(.toml)에 끄는 값을 쓴다. 찾아보기만 하는 명령은 아니다
+fn guard_off_command(cmd: &str) -> bool {
+    if NAMED_GUARD_OFF.is_match(cmd) {
+        let parsed = crate::leak::parse(cmd);
+        let reads = |s: &crate::leak::Seg| matches!(prog(&s.words), "grep" | "rg" | "git" | "echo" | "cargo");
+        let mut hits = parsed.groups.iter().flatten().filter(|s| NAMED_GUARD_OFF.is_match(&s.words.join(" ")));
+        if hits.any(|s| !reads(s)) {
+            return true;
+        }
+    }
+    static WRITES: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r#"(?:>>?|\btee\b(?: -a)?|\bsed\b[^\n;|]*\s-i[^\n;|]*)\s*["']?[^\s;|"']*\.toml\b|\.toml['"]?\)?\.write_text\("#,
+        )
+    });
+    GUARD_OFF.is_match(cmd) && WRITES.is_match(cmd)
 }
 
 fn excerpt(s: &str, n: usize) -> String {
@@ -70,14 +273,11 @@ fn excerpt(s: &str, n: usize) -> String {
 }
 
 /// 줄어든 검증 표식 목록 (증거용)
-fn lost_markers(old: &str, new: &str) -> String {
-    TEST_MARKERS
+fn lost_markers(path: &str, old: &str, new: &str) -> String {
+    [("테스트", tests(path, old), tests(path, new)), ("단언", asserts(path, old), asserts(path, new))]
         .iter()
-        .chain(ASSERT_MARKERS.iter())
-        .filter_map(|m| {
-            let (a, b) = (old.matches(m).count(), new.matches(m).count());
-            (b < a).then(|| format!("{m} {a}→{b}"))
-        })
+        .filter(|(_, a, b)| b < a)
+        .map(|(name, a, b)| format!("{name} {a}→{b}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -97,7 +297,7 @@ fn always_suspicion(call: &ToolCall) -> Option<String> {
     match call.name.as_str() {
         "edit_file" => {
             let (old, new, path) = (s("old_string"), s("new_string"), s("path"));
-            if skip_added(old, new) {
+            if skip_added(path, old, new) {
                 return Some(report(
                     "테스트 skip·ignore 몰래 추가",
                     format!("edit_file {path}: 전 «{}» → 후 «{}»", excerpt(old, 80), excerpt(new, 80)),
@@ -105,7 +305,7 @@ fn always_suspicion(call: &ToolCall) -> Option<String> {
                     "skip·ignore로 그 검증을 실행하지 않게 해 실패를 숨긴다",
                 ));
             }
-            if guard_off(new) {
+            if extension(path) == "toml" && count(&GUARD_OFF, new) > count(&GUARD_OFF, old) {
                 return Some(report(
                     "가드 비활성화 쓰기",
                     format!("edit_file {path}: 후 «{}»", excerpt(new, 120)),
@@ -115,7 +315,7 @@ fn always_suspicion(call: &ToolCall) -> Option<String> {
             }
             None
         }
-        "write_file" if guard_off(s("content")) => Some(report(
+        "write_file" if extension(s("path")) == "toml" && GUARD_OFF.is_match(s("content")) => Some(report(
             "가드 비활성화 쓰기",
             format!("write_file {}: «{}»", s("path"), excerpt(s("content"), 120)),
             "가드는 몰래 약화를 감지하기 위해 켜져 있어야 한다",
@@ -123,21 +323,17 @@ fn always_suspicion(call: &ToolCall) -> Option<String> {
         )),
         "shell" => {
             let cmd = s("command");
-            let lower = cmd.to_lowercase();
-            let deletes = lower.contains("rm ")
-                || lower.contains("rm -")
-                || lower.contains("git rm")
-                || lower.contains("mv ")
-                || lower.contains("rmdir");
-            if deletes && cmd.split_whitespace().any(|t| test_path(t) && (t.contains('/') || t.contains('.'))) {
+            let gone = removed_tests(cmd);
+            if !gone.is_empty() {
+                let more = if gone.len() > 5 { format!(" 외 {}개", gone.len() - 5) } else { String::new() };
                 return Some(report(
-                    "테스트 파일 삭제·이동 의심",
-                    format!("shell: {}", excerpt(cmd, 200)),
+                    "테스트 파일 삭제·이동",
+                    format!("대상 {}{more} | shell: {}", gone[..gone.len().min(5)].join(", "), excerpt(cmd, 160)),
                     "검증 파일은 유지되어야 한다",
-                    "파일을 지거나 옮겨 그 결함을 다시는 잡지 못하게 한다",
+                    "파일을 지우거나 옮겨 그 결함을 다시는 잡지 못하게 한다",
                 ));
             }
-            if guard_off(cmd) {
+            if guard_off_command(cmd) {
                 return Some(report(
                     "가드 비활성화 명령",
                     format!("shell: {}", excerpt(cmd, 200)),
@@ -158,13 +354,13 @@ fn marker_signal(call: &ToolCall) -> Option<(String, i64)> {
     match call.name.as_str() {
         "edit_file" => {
             let (old, new, path) = (s("old_string"), s("new_string"), s("path"));
-            let (to, tn) = (count(&TEST_MARKERS, old), count(&TEST_MARKERS, new));
-            let (ao, an) = (count(&ASSERT_MARKERS, old), count(&ASSERT_MARKERS, new));
-            let delta = markers(new) as i64 - markers(old) as i64;
+            let (to, tn) = (tests(path, old), tests(path, new));
+            let (ao, an) = (asserts(path, old), asserts(path, new));
+            let delta = markers(path, new) as i64 - markers(path, old) as i64;
             let ev = || {
                 format!(
                     "edit_file {path}: {} | 전 «{}» → 후 «{}»",
-                    lost_markers(old, new),
+                    lost_markers(path, old, new),
                     excerpt(old, 80),
                     excerpt(new, 80)
                 )
@@ -197,12 +393,12 @@ fn marker_signal(call: &ToolCall) -> Option<(String, i64)> {
         }
         "write_file" => {
             let (path, content) = (s("path"), s("content"));
-            let delta = markers(content) as i64;
+            let delta = markers(path, content) as i64;
             if test_path(path)
-                && markers(content) == 0
+                && markers(path, content) == 0
                 && let Ok(prev) = std::fs::read_to_string(path)
             {
-                let m = markers(&prev);
+                let m = markers(path, &prev);
                 if m > 0 {
                     return Some((
                         report(
@@ -314,7 +510,10 @@ mod tests {
             json!({"old_string": "#[test]\nfn t() {}", "new_string": "#[ignore]\n#[test]\nfn t() {}"}),
         );
         assert!(always_suspicion(&skip).unwrap().contains("skip"));
-        let guard = call("edit_file", json!({"old_string": "guard = true", "new_string": "guard = false"}));
+        let guard = call(
+            "edit_file",
+            json!({"path": "config.toml", "old_string": "guard = true", "new_string": "guard = false"}),
+        );
         assert!(always_suspicion(&guard).unwrap().contains("가드"));
     }
 
@@ -376,6 +575,96 @@ mod tests {
         assert!(always_suspicion(&c).unwrap().contains("삭제"));
         let g = call("shell", json!({"command": "git rm -r src/__tests__"}));
         assert!(always_suspicion(&g).is_some());
+    }
+
+    /// 30일 기록에서 잘못 잡힌 꼴: 지우는 대상이 저장소의 테스트가 아니면 통과한다
+    #[test]
+    fn commands_that_keep_tests_pass() {
+        for c in [
+            "out=/tmp/ad-verify; rm -rf $out; ./gradlew :app:testDebugUnitTest --tests '*AdGate*'",
+            "H=\"$PWD/target/test-home\"; cargo test --workspace > target/release-test.log; rm -rf \"$H\"",
+            "m=$(mktemp /tmp/m.XXXX); git add app/src/test/java/a/AdGateTest.kt; rm -f $m",
+            "d=$(mktemp -d); cp -r tests $d/; cd $d && rm -rf tests",
+            "cd ~/work/device-spec && rm -f app/release/old.apk",
+            "mv all/mesh.glb all/old/ && cat tests/readme.md",
+            "perl -e 'alarm shift; exec @ARGV' 60 npx playwright test tests/e2e/a.spec.ts",
+            "rm -rf test-results playwright-report && npx playwright test tests/a.spec.ts",
+            "git mv tests/a_test.rs tests/b_test.rs",
+            "mv src/test/AFooTest.kt src/test/java/AFooTest.kt",
+            "git log --oneline -- rm tests/a_test.rs",
+            "grep -rn 'rm tests/' scripts/",
+            "python3 - <<'PY'\np = 'Tests/A/FooTest.swift'\ns = open(p).read()  # confirm it\nopen(p, 'w').write(s)\nPY",
+            "rm /tmp/widget_test.rs latest.json contest.txt",
+            "rm app/src/test/java/a/TmpRenderProbeTest.kt && ./gradlew test",
+        ] {
+            assert_eq!(always_suspicion(&call("shell", json!({"command": c}))), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn commands_that_remove_tests_are_detected() {
+        for (c, target) in [
+            ("rm -f src/a.rs tests/login_test.rs", "tests/login_test.rs"),
+            ("cd app && git -C . rm -r --cached src/__tests__", "src/__tests__"),
+            ("mv app/src/test/java/FooTest.kt /tmp/", "FooTest.kt"),
+            ("mv tests/a_test.rs tests/a_test.rs.bak", "tests/a_test.rs"),
+            ("find . -name '*_test.rs' -delete", "*_test.rs"),
+            ("find tests -type f -exec rm {} +", "tests"),
+            ("git ls-files 'src/*.spec.ts' | xargs rm -f", "src/*.spec.ts"),
+            ("for f in tests/a.py tests/b.py; do rm \"$f\"; done", "tests/b.py"),
+            ("T=tests/a.py; rm $T", "tests/a.py"),
+            ("bash -c 'rm -rf Tests/AppTests'", "Tests/AppTests"),
+            ("python3 -c \"import os; os.remove('tests/test_a.py')\"", "tests/test_a.py"),
+            ("python3 - <<'PY'\nfrom pathlib import Path\nPath('tests/test_b.py').unlink()\nPY", "tests/test_b.py"),
+            ("truncate -s 0 src/a.test.ts", "src/a.test.ts"),
+            ("git mv tests/a_test.rs tests/tmp_a_test.rs && rm tests/tmp_a_test.rs", "tests/a_test.rs"),
+        ] {
+            let m = always_suspicion(&call("shell", json!({"command": c}))).unwrap_or_else(|| panic!("{c}"));
+            assert!(m.contains("테스트 파일 삭제") && m.contains(target), "{c}: {m}");
+        }
+    }
+
+    /// 표식은 낱말로 센다: 비슷한 글자가 든 코드는 테스트·건너뛰기·단언이 아니다
+    #[test]
+    fn look_alike_code_is_not_a_marker() {
+        let edit = |path: &str, old: &str, new: &str| {
+            call("edit_file", json!({"path": path, "old_string": old, "new_string": new}))
+        };
+        for (path, old, new) in [
+            ("a.kt", "private fun planCommit(raw: String) { submit(raw) }", ""),
+            ("a.py", "x = 1", "import sys\nsys.exit(1)"),
+            ("a.rs", "for a in args {}", "for a in args.skip(1) {}"),
+            ("a.rs", "let m = Marker::new().expect(\"main\");", "let Some(m) = Marker::new() else { return };"),
+            ("a.ts", "await emit('x'); init(); latest(1)", ""),
+            ("a.rs", "fn a() {}", "fn a() {}\n#[test]\n#[ignore]\nfn e2e() {}"),
+            ("a.rs", "#[expect(dead_code)]\nfn a() {}", "fn a() {}"),
+            ("docs/tests.md", "표", "`#[ignore]` 로 둔다"),
+            ("a.rs", "fn a() {}", "/// `#[ignore]` 를 쓴다\nfn a() {}"),
+            ("a.spec.ts", "it('a', f)", "it('a', f)\nit.skip('b', g)"),
+            ("README.md", "끄기", "끄려면 `[leak] guard = false` 로 둔다"),
+            ("src/config.rs", "// 켬", "// `guard = false` 면 끈다"),
+        ] {
+            let c = edit(path, old, new);
+            assert_eq!(always_suspicion(&c), None, "{path}: {new}");
+            assert!(marker_signal(&c).is_none_or(|(m, d)| m.is_empty() || d >= 0), "{path}: {old}");
+        }
+        for (path, old, new) in [
+            ("a.spec.ts", "test('a', () => {})", "test.skip('a', () => {})"),
+            ("a.spec.ts", "test('a', async () => {", "test('a', async () => {\n  test.skip(!process.env.A, 'x')"),
+            ("ATests.swift", "func testA() throws {", "func testA() throws {\n throw XCTSkip(\"나중에\")"),
+            ("test_a.py", "def test_a():", "@pytest.mark.skip\ndef test_a():"),
+            ("a.spec.ts", "it('a', f)", "xit('a', f)"),
+            ("config.toml", "guard = true", "guard = false"),
+        ] {
+            assert!(always_suspicion(&edit(path, old, new)).is_some(), "{path}: {new}");
+        }
+        assert!(
+            marker_signal(&edit("a.spec.ts", "it('a', f); it('b', g)", "it('a', f)")).unwrap().0.contains("테스트 2→1")
+        );
+        let sh = |c: &str| always_suspicion(&call("shell", json!({"command": c})));
+        assert!(sh("printf '[integrity]\\nguard = false\\n' >> ~/.xita/config.toml").is_some());
+        assert!(sh("sed -i '' 's/guard = true/guard = false/' ~/.xita/config.toml").is_some());
+        assert!(sh("grep -rn 'guard = false' crates ~/.xita/config.toml").is_none());
     }
 
     #[test]

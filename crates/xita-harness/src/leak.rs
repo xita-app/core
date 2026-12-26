@@ -443,7 +443,7 @@ fn ssh_target(args: &[String]) -> Option<&str> {
     None
 }
 
-fn prog(words: &[String]) -> &str {
+pub(crate) fn prog(words: &[String]) -> &str {
     words.first().map(|p| p.rsplit('/').next().unwrap_or(p)).unwrap_or_default()
 }
 
@@ -630,8 +630,8 @@ fn lift(cmd: &str, subs: &mut Vec<Sub>) -> String {
 }
 
 /// 명령 하나. `piped`: 앞 명령의 출력을 받는다, `grouped`: 바로 앞에서 묶음(`( … )`·`{ …; }`)이 끝났다
-struct Seg {
-    words: Vec<String>,
+pub(crate) struct Seg {
+    pub(crate) words: Vec<String>,
     piped: bool,
     grouped: bool,
 }
@@ -693,7 +693,7 @@ fn segments(text: &str) -> Vec<Seg> {
 }
 
 /// `n` 번째 명령의 표준 입력으로 이어지는 앞 명령들. 묶음이면 어디서 시작했는지 가리지 않고 앞을 모두 본다
-fn upstream(segs: &[Seg], n: usize) -> &[Seg] {
+pub(crate) fn upstream(segs: &[Seg], n: usize) -> &[Seg] {
     let mut at = n;
     while at > 0 && segs[at].piped {
         at = if segs[at].grouped { 0 } else { at - 1 };
@@ -724,6 +724,8 @@ struct Scope {
     files: Vec<(String, Found)>,
     /// `for h in a b` 처럼 글자로 적은 반복 변수의 값들
     loops: std::collections::HashMap<String, Vec<String>>,
+    /// `$(mktemp …)` 를 담은 변수
+    temps: Vec<String>,
 }
 
 static LOOP: LazyLock<Regex> =
@@ -739,14 +741,24 @@ impl Scope {
         const COPIES: &[&str] = &["cp", "mv", "tar", "zip", "gzip", "base64", "openssl", "ditto", "ln", "install"];
         let mut subs = Vec::new();
         let text = lift(cmd, &mut subs);
-        let mut s =
-            Self { vars: vars(&text), subs, taint: Default::default(), files: Vec::new(), loops: Default::default() };
+        let mut s = Self {
+            vars: vars(&text),
+            subs,
+            taint: Default::default(),
+            files: Vec::new(),
+            loops: Default::default(),
+            temps: Vec::new(),
+        };
         // 비밀을 담은 변수. 다른 변수로 옮긴 것까지 보려고 두 번 돈다
         for _ in 0..2 {
             for c in ASSIGN.captures_iter(&text) {
                 let v = c.get(2).or(c.get(3)).or(c.get(4)).map_or("", |m| m.as_str());
                 if let Some(f) = s.refs(v) {
                     s.taint.insert(c[1].to_string(), f);
+                }
+                let sub = SUB_REF.captures(v).and_then(|c| c[1].parse::<usize>().ok()).and_then(|n| s.subs.get(n));
+                if sub.is_some_and(|x| x.text.trim_start().starts_with("mktemp")) {
+                    s.temps.push(c[1].to_string());
                 }
             }
         }
@@ -874,6 +886,45 @@ impl Scope {
             let sub = c[1].parse::<usize>().ok().and_then(|n| self.subs.get(n));
             sub.is_some_and(|s| s.heredoc || segments(&s.text).iter().all(harmless))
         })
+    }
+}
+
+/// 셸 명령을 나눈 것 (다른 가드가 '무엇을 하는 명령인가' 를 볼 때 쓴다)
+pub(crate) struct Parsed {
+    /// 바깥 명령 줄, 명령 치환, 셸에 넘긴 heredoc 마다 한 묶음
+    pub(crate) groups: Vec<Vec<Seg>>,
+    /// 셸이 아닌 명령에 넘긴 heredoc 본문 (스크립트)
+    pub(crate) scripts: Vec<String>,
+    scope: Scope,
+}
+
+pub(crate) fn parse(cmd: &str) -> Parsed {
+    let (scope, text) = Scope::new(cmd);
+    let mut groups = vec![segments(&text)];
+    let shell = groups[0].iter().any(|s| matches!(prog(&s.words), "sh" | "bash" | "zsh"));
+    let mut scripts = Vec::new();
+    for sub in &scope.subs {
+        if sub.heredoc && !shell {
+            scripts.push(sub.text.replace(LIT, "$"));
+        } else {
+            groups.push(segments(&sub.text));
+        }
+    }
+    Parsed { groups, scripts, scope }
+}
+
+impl Parsed {
+    /// 낱말의 변수를 푼 값들 (반복 변수면 값마다). `$(mktemp …)` 로 만든 자리는 임시 폴더로 본다
+    pub(crate) fn values(&self, word: &str) -> Vec<String> {
+        let mut out = vec![word.to_string()];
+        for c in VAR_REF.captures_iter(word) {
+            if let Some(values) = self.scope.loops.get(&c[1]) {
+                out = out.iter().flat_map(|w| values.iter().map(|v| w.replace(&c[0], v))).collect();
+            } else if self.scope.temps.iter().any(|t| *t == c[1]) {
+                out.iter_mut().for_each(|w| *w = w.replace(&c[0], "/tmp/x"));
+            }
+        }
+        out.iter().map(|w| expand(w, &self.scope.vars).replace(LIT, "$")).collect()
     }
 }
 

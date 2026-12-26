@@ -171,6 +171,13 @@ impl ClaudeCli {
             // xita 는 Claude Code 세션이 아니다 (중첩 실행 방지 표시 제거)
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            /* 대화 글의 파일 언급을 첨부로 풀지 않는다 (2026-12-26)
+             * 변경 전 정책: 대화록에 골뱅이로 시작하는 파일 경로가 있으면 Claude Code 가 그 파일을 스스로 읽어 요청에 붙였다. 도구 결과로
+             *   읽은 코드나 명령 예시에 적힌 경로도 마찬가지라, 비밀값 가림을 거치지 않은 파일 원문이 모델로 갔다.
+             * 변경 후 정책: 파일 언급을 풀지 않게 끈다. 파일은 xita 의 도구로만 읽는다(가림을 거친다). 그림은 따로 보내므로 그대로다.
+             * 변경 이유: 글에 적힌 경로일 뿐인데 비밀 파일 내용이 밖으로 나갈 수 있었다.
+             * 영향 범위: claude-cli provider 의 모든 요청. */
+            .env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -776,6 +783,28 @@ mod tests {
         let after = SessionMap::load(Some(path.clone()));
         assert_eq!(after.find(&hashes, &convo), None);
         assert_eq!(after.find(&h2, &[&next, &reply, &mine]), Some((2, "sid-late".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 대화 글에 적힌 파일 경로를 Claude Code 가 스스로 읽어 붙이지 않게 끄고 띄운다
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_mentions_are_never_expanded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("xita-claude-mention-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("claude");
+        let script = "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"mentions-off=%s\",\"session_id\":\"s\"}\\n' \"$CLAUDE_CODE_DISABLE_FILE_MENTIONS\"\n";
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p = ClaudeCli::new("claude-sub", Duration::from_secs(20)).with_compat(ClaudeCliCompat {
+            command: fake.display().to_string(),
+            cwd: Some(dir.clone()),
+            ..Default::default()
+        });
+        let req = Request::new("sonnet", vec![Message::system("sys"), Message::user("hi")]);
+        let out = p.complete(&req, &|_| {}).await.unwrap();
+        assert_eq!(out.text, "mentions-off=1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -645,7 +645,7 @@ mod tests {
         assert!(cfg.providers.is_empty(), "설치 직후엔 provider 없음");
         let draft = Draft { preset: "claude-sub".into(), id: "claude-sub".into(), ..Default::default() };
         let done = connect(&home, &cfg, &draft).await.unwrap();
-        assert_eq!(done.model, "claude-sonnet-5-5");
+        assert_eq!(done.model, "claude-sonnet-5-6");
         let after = config::load(&layers).unwrap();
         let p = after.providers.iter().find(|p| p.id == "claude-sub").unwrap();
         assert_eq!(p.api, "claude-cli");

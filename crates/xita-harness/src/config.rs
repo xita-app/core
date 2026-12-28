@@ -252,7 +252,7 @@ timeout_secs = 180
 id = "alibaba"
 base_url = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
 api_key_env = "ALIBABA_TOKEN_PLAN_API_KEY"
-models = ["qwen3.8-flash", "glm-5.3", "deepseek-v4.1-flash"]
+models = ["qwen3.8-flash", "glm-5.4", "deepseek-v4.1-flash"]
 timeout_secs = 90
 # models.dev 에 없는 모델에만 쓰는 공통값. 목록에 있는 모델은 그 모델의 최대 컨텍스트를 쓴다 (model_limits)
 context_window = 262144
@@ -262,18 +262,22 @@ id = "claude"
 api = "anthropic-messages"
 base_url = "https://api.anthropic.com"
 api_key_env = "ANTHROPIC_API_KEY"
-# 최신 Claude (2026-11-14 공식 Models overview). 키가 있으면 /models refresh 로 계정에서 쓸 수 있는 목록 전부가 뒤에 붙는다
-models = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]
+# 최신 Claude (2026-12-28 공식 Models overview). 키가 있으면 /models refresh 로 계정에서 쓸 수 있는 목록 전부가 뒤에 붙는다
+models = ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"]
 timeout_secs = 600
 context_window = 1000000
 thinking_style = "adaptive"
 eager_tool_streaming = true
 auth = "api_key"
 default_max_tokens = 64000
+model_extra."claude-opus-5-6" = { fallbacks = "default" }
+model_extra."claude-sonnet-5-6" = { fallbacks = "default" }
 model_extra."claude-opus-5-5" = { fallbacks = "default" }
 model_extra."claude-sonnet-5-5" = { fallbacks = "default" }
 model_extra."claude-fable-5-2" = { fallbacks = "default" }
 model_extra."claude-fable-5-1" = { fallbacks = "default" }
+model_betas."claude-opus-5-6" = ["server-side-fallback-2026-07-01"]
+model_betas."claude-sonnet-5-6" = ["server-side-fallback-2026-07-01"]
 model_betas."claude-opus-5-5" = ["server-side-fallback-2026-07-01"]
 model_betas."claude-sonnet-5-5" = ["server-side-fallback-2026-07-01"]
 model_betas."claude-fable-5-2" = ["server-side-fallback-2026-07-01"]
@@ -284,7 +288,7 @@ model_betas."claude-fable-5-1" = ["server-side-fallback-2026-07-01"]
 [[providers]]
 id = "claude-sub"
 api = "claude-cli"
-models = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+models = ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2"]
 timeout_secs = 600
 context_window = 200000
 
@@ -315,9 +319,9 @@ context_windows = { "deepseek-v4.1-flash-free" = 200000, "glm-5.3-flash-free" = 
 id = "zai"
 base_url = "https://api.z.ai/api/coding/paas/v4"
 api_key_env = "ZAI_API_KEY"
-models = ["glm-5.3", "glm-5.2", "glm-5.1"]
+models = ["glm-5.4", "glm-5.3", "glm-5.2", "glm-5.1"]
 timeout_secs = 180
-# Z.ai 코딩 플랜 컨텍스트 창: glm-5.3·5.2 1M, glm-5.1 이하 200K
+# Z.ai 코딩 플랜 컨텍스트 창: glm-5.4·5.3·5.2 1M, glm-5.1 이하 200K
 context_window = 1000000
 context_windows = { "glm-5.1" = 200000 }
 

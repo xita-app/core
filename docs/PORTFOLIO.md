@@ -63,9 +63,9 @@ advice_provider = "zai"                # AI 분석에 쓸 provider·model. 비�
 advice_model = "glm-5.3"
 
 [portfolio.models]                     # 자가 관리 섹션별 모델 (없는 섹션은 위 분석 모델)
-code_review = "claude/claude-opus-5-5" # judge · reviews · code_review · research · discover · planning
+code_review = "claude/claude-opus-5-6" # judge · reviews · code_review · research · discover · planning
 
-[portfolio.efforts]                    # 섹션별 생각 깊이 low|medium|high|xhigh|max (없는 섹션은 마지막에 쓴 값)
+[portfolio.efforts]                    # 섹션별 생각 깊이 low|medium|high|xhigh|max (없는 섹션은 섹션 기본값: judge 는 low, 나머지 medium)
 growth = "medium"
 
 [portfolio.aside]                      # 웹 조사(경쟁 제품·새 제품)를 Aside 브라우저 에이전트에게 (aside CLI)
@@ -256,11 +256,11 @@ PUT body 는 `settings` 객체 또는 `{settings: {...}}` (보낸 키만 바꾼�
 
 ### 섹션별 모델 (`/v1/portfolio/models`)
 
-- `GET` → `{base: "provider/model"|null, auto_research, efforts, sections: [{id, label, hint, value, effort, recommended, why, toggle, enabled, follow}], aside: {installed, enabled, model, effort, efforts, models, recommended}}`
-- `recommended` 는 섹션마다 정한 선호 순서(예: 코드 리뷰 claude-opus-5-5 → claude-fable-5-2 → deepseek-v4-pro …)에서 연결된 provider 에 있는 첫 모델 (`provider/model`, 없으면 null), `why` 는 그 이유. 보여 주기만 하고 저절로 정하지 않는다.
-- `aside.models` 는 Aside 가 주는 모델(`aside/<id>`) 목록, `aside.recommended` 는 웹 조사 추천(`aside/claude-sonnet-5`). aside CLI 에 목록 명령이 없어 데몬이 목록을 든다.
+- `GET` → `{base: "provider/model"|null, auto_research, efforts, sections: [{id, label, hint, value, effort, default_effort, recommended, why, toggle, enabled, follow}], aside: {installed, enabled, model, effort, efforts, models, recommended}}`
+- `recommended` 는 섹션마다 정한 선호 계열 순서(예: 코드 리뷰 `claude-opus` → `claude-sonnet` → `claude-fable` …)에서 연결된 provider 에 있는 첫 계열의 가장 높은 버전 (`provider/model`, 없으면 null). 새 버전이 목록에 들어오면 추천도 따라 바뀐다. `-preview`·`-flash` 처럼 이름이 다르면 다른 계열이다. `why` 는 그 이유. 보여 주기만 하고 저절로 정하지 않는다.
+- `aside.models` 는 Aside 가 주는 모델(`aside/<id>`) 목록, `aside.recommended` 는 웹 조사 추천(`aside/claude-sonnet-5-6`). aside CLI 에 목록 명령이 없어 데몬이 목록을 든다.
 - `PUT {section, value}` → 그 섹션 모델 (`value` 는 있는 `provider/model`, 빈 값은 분석 모델 따름). `PUT {aside: {enabled?, model?, effort?}}` → Aside 설정. 응답은 GET 과 같다.
-- `PUT {section, effort}` → 그 섹션의 생각 깊이 (`low`·`medium`·`high`·`xhigh`·`max`, settings.toml `[portfolio.efforts]`). 빈 값은 마지막에 쓴 값. 섹션 모델·분석 모델·대체 모델에 모두 적용하고, 모델이 지원하지 않으면 한 단계씩 낮춘다.
+- `PUT {section, effort}` → 그 섹션의 생각 깊이 (`low`·`medium`·`high`·`xhigh`·`max`, settings.toml `[portfolio.efforts]`). 빈 값은 섹션 기본값(`default_effort`: `judge` 는 low, 나머지 medium)이고 채팅에서 마지막에 쓴 값을 따르지 않는다. 조언(분석 모델)도 medium 이다. 섹션 모델·분석 모델·대체 모델에 모두 적용하고, 모델이 지원하지 않으면 한 단계씩 낮춘다.
 - `PUT {section, enabled}` → 섹션 켜기·끄기 (settings.toml `[portfolio] sections_off`, `toggle: false` 인 기획 위저드는 안 됨). `PUT {auto_research}` → 자동 조사 전체 (`auto_research = false` 면 섹션 전부와 크래시·조언 제안을 쉬고 출시·버전 맞추기만).
 - 섹션 모델 → 분석 모델 → 모델 대체 순서로 묻는다 (같은 모델은 한 번). 기획 위저드는 `planning` 섹션.
 - `review`(검수)는 자동 조사와 상관없이 도는 섹션이다. `follow` 는 모델을 안 골랐을 때 화면에 보일 말이고(다른 섹션은 null), 이 값이 있으면 `auto_research` 가 꺼져도 켜진 것으로 본다. 안 고르면 분석 모델이 아니라 만든 모델과 계열이 다른 연결된 모델을 쓰고, 없으면 같은 모델의 새 세션을 쓴다. 고른 모델이 있으면 그것만 쓴다.

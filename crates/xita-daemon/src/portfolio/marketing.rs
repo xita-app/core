@@ -275,7 +275,7 @@ struct GenerateReq {
     note: Option<String>,
     /// 이번에 쓸 모델 `provider/model` (빈 값 = 섹션 설정 → xita 기본)
     model: Option<String>,
-    /// 이번에 쓸 생각 깊이 (빈 값 = 섹션 설정 → xita 기본)
+    /// 이번에 쓸 생각 깊이 (빈 값 = 섹션 설정 → 섹션 기본값)
     effort: Option<String>,
 }
 
@@ -291,7 +291,7 @@ fn pick_model(home: &Path, model: &str, effort: &str) -> Result<(crate::Choice, 
     let model = Some(model.trim()).filter(|m| !m.is_empty()).map(str::to_string);
     let model = model.or_else(|| ps.models.get(SECTION).cloned()).unwrap_or_default();
     let effort = Some(effort.trim()).filter(|e| !e.is_empty()).map(str::to_string);
-    let effort = effort.or_else(|| ps.efforts.get(SECTION).cloned()).unwrap_or_default();
+    let effort = effort.unwrap_or_else(|| models::effort_name(home, SECTION));
     let mut choice = crate::Choice::default();
     if !model.is_empty() {
         let (p, m) = model
@@ -532,8 +532,8 @@ mod tests {
         let (c, m, e) = pick_model(&home, "", "").unwrap();
         assert_eq!(
             (c.provider, c.model, c.effort, m.as_str(), e.as_str()),
-            (None, None, None, "", ""),
-            "아무것도 없으면 xita 기본"
+            (None, None, Some(models::DEFAULT_EFFORT.to_string()), "", models::DEFAULT_EFFORT),
+            "아무것도 없으면 xita 기본 모델과 섹션 기본 생각 깊이"
         );
         models::apply(&home, &json!({"section": SECTION, "value": "mine/a"})).unwrap();
         models::apply(&home, &json!({"section": SECTION, "effort": "medium"})).unwrap();

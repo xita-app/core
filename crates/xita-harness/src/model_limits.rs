@@ -133,8 +133,10 @@ pub fn apply(cfg: &mut Config, home: &Path) {
  * 변경 이유: xita 에서 Claude 모델을 전부 쓰게 — Fable 이 안 보이던 문제 (소유자 2026-11-14).
  * 영향 범위: claude-cli provider 의 `models` (모델 고르기·자동완성·/models). 그 모델들의 창 크기는 apply 가 같은 규칙으로 올린다.
  */
-/// models.dev 를 받기 전이나 받지 못했을 때의 Claude 목록 (공식 Models overview, 2026-11-14 · 새 모델부터)
+/// models.dev 를 받기 전이나 받지 못했을 때의 Claude 목록 (공식 Models overview, 2026-12-28 · 새 모델부터)
 pub const CLAUDE_MODELS: &[&str] = &[
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-2",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -466,7 +468,7 @@ mod tests {
         let before = models(&load(), "claude-sub");
         assert_eq!(
             before[..4],
-            ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
+            ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2"],
             "설정 목록이 앞 (기본 모델 그대로)"
         );
         for m in CLAUDE_MODELS {

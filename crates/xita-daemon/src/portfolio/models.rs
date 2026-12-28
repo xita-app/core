@@ -50,65 +50,94 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
  *   메뉴 맨 위에서 바로 고를 수 있다. 맞는 모델이 없으면 이유만 보인다. 추천은 보여 주기만 하고 저절로 정하지는 않는다.
  * 변경 이유: 소유자 요청 (2026-11-03) — 섹션 성격에 맞는 모델을 바로 알 수 있게.
  * 영향 범위: `GET /v1/portfolio/models` 응답의 `recommended`·`why`. 저장되는 값과 모델 선택 순서는 그대로. */
-/// (섹션 id, 선호 모델 이름 순서, 이유)
+/* 추천은 계열로 적고 최신을 고른다 (변경, 2026-12-28)
+ * 변경 전 정책: 추천을 모델 이름(claude-opus-5-5 등)으로 적어, 새 버전이 연결돼 있어도 옛 버전을 추천했다.
+ * 변경 후 정책: 계열(`claude-opus`, `qwen-max`)로 적고 연결된 provider 전체에서 그 계열의 가장 높은 버전을 고른다. 버전이 같으면
+ *   provider 순서, 그 안에서는 목록 순서(새 모델부터)다. `-preview`·`-flash` 처럼 이름이 다른 것은 다른 계열이다.
+ * 변경 이유: 모델이 새로 나올 때마다 추천이 뒤처졌다 (사용자 요청 2026-12-28).
+ * 영향 범위: 설정 화면의 추천 표시와, 모델을 안 고른 검수가 쓰는 모델. 직접 고른 섹션 모델은 그대로. */
+/// (섹션 id, 선호 계열 순서, 이유)
 const RECOMMEND: &[(&str, &[&str], &str)] = &[
-    (
-        "judge",
-        &["claude-haiku-5-5", "claude-sonnet-5-5", "glm-5.3", "qwen3.8-flash"],
-        "끝남·불필요 판정만 해서 빠르고 싼 모델로 충분",
-    ),
-    (
-        "reviews",
-        &["claude-sonnet-5-5", "glm-5.3", "qwen3.7-plus", "claude-haiku-5-5"],
-        "리뷰를 읽고 할 일로 옮기는 중간 난도",
-    ),
+    ("judge", &["claude-haiku", "claude-sonnet", "glm", "qwen-flash"], "끝남·불필요 판정만 해서 빠르고 싼 모델로 충분"),
+    ("reviews", &["claude-sonnet", "glm", "qwen-plus", "claude-haiku"], "리뷰를 읽고 할 일로 옮기는 중간 난도"),
     (
         "code_review",
-        // Fable 은 지금 모델(5.2, 2026-11-09)로 — Claude 구독도 이제 Fable 을 목록에 둔다 (model_limits::claude_models)
-        &["claude-opus-5-5", "claude-fable-5-2", "deepseek-v4-pro", "claude-sonnet-5-5", "glm-5.3"],
-        "변경분을 깊게 읽어 결함을 찾아야 해서 최상위급",
+        // 정답을 아는 변경 3개로 잰 순서 (2026-12-28, medium): 결함은 다 찾았고, 문제없는 변경에 낸 사소한 지적은
+        // opus·sonnet 5.6 이 0건, 다른 계열은 1~4건이었다. deepseek-pro 는 느려서 뒤에 둔다. fable 은 재지 않았다
+        &["claude-opus", "claude-sonnet", "claude-fable", "glm", "deepseek-pro"],
+        "변경분을 깊게 읽되 사소한 지적으로 할 일을 늘리지 않아야 해서 최상위급",
     ),
     (
         "issues",
-        &["claude-sonnet-5-5", "glm-5.3", "qwen3.7-plus", "claude-opus-5-5"],
+        &["claude-sonnet", "glm", "qwen-plus", "claude-opus"],
         "이슈가 많아도 묶고 순위 매기는 일이라 중간급이면 충분",
     ),
     (
         "research",
-        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
+        &["claude-opus", "claude-sonnet", "qwen-max", "glm"],
         "문서로 제품 성격을 파악하고 후보를 가려야 해서 상위급",
     ),
     (
         "growth",
-        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
+        &["claude-opus", "claude-sonnet", "qwen-max", "glm"],
         "매출 제안과 스토어 문구의 질이 결과를 좌우해서 상위급",
     ),
-    (
-        "discover",
-        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
-        "아이디어 품질이 모델 따라 크게 갈려서 상위급",
-    ),
-    (
-        "planning",
-        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
-        "기획 대화는 긴 맥락을 다뤄서 상위급",
-    ),
+    ("discover", &["claude-opus", "claude-sonnet", "qwen-max", "glm"], "아이디어 품질이 모델 따라 크게 갈려서 상위급"),
+    ("planning", &["claude-opus", "claude-sonnet", "qwen-max", "glm"], "기획 대화는 긴 맥락을 다뤄서 상위급"),
     (
         "marketing",
-        &["claude-sonnet-5-5", "claude-opus-5-5", "glm-5.3", "qwen3.8-max"],
+        &["claude-sonnet", "claude-opus", "glm", "qwen-max"],
         "문장의 질과 사실 확인이 결과를 좌우하고 렌더 도구를 여러 번 부르는 긴 작업이라 상위급, 비용을 생각해 중상위부터",
     ),
     (
         "review",
-        &["claude-opus-5-5", "glm-5.3", "qwen3.8-max", "deepseek-v4-pro", "claude-sonnet-5-5"],
+        &["claude-opus", "glm", "qwen-max", "deepseek-pro", "claude-sonnet"],
         "가벼운 모델은 틀린 것도 확인했다고 하기 쉬워 최상위급. 만든 모델과 다른 계열이 좋다",
     ),
     (
         "triage",
-        &["claude-opus-5-5", "claude-sonnet-5-5", "qwen3.8-max", "glm-5.3"],
+        &["claude-opus", "claude-sonnet", "qwen-max", "glm"],
         "한 바퀴에 한 번, 합치기·빼기 판단이 결과를 좌우해서 상위급",
     ),
 ];
+
+/// 모델 이름 → (계열, 버전). `claude-opus-5-6` → (`claude-opus`, [5, 6]), `deepseek-v4.1-flash-1214` → (`deepseek-flash`, [4, 1]).
+/// 네 자리 이상 숫자는 날짜라 버전으로 보지 않는다
+fn line_of(model: &str) -> (String, Vec<u32>) {
+    let name = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let (mut words, mut version): (Vec<&str>, Vec<u32>) = (Vec::new(), Vec::new());
+    for part in name.split('-') {
+        let at = part.find(|c: char| c.is_ascii_digit()).unwrap_or(part.len());
+        let (word, digits) = part.split_at(at);
+        let nums: Option<Vec<u32>> = digits.split('.').map(|n| n.parse().ok()).collect();
+        match nums {
+            Some(n) => {
+                if !word.is_empty() && word != "v" {
+                    words.push(word);
+                }
+                if digits.len() < 4 || digits.contains('.') {
+                    version.extend(n);
+                }
+            }
+            None => words.push(part),
+        }
+    }
+    (words.join("-"), version)
+}
+
+/// 연결된 provider 에서 그 계열의 최신 모델 (provider, model)
+fn newest(cfg: &config::Config, line: &str) -> Option<(String, String)> {
+    let mut best: Option<(Vec<u32>, String, String)> = None;
+    for p in &cfg.providers {
+        for m in &p.models {
+            let (l, v) = line_of(m);
+            if l == line && best.as_ref().is_none_or(|(b, ..)| v > *b) {
+                best = Some((v, p.id.clone(), m.clone()));
+            }
+        }
+    }
+    best.map(|(_, p, m)| (p, m))
+}
 
 /* Aside 모델 목록 (새)
  * 변경 전 정책: Aside 모델은 글자로 직접 적어야 했다.
@@ -116,6 +145,8 @@ const RECOMMEND: &[(&str, &[&str], &str)] = &[
  * 변경 이유: 소유자 요청 — Aside 모델도 고를 수 있게. aside CLI 에는 모델 목록 명령이 없어 데몬이 목록을 든다.
  * 영향 범위: 설정 화면의 Aside 모델 칸. `aside exec --model` 에 넘기는 값의 형식은 그대로. */
 pub const ASIDE_MODELS: &[&str] = &[
+    "aside/claude-sonnet-5-6",
+    "aside/claude-opus-5-6",
     "aside/claude-sonnet-5",
     "aside/claude-opus-5-5",
     "aside/claude-fable-5-1",
@@ -128,8 +159,13 @@ pub const ASIDE_MODELS: &[&str] = &[
     "aside/glm-5.3",
     "aside/kimi-k2.7-code",
 ];
+/* 웹 조사 추천 (변경, 2026-12-29)
+ * 변경 전 정책: Sonnet 5 를 추천했다.
+ * 변경 후 정책: Sonnet 5.6 을 추천하고, 목록에 Sonnet·Opus 5.6 을 더했다. 전에 고를 수 있던 모델은 그대로 남는다.
+ * 변경 이유: Aside 가 5.6 을 준다 (사용자 요청 2026-12-29). Aside 는 모르는 모델 이름에도 오류 없이 답하므로, 새 이름은 Aside 의 제공 목록에서 확인하고 넣는다.
+ * 영향 범위: 설정 화면의 Aside 추천 표시와 모델 칸. 저장된 값은 바꾸지 않는다. */
 /// 웹 조사 추천 — 페이지를 여러 번 오가는 긴 조사라 속도와 품질의 균형
-pub const ASIDE_RECOMMENDED: &str = "aside/claude-sonnet-5";
+pub const ASIDE_RECOMMENDED: &str = "aside/claude-sonnet-5-6";
 
 /// 직접 입력 안내 (예시는 `aside exec --help` 의 공식 예시 형식)
 pub const ASIDE_MODEL_HINT: &str =
@@ -155,15 +191,11 @@ fn recommend(cfg: Option<&config::Config>, section: &str) -> (Option<String>, &'
     let Some((_, prefs, why)) = RECOMMEND.iter().find(|(id, ..)| *id == section) else {
         return (None, "");
     };
-    let pick = cfg.and_then(|cfg| {
-        prefs.iter().find_map(|m| {
-            cfg.providers.iter().find(|p| p.models.iter().any(|x| x == m)).map(|p| format!("{}/{m}", p.id))
-        })
-    });
-    (pick, why)
+    let pick = cfg.and_then(|cfg| prefs.iter().find_map(|l| newest(cfg, l)));
+    (pick.map(|(p, m)| format!("{p}/{m}")), why)
 }
 
-/// 모델 계열 (`claude-opus-5-5` → `claude`, `qwen3.8-max` → `qwen`)
+/// 만든 회사가 같은 묶음 (`claude-opus-5-5` → `claude`, `qwen3.8-max` → `qwen`)
 fn family(model: &str) -> String {
     let name = model.rsplit('/').next().unwrap_or(model);
     name.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase()
@@ -172,9 +204,7 @@ fn family(model: &str) -> String {
 /// 섹션 선호 순서에서 `made` 와 계열이 다른 연결된 모델
 pub fn other_family(cfg: &config::Config, section: &str, made: &str) -> Option<(String, String)> {
     let (_, prefs, _) = RECOMMEND.iter().find(|(id, ..)| *id == section)?;
-    prefs.iter().filter(|m| family(m) != family(made)).find_map(|m| {
-        cfg.providers.iter().find(|p| p.models.iter().any(|x| x == m)).map(|p| (p.id.clone(), (*m).to_string()))
-    })
+    prefs.iter().filter(|l| family(l) != family(made)).find_map(|l| newest(cfg, l))
 }
 
 /// 자동 조사와 상관없이 도는 섹션 — 자동 조사를 꺼도 켜져 있고, 스위치로 따로 끈다. (id, 모델을 안 골랐을 때의 말)
@@ -220,8 +250,31 @@ pub fn section_model(home: &Path, section: &str) -> Option<(String, String)> {
  *   호출자가 모델이나 effort 를 직접 고르면 그쪽이 먼저다.
  * 변경 이유: 일마다 알맞은 깊이가 다르고, 상위 모델을 필요한 만큼만 쓰게 (사용자 요청 2026-12-23).
  * 영향 범위: 값을 정한 섹션만. 없으면 전과 같다. */
+/* 섹션 기본 생각 깊이 (변경, 2026-12-28)
+ * 변경 전 정책: 정하지 않은 섹션은 채팅에서 마지막에 쓴 값을 따랐다. 채팅을 high 로 쓰면 단순 판정까지 high 로 돌았다.
+ * 변경 후 정책: 정하지 않은 섹션은 섹션 기본값을 쓴다 — 할 일 정리는 low, 나머지는 medium. 직접 정한 값이 먼저다. 기획 위저드도
+ *   이 값을 쓴다(전에는 설정에서 정해도 쓰지 않았다). 그 기획에서 따로 고른 값이 있으면 그것이 먼저다.
+ * 변경 이유: 정답을 아는 문제로 재니 low·medium·high 가 결함을 똑같이 찾았다. 최신 Claude 의
+ *   공식 권장값도 medium 이다 (사용자 요청 2026-12-28).
+ * 영향 범위: 자가 관리·기획·마케팅·검수·조언의 생각 깊이. 채팅과 작업 터미널은 그대로. */
+pub const DEFAULT_EFFORT: &str = "medium";
+
+/// 섹션 기본값
+pub fn default_effort(section: &str) -> &'static str {
+    match section {
+        "judge" => "low",
+        _ => DEFAULT_EFFORT,
+    }
+}
+
+/// 섹션에 쓸 생각 깊이 (정한 값 → 섹션 기본값)
+pub fn effort_name(home: &Path, section: &str) -> String {
+    let set = settings::load(home).portfolio.efforts.get(section).cloned();
+    set.filter(|e| xita_llm::Effort::parse(e).is_some()).unwrap_or_else(|| default_effort(section).to_string())
+}
+
 pub fn section_effort(home: &Path, section: &str) -> Option<xita_llm::Effort> {
-    settings::load(home).portfolio.efforts.get(section).and_then(|e| xita_llm::Effort::parse(e))
+    xita_llm::Effort::parse(&effort_name(home, section))
 }
 
 /// 섹션 모델 → 분석 모델(기본) → 모델 대체 순서. 같은 모델은 한 번만 묻는다
@@ -232,7 +285,7 @@ pub async fn ask_section(home: &Path, section: &str, system: &str, user: String)
 /* 고른 모델·effort 로 묻기 (새, 2026-11-19)
  * 변경 전 정책: 섹션 모델 → 분석 모델 → 대체 순서만 있고, 호출자가 모델·effort 를 정할 수 없었다.
  * 변경 후 정책: provider·model 을 주면 그것만 쓴다(실패하면 다른 모델로 몰래 바꾸지 않고 오류를 돌려준다).
- *   effort 는 주면 그대로, 비면 xita 기본값(마지막에 쓴 값 → provider 기본). 안 주면 전과 같은 체인.
+ *   effort 는 주면 그대로, 모델만 고르고 비우면 섹션 값(→ 섹션 기본값, 2026-12-28). 안 주면 전과 같은 체인.
  * 변경 이유: 할 일 자동정리에서 모델·effort 를 골라 시킬 수 있게 (사용자 처리메모 1, 2026-11-19).
  * 영향 범위: 값을 넘기는 호출만. ask_section 은 빈 값이라 전과 같다. */
 pub async fn ask_section_with(
@@ -244,13 +297,12 @@ pub async fn ask_section_with(
     model: &str,
     effort: &str,
 ) -> Result<String, String> {
-    let e = xita_llm::Effort::parse(effort.trim());
+    let e = xita_llm::Effort::parse(effort.trim()).or_else(|| section_effort(home, section));
     let picked = (!provider.trim().is_empty() || !model.trim().is_empty())
         .then(|| (provider.trim().to_string(), model.trim().to_string()));
     if let Some((p, m)) = picked {
         return ask_effort(home, Some(p), Some(m), e, system, user).await;
     }
-    let e = e.or_else(|| section_effort(home, section));
     let cfg = config::load(&layers(home)).map_err(|e| e.to_string())?;
     let mut targets: Vec<Option<(String, String)>> = Vec::new();
     if let Some(m) = section_model(home, section) {
@@ -398,7 +450,7 @@ fn models_json(home: &Path) -> Value {
             json!({"id": id, "label": label, "hint": hint, "value": s.models.get(*id).cloned().unwrap_or_default(),
                    "recommended": recommended, "why": why, "toggle": !ALWAYS_ON.contains(id),
                    "follow": STANDALONE.iter().find(|(i, _)| i == id).map(|(_, f)| *f),
-                   "effort": s.efforts.get(*id).cloned().unwrap_or_default(),
+                   "effort": s.efforts.get(*id).cloned().unwrap_or_default(), "default_effort": default_effort(id),
                    "enabled": !s.sections_off.iter().any(|x| x == id)})
         })
         .collect();
@@ -418,7 +470,7 @@ async fn models_get(State(st): State<Shared>) -> Json<Value> {
     Json(models_json(&st.home))
 }
 
-/// `{section, value}` (빈 값은 분석 모델 따름), `{section, effort}` (빈 값은 마지막에 쓴 값), `{section, enabled}`, `{auto_research}` 또는 `{aside: {enabled?, model?, effort?}}`
+/// `{section, value}` (빈 값은 분석 모델 따름), `{section, effort}` (빈 값은 섹션 기본값), `{section, enabled}`, `{auto_research}` 또는 `{aside: {enabled?, model?, effort?}}`
 pub fn apply(home: &Path, body: &Value) -> Result<(), String> {
     if let Some(on) = body["auto_research"].as_bool() {
         return settings::update(home, |s| s.portfolio.auto_research = (!on).then_some(false)).map(|_| ());
@@ -520,6 +572,25 @@ mod tests {
     }
 
     #[test]
+    fn model_names_split_into_line_and_version() {
+        for (name, line, version) in [
+            ("claude-opus-5-6", "claude-opus", vec![5, 6]),
+            ("claude-opus-4-5-20251101", "claude-opus", vec![4, 5]),
+            ("glm-5.4", "glm", vec![5, 4]),
+            ("glm-5.3-flash", "glm-flash", vec![5, 3]),
+            ("qwen4-max", "qwen-max", vec![4]),
+            ("qwen4-max-preview", "qwen-max-preview", vec![4]),
+            ("deepseek-v4.1-flash-1214", "deepseek-flash", vec![4, 1]),
+            ("deepseek-v4-pro-0813", "deepseek-pro", vec![4]),
+            ("z-ai/glm-5.3", "glm", vec![5, 3]),
+            ("qwen4-35b-a3b-agent", "qwen-35b-a3b-agent", vec![4]),
+            ("big-pickle", "big-pickle", vec![]),
+        ] {
+            assert_eq!(line_of(name), (line.to_string(), version), "{name}");
+        }
+    }
+
+    #[test]
     fn sections_and_aside_settings() {
         let home = std::env::temp_dir().join(format!("xita-pf-models-{}", xita_domain::store::uniq_suffix()));
         assert!(apply(&home, &json!({"section": "nope", "value": ""})).is_err());
@@ -542,11 +613,15 @@ mod tests {
         assert!(apply(&home, &json!({"section": "growth", "effort": "turbo"})).is_err());
         apply(&home, &json!({"section": "growth", "effort": "medium"})).unwrap();
         assert_eq!(section_effort(&home, "growth"), Some(xita_llm::Effort::Medium));
-        assert_eq!((section_effort(&home, "research"), section_model(&home, "growth")), (None, None));
+        assert_eq!(section_model(&home, "growth"), None);
         let growth = models_json(&home)["sections"].as_array().unwrap().iter().find(|s| s["id"] == "growth").cloned();
-        assert_eq!(growth.unwrap()["effort"], "medium");
+        let growth = growth.unwrap();
+        assert_eq!((growth["effort"].as_str(), growth["default_effort"].as_str()), (Some("medium"), Some("medium")));
         apply(&home, &json!({"section": "growth", "effort": ""})).unwrap();
-        assert_eq!(section_effort(&home, "growth"), None);
+        // 안 정하면 채팅에서 마지막에 쓴 값이 아니라 섹션 기본값 (2026-12-28)
+        settings::update(&home, |s| s.effort = Some("max".into())).unwrap();
+        assert_eq!(section_effort(&home, "growth"), Some(xita_llm::Effort::Medium));
+        assert_eq!(section_effort(&home, "judge"), Some(xita_llm::Effort::Low));
         assert!(SECTION_EFFORTS.iter().all(|e| xita_llm::Effort::parse(e).is_some()));
         assert!(apply(&home, &json!({"aside": {"effort": "turbo"}})).is_err());
         // 직접 입력: 모델 id · provider/모델 id 만, 틀리면 예시와 함께 거절 (2026-12-09)
@@ -603,6 +678,17 @@ mod tests {
             |id: &str| v["sections"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()["recommended"].clone();
         assert_eq!(rec("code_review"), "mine/claude-opus-5-5");
         assert_eq!(rec("judge"), "mine/claude-haiku-5-5");
+        // 새 버전이 어느 provider 에 있든 그것을 추천한다. 미리보기·다른 등급은 섞지 않는다 (2026-12-28)
+        std::fs::write(
+            home.join("config.toml"),
+            "[[providers]]\nid = \"old\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"claude-opus-5-5\", \"claude-opus-5\", \"glm-5.4-flash\"]\ntimeout_secs = 5\n\n[[providers]]\nid = \"new\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"claude-opus-4-8\", \"claude-opus-5-6\", \"claude-opus-6-preview\", \"glm-5.3\"]\ntimeout_secs = 5\n",
+        )
+        .unwrap();
+        let v = models_json(&home);
+        let rec =
+            |id: &str| v["sections"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()["recommended"].clone();
+        assert_eq!(rec("code_review"), "new/claude-opus-5-6");
+        assert_eq!(rec("judge"), "new/glm-5.3");
         assert_eq!(v["aside"]["recommended"], ASIDE_RECOMMENDED);
         assert!(ASIDE_MODELS.contains(&ASIDE_RECOMMENDED));
         let _ = std::fs::remove_dir_all(&home);

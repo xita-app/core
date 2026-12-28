@@ -549,7 +549,12 @@ async fn ai_turn(
         None => (None, None),
     });
     targets.extend(xita_harness::settings::fallback_chain(&cfg, home).into_iter().map(|(p, m)| (Some(p), Some(m))));
-    let effort = p.effort.as_deref().and_then(xita_llm::Effort::parse);
+    // 이 기획에서 고른 값 → 설정의 기획 위저드 값 → 섹션 기본값 (portfolio::models::default_effort 주석)
+    let effort = p
+        .effort
+        .as_deref()
+        .and_then(xita_llm::Effort::parse)
+        .or_else(|| crate::portfolio::models::section_effort(home, "planning"));
     for (prov, model) in targets {
         let Ok(sel) = xita_harness::select(&cfg, prov.as_deref(), model.as_deref(), None) else { continue };
         if sel.provider.is_empty() {

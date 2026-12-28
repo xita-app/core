@@ -975,7 +975,8 @@ async fn ask(
     system: &str,
     user: String,
 ) -> Result<String, String> {
-    ask_effort(home, provider, model, None, system, user).await
+    // 조언도 섹션처럼 채팅에서 마지막에 쓴 값을 따르지 않는다 (models::default_effort 주석)
+    ask_effort(home, provider, model, xita_llm::Effort::parse(models::DEFAULT_EFFORT), system, user).await
 }
 
 /* AI 호출에 effort (새, 2026-11-19)

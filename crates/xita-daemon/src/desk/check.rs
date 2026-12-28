@@ -167,7 +167,7 @@ pub async fn review(
         .map(|cfg| verify::resolve_effective(&cfg.verification, &b.dir).checks.into_values().collect())
         .unwrap_or_default();
     let input = prompt(title, request, b, e, &checks);
-    let effort = settings::load(&st.home).portfolio.efforts.get(SECTION).cloned();
+    let effort = Some(models::effort_name(&st.home, SECTION));
     let mut why = String::new();
     for (provider, model) in pick(&st.home, made) {
         let by = format!("{provider}/{model}");

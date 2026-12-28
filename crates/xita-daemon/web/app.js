@@ -3181,7 +3181,7 @@ function sectionModelsCard(sm, providers) {
       const on = x.enabled !== false && (free || !x.toggle)
       return `<div class="list-row sec-row"><div class="main"${on ? '' : ' style="opacity:.5"'}><div class="title">${esc(x.label)}</div><div class="meta">${esc(x.hint || '')}</div>${recLine(x.recommended, x.value || '', x.why)}</div>
       <div class="sec-ctrl${sm.efforts ? ' sec-ctrl-aside' : ''}"><select name="sec:${esc(x.id)}" data-cur="${esc(x.value || '')}">${opts(x.value || '', x.recommended, x.follow)}</select>
-      ${sm.efforts ? `<select name="eff:${esc(x.id)}" data-cur="${esc(x.effort || '')}" aria-label="${esc(x.label)} 생각 깊이">${effortOptions({ efforts: sm.efforts, value: x.effort || '', defaultLabel: '생각 깊이: 기본' })}</select>` : ''}
+      ${sm.efforts ? `<select name="eff:${esc(x.id)}" data-cur="${esc(x.effort || '')}" aria-label="${esc(x.label)} 생각 깊이">${effortOptions({ efforts: sm.efforts, value: x.effort || '', defaultLabel: `생각 깊이: 기본${x.default_effort ? ` (${x.default_effort})` : ''}` })}</select>` : ''}
       ${x.toggle ? `<input type="checkbox" class="switch" data-act="sec-on" data-id="${esc(x.id)}" aria-label="${esc(x.label)}" ${x.enabled !== false ? 'checked' : ''} ${free ? '' : 'disabled'}>` : '<span class="switch-gap"></span>'}</div></div>`
     }).join('')}
       <div class="list-row"><div class="main"><div class="title">웹 조사는 Aside 로</div>

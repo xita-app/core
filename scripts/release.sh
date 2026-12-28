@@ -70,12 +70,36 @@ TAG="v$RELEASE"
 SHA="$(git rev-parse HEAD)"
 echo "› $TAG ($(git log -1 --format='%h %s'))"
 
-cargo test --locked --quiet
+# 시험·빌드를 겹쳐 돌린다 (2026-12-28)
+# 변경 전 정책: 시험 → 맥 빌드 → 리눅스 arm64 → amd64 → core 게시 → 앱 시험 → 앱 묶기를 차례로 했다 (18분쯤).
+# 변경 후 정책: 리눅스 빌드는 뒤에서 먼저 시작하고, 그동안 core 시험 → 맥 빌드 → 앱 시험을 한다. 시험은 같은 소스가 이미 통과했으면
+#   건너뛴다 (scripts/test.sh). 하나라도 실패하면 아무것도 올리지 않는다.
+# 변경 이유: 릴리스 시간을 줄이고, 앱 시험이 core 게시 뒤에 실패해 core 만 나가는 일을 막는다 (사용자 요청 2026-12-28).
+# 영향 범위: 단계의 순서뿐이다. 올리는 파일은 같다.
+DIST="$(mktemp -d)"
+LINUX_PID=""
+cleanup() {
+	if [[ -n "$LINUX_PID" ]]; then
+		kill "$LINUX_PID" 2>/dev/null || true
+		for arch in "${LINUX[@]}"; do docker kill "xita-linux-$arch" >/dev/null 2>&1 || true; done
+	fi
+	rm -rf "$DIST"
+}
+trap cleanup EXIT
+if [[ ${#LINUX[@]} -gt 0 ]]; then
+	XITA_RELEASE="$RELEASE" scripts/build-linux.sh "$DIST/linux" "${LINUX[@]}" >"$DIST/linux.log" 2>&1 &
+	LINUX_PID=$!
+	echo "› 리눅스 빌드 시작 (뒤에서): ${LINUX[*]}"
+fi
+
+scripts/test.sh
 # option_env!("XITA_RELEASE") 가 바뀌면 cargo 가 다시 빌드한다
 XITA_RELEASE="$RELEASE" cargo build --locked --release -p xita-cli -p xita-daemon
+echo "✓ 맥 빌드"
+if [[ "${XITA_SKIP_DESKTOP:-}" != 1 && -x "$DESKTOP/scripts/test.sh" ]]; then
+	"$DESKTOP/scripts/test.sh"
+fi
 
-DIST="$(mktemp -d)"
-trap 'rm -rf "$DIST"' EXIT
 cp target/release/xita target/release/xitad "$DIST/"
 codesign --force --timestamp=none -s "$IDENTITY" -i app.xita.cli "$DIST/xita"
 codesign --force --timestamp=none -s "$IDENTITY" -i app.xita.xitad "$DIST/xitad"
@@ -83,8 +107,14 @@ codesign --force --timestamp=none -s "$IDENTITY" -i app.xita.xitad "$DIST/xitad"
 tar -czf "$DIST/$ASSET" -C "$DIST" xita xitad
 (cd "$DIST" && shasum -a 256 "$ASSET" > "$ASSET.sha256")
 FILES=("$DIST/$ASSET" "$DIST/$ASSET.sha256")
-if [[ ${#LINUX[@]} -gt 0 ]]; then
-	XITA_RELEASE="$RELEASE" scripts/build-linux.sh "$DIST/linux" "${LINUX[@]}"
+if [[ -n "$LINUX_PID" ]]; then
+	echo "› 리눅스 빌드를 기다린다"
+	if ! wait "$LINUX_PID"; then
+		tail -40 "$DIST/linux.log" >&2
+		die "리눅스 빌드 실패"
+	fi
+	LINUX_PID=""
+	grep -E '^(›|✓)|Finished' "$DIST/linux.log" || true
 	for arch in "${LINUX[@]}"; do
 		FILES+=("$DIST/linux/xita-linux-$arch.tar.gz" "$DIST/linux/xita-linux-$arch.tar.gz.sha256")
 	done

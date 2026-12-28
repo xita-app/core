@@ -30,11 +30,16 @@ OUT="$(cd "$OUT" && pwd)"
 ENVS=(-e CARGO_TARGET_DIR=/target)
 [[ -n "${XITA_RELEASE:-}" ]] && ENVS+=(-e "XITA_RELEASE=$XITA_RELEASE")
 
-for arch in "${ARCHS[@]}"; do
-	case "$arch" in arm64 | amd64) ;; *) die "모르는 아키텍처: $arch (arm64 · amd64)" ;; esac
-	asset="xita-linux-$arch.tar.gz"
+# 아키텍처끼리 동시에 빌드한다 (2026-12-28)
+# 변경 전 정책: arm64 가 끝난 뒤 amd64 를 빌드했다 (합쳐 7분쯤).
+# 변경 후 정책: 함께 빌드하고 출력은 아키텍처별 파일로 받아 끝난 뒤 차례로 보인다. 컨테이너에 이름을 붙여, 같은 캐시를 쓰는 빌드 둘이
+#   겹쳐 돌지 않고(뒤에 온 쪽이 실패한다) release.sh 가 멈출 때 함께 끌 수 있다.
+# 변경 이유: 릴리스 시간을 줄인다 (사용자 요청 2026-12-28).
+# 영향 범위: 빌드 순서와 출력 모양. 결과 파일은 같다.
+build() {
+	local arch="$1" asset="xita-linux-$1.tar.gz"
 	echo "› 리눅스 $arch ($IMAGE)"
-	docker run --rm --platform "linux/$arch" \
+	docker run --rm --name "xita-linux-$arch" --platform "linux/$arch" \
 		-v "$ROOT:/src:ro" -v xita-linux-cargo:/usr/local/cargo/registry -v "xita-linux-$arch-target:/target" -v "$OUT:/out" \
 		"${ENVS[@]}" -w /src "$IMAGE" sh -euc '
 			apk add --no-cache musl-dev binutils >/dev/null
@@ -48,7 +53,24 @@ for arch in "${ARCHS[@]}"; do
 			"$b/xita" --version
 			"$b/xitad" --version
 			tar -czf "/out/$1" -C "$b" xita xitad
-		' sh "$asset"
-	(cd "$OUT" && shasum -a 256 "$asset" >"$asset.sha256")
+		' sh "$asset" || return 1
+	(cd "$OUT" && shasum -a 256 "$asset" >"$asset.sha256") || return 1
 	echo "✓ $OUT/$asset"
+}
+
+for arch in "${ARCHS[@]}"; do
+	case "$arch" in arm64 | amd64) ;; *) die "모르는 아키텍처: $arch (arm64 · amd64)" ;; esac
 done
+LOGS="$(mktemp -d)"
+trap 'rm -rf "$LOGS"' EXIT
+PIDS=()
+for arch in "${ARCHS[@]}"; do
+	build "$arch" >"$LOGS/$arch" 2>&1 &
+	PIDS+=("$!")
+done
+FAILED=""
+for i in "${!ARCHS[@]}"; do
+	wait "${PIDS[$i]}" || FAILED+=" ${ARCHS[$i]}"
+	cat "$LOGS/${ARCHS[$i]}"
+done
+[[ -z "$FAILED" ]] || die "리눅스 빌드 실패:$FAILED"

@@ -256,13 +256,14 @@ PUT body 는 `settings` 객체 또는 `{settings: {...}}` (보낸 키만 바꾼�
 
 ### 섹션별 모델 (`/v1/portfolio/models`)
 
-- `GET` → `{base: "provider/model"|null, auto_research, efforts, sections: [{id, label, hint, value, effort, recommended, why, toggle, enabled}], aside: {installed, enabled, model, effort, efforts, models, recommended}}`
+- `GET` → `{base: "provider/model"|null, auto_research, efforts, sections: [{id, label, hint, value, effort, recommended, why, toggle, enabled, follow}], aside: {installed, enabled, model, effort, efforts, models, recommended}}`
 - `recommended` 는 섹션마다 정한 선호 순서(예: 코드 리뷰 claude-opus-5-5 → claude-fable-5-2 → deepseek-v4-pro …)에서 연결된 provider 에 있는 첫 모델 (`provider/model`, 없으면 null), `why` 는 그 이유. 보여 주기만 하고 저절로 정하지 않는다.
 - `aside.models` 는 Aside 가 주는 모델(`aside/<id>`) 목록, `aside.recommended` 는 웹 조사 추천(`aside/claude-sonnet-5`). aside CLI 에 목록 명령이 없어 데몬이 목록을 든다.
 - `PUT {section, value}` → 그 섹션 모델 (`value` 는 있는 `provider/model`, 빈 값은 분석 모델 따름). `PUT {aside: {enabled?, model?, effort?}}` → Aside 설정. 응답은 GET 과 같다.
 - `PUT {section, effort}` → 그 섹션의 생각 깊이 (`low`·`medium`·`high`·`xhigh`·`max`, settings.toml `[portfolio.efforts]`). 빈 값은 마지막에 쓴 값. 섹션 모델·분석 모델·대체 모델에 모두 적용하고, 모델이 지원하지 않으면 한 단계씩 낮춘다.
 - `PUT {section, enabled}` → 섹션 켜기·끄기 (settings.toml `[portfolio] sections_off`, `toggle: false` 인 기획 위저드는 안 됨). `PUT {auto_research}` → 자동 조사 전체 (`auto_research = false` 면 섹션 전부와 크래시·조언 제안을 쉬고 출시·버전 맞추기만).
 - 섹션 모델 → 분석 모델 → 모델 대체 순서로 묻는다 (같은 모델은 한 번). 기획 위저드는 `planning` 섹션.
+- `review`(검수)는 자동 조사와 상관없이 도는 섹션이다. `follow` 는 모델을 안 골랐을 때 화면에 보일 말이고(다른 섹션은 null), 이 값이 있으면 `auto_research` 가 꺼져도 켜진 것으로 본다. 안 고르면 분석 모델이 아니라 만든 모델과 계열이 다른 연결된 모델을 쓰고, 없으면 같은 모델의 새 세션을 쓴다. 고른 모델이 있으면 그것만 쓴다.
 
 ### AdMob 연결 (OAuth 동의)
 
@@ -333,6 +334,8 @@ xita cli `xita connect` · `/models` 와 같은 코드(`xita_harness::connect`)�
 - 보고함(`GET /v1/desk`)이 이 기록을 나누는 법(2026-12-22): 자동 조사가 만든 제안(`kind: new` 이면서 `by: autopilot:*`, `kind: idea`)은 `decide` 의 제안 카드로 온다(할 일이 아이디어 단계인 동안, 최근 14일). 바뀐 것 없는 판정과 결함 없는 코드 리뷰는 빼고, 나머지는 `log` 의 `type: record` 로 온다. `log` 는 확인을 요구하지 않고 어떤 숫자에도 세지 않으며 14일 뒤 저절로 빠진다. 새 제안은 앱별로 모두 묶어 매출에 가까운 종류·영향이 큰 앱부터 5개 앱까지 `decide` 에, 나머지 앱은 `backlog` 에 준다(한 앱의 제안은 갈라지지 않는다). `counts.decide` 는 앱(제품 없는 제안은 한 장) 수다. `apps: [{product, headline, summary, at, by, shown, items: [{id, note, also}], dropped: [{id, title, reason}]}]` 는 정리 담당(섹션 `triage`)이 앱마다 취합한 최종 보고다. 자가 관리 한 바퀴·AI 분석·할 일 정리가 끝날 때 아직 정하지 않은 제안 전부(조언 포함)를 모아 만들고 `monitor/briefs.json` 에 둔다. 제안 구성이 그대로인 앱은 다시 묻지 않는다. 보고가 없거나 실패하면 `headline` 없이 묶기만 하고, 보고 뒤에 온 제안은 뒤에 붙는다. 진행 관리(`work`, high 제외)·영향 낮은 배포 안내·제목이 '점검·확인·모니터링'으로 끝나는 제안은 올리지 않는다. `reports` 에는 실패했거나 보고의 '남은 일'에 소유자가 정할 것이 있는 처리만 남고, 나머지는 스스로 `done` 이 된다. 카드에는 `expected`·`metric` 이 붙는다. 제품 없는 새 제품 제안에는 메모 본문 전체가 `detail`(markdown, 없으면 칸이 없다)로 붙는다(2026-12-28, 저장하지 않고 줄 때마다 메모에서 읽는다). `outcomes: [{change, product, title, kind, metric, shipped, days, measure: visitors|acquisitions|orders|ad_usd, verdict: better|worse|same|unclear|measuring, before?, after?}]` 는 나간 제안의 앞뒤 같은 기간(7~28일) 수치, `paused` 는 자동 조사가 꺼져 있는지다.
 - 승인과 실행: `POST /v1/desk/advice/{id}` `{action: "process", ship: true}` 는 커밋·푸시·스토어 문구 업로드(이미지 제외)·프로덕션 배포(심사 제출)까지 승인한다. 처리 세션은 바깥 작업이 막힌 채로 돌고, 보고 끝의 `ship` 블록(`push`·`listing`·`deploy`·`notes_ko`·`notes_en`)에 적은 것만 턴이 성공했을 때 데몬이 올린다. 순서는 버전 번호 커밋(숫자로 적힌 versionCode 만) → 푸시 → 스토어 문구 → 배포이고, 앞이 실패하면 뒤는 하지 않는다. `deploy` 는 푸시를 포함한다. 푸시는 제품 저장소마다 지금 브랜치를 올리고(전에 밀린 커밋 포함) 강제로 밀지 않는다. 원격이 없는 저장소는 건너뛴다. 커밋하지 않은 변경이 있거나 앱 이름에 가격·홍보 문구가 있으면 올리지 않고 실패로 보고한다. 스토어 문구나 앱이 나가면 할 일에 `live_at` 을 적는다(푸시만 했으면 적지 않는다). `ship` 이 없으면 이 컴퓨터의 커밋까지만. xita 웹이 꺼져 있으면 `ship` 은 같은 맥에서만 받는다. 가격 변경·유료 광고·외부 게시는 하지 않고 초안을 남은 일에 적는다
 - 같은 제품은 한 번에(2026-12-23): `POST /v1/desk/approve` `{ids, later?, drop?, ship?}` 는 고른 제안을 모두 줄에 넣고 보고함을 돌려준다(`ship` 이 없으면 `true`, `false` 면 작업만). `later` 의 제안('모두 나중에')은 지우지 않고 30일 뒤 다시 올린다. `drop` 의 제안(앱 보고에서 체크를 뺀 것, 2026-12-24)은 삭제(`reason: unneeded`)하고 카드의 삭제처럼 만들어 둔 아이디어 할 일을 취소한다(하나라도 맡기거나 지울 수 없으면 아무것도 바꾸지 않는다: `DESK_UNKNOWN`·`DESK_BUSY`, 비면 `DESK_EMPTY`). 처리를 시작할 때 같은 제품에서 같은 범위로 맡긴(`queued`) 제안만 하나로 모은다. 이미 보고된 제안은 모으지 않고 자기 보고로 남는다(2026-12-24). 작업·검증·배포·보고는 한 번이다. 카드에는 `with: [{id, title, why, action, report}]`(함께 처리한 제안), `ship`, `pending` 이 붙고, 모인 제안은 따로 나오지 않으며 대표의 상태(확인·삭제·되살리기 등)를 따라간다. 처리 중에 같은 제품을 더 승인하면 먼저 끝난 것의 푸시·배포를 미뤘다가(`pending: true`) 줄의 마지막 처리가 성공할 때 합쳐 한 번만 내보낸다. 출시 노트는 같은 줄을 빼고 언어마다 500자까지 합친다. 마지막 처리가 실패하거나 멈추면 남겨 두고, 다음 처리나 '다시 처리'가 성공할 때 함께 나간다. '다시 처리'는 처음 맡긴 범위 그대로다
+- 검수(2026-12-28): 처리 턴이 성공하고 제품 저장소의 코드가 바뀌었으면, 새 세션이 원래 요청과 변경분만 받아(만든 쪽 말은 주지 않는다) 검증 명령을 돌리고 확인한다. 재현 방법이 있는 문제만 불합격이고 나머지는 보고의 `## 검수` 에 참고로 남는다. 불합격이면 만든 세션에 돌려보내 고치고 다시 검수한다(2번까지). 그래도 남으면 `## 남은 일 (검수)` 로 남기고, `ship` 이어도 내보내지 않고 실패로 보고한다. 검수 모델이 답하지 못하면 `검수하지 못했습니다` 라고만 적고 처리는 전처럼 이어진다. 섹션 `review` 를 끄면 하지 않는다
+- 저장소가 겹칠 때(2026-12-28): 같은 저장소에서 다른 작업(작업 터미널의 도는 턴)이 돌고 있으면 분리 폴더(`/v1/worktrees`)를 만들어 바로 처리하고, 보고에 `## 남은 일 (합치기)` 를 남긴다. 바뀐 것이 없으면 분리 폴더를 지운다. `ship` 인 처리와 논의 세션을 잇는 처리, 분리 폴더를 만들 수 없는 저장소는 차례를 기다린다(30분까지, 넘으면 실패 보고). 안 합친 분리 폴더가 있는 제안을 `ship` 으로 맡기면 시작하지 않고 먼저 합치라고 알린다
 - `ship` 블록은 그 처리의 답 전체에서 가장 나중 것을 쓰고, 모두 `false` 면 취소다. 대화 화면은 블록을 한 줄 글로 보인다. Android 앱이 없는 제품은 `deploy` 여도 푸시까지만 하고 배포를 남은 일로 알린다
 - 제안 카드의 '할 일로'는 이미 있는 할 일을 소유자 것으로 올리고, 삭제는 그 할 일을 취소, 다시 꺼내기는 되살린다
 - `POST /v1/portfolio/tidy` body `{provider, model, effort, instruction, product}` (모두 선택, 빈 값 = xita 기본값·전체 제품) → **할 일 정리만** 뒤에서 시작한다. 수집·리뷰·조사 없이 마지막 값으로 판정하되 하루 제한(`JUDGE_HOURS`)을 건너뛰고, 고른 모델·effort 와 추가 지시(`owner_instruction`)를 판정에 싣는다. `product` 를 주면 그 제품만. 응답은 `GET /v1/portfolio/autopilot` 과 같은 모양이고 `running` 도 같이 쓴다(한 바퀴와 겹치지 않는다). 이동은 같은 journal 경로라 `autopilot/undo` 로 되돌릴 수 있고 `recent` 에 `judge`·`move` 로 쌓인다. 설정 `[autopilot] enabled` 와 무관하게 돈다(사람이 누른 것). AI 판정 전에 위 마친 일 규칙 정리를 먼저 하므로 모델이 없어도 그 부분은 된다(결과에 `closed`). xita 데스크탑·xita 웹의 '할 일'·'보고함' 자동정리 버튼은 입력 시트 없이 빈 본문으로 부른다(2026-12-09).
@@ -427,9 +430,19 @@ workspace 문서를 읽는다 (옛 웹 콘솔 문서 화면 이식). 쓰기는 `
 
 xita 데스크탑 '작업 시작'이 쓴다. 데몬이 PTY 에서 로그인 셸을 거쳐 `xita chat [-p provider -m model -e effort] "/work <change>"` 를 띄운다 (`command` 를 주면 그 명령 줄). `instruction` 을 주면 `/work <change> <지침 한 줄>` 로 합쳐 나간다(2000자 제한). 할 일마다 하나 — 살아 있는 실행이 있으면 `existing: true` 로 그것을 돌려준다. 끝난 실행은 닫을 때까지 목록에 남는다. 같은 맥은 늘, 다른 기기는 토큰 + xita 웹이 켜져 있을 때 (`/v1/dev` 와 같은 규칙). 실행 목록은 `$XITA_HOME/runs.json` 에 남아 데몬이 다시 뜨면 끝나지 않은 실행을 같은 id 로 이어 띄운다 (xita 는 할 일의 `agent_session` 을 `-s` 로).
 
-- `GET /v1/runs` → `{runs: [{id, change, product, cwd, provider, model, effort, agent, started_ms, exited}]}` (최근 것부터)
+- `GET /v1/runs` → `{runs: [{id, change, product, cwd, provider, model, effort, agent, split, started_ms, exited}]}` (최근 것부터). `split` 은 분리 폴더에서 하는 실행인지
 - `POST /v1/runs` body `{change, product?, cwd, provider?, model?, effort?, instruction?, command?, cols?, rows?}` → `{existing, run}`. change·provider·model 은 `[A-Za-z0-9-_./:@+]`, effort 는 none…ultra.
 - `GET /v1/runs/{id}/stream` (SSE: `data` = base64 출력 조각, 처음은 최근 256KB, `exit`) · `POST …/input {data}` · `POST …/resize {cols, rows}` · `POST …/close`
+- 그 폴더에서 다른 작업(살아 있는 작업 터미널, 보고함 처리)이 돌고 있으면 분리 폴더를 만들어 거기서 시작한다(`run.split: true`, 할 일의 `run_dir` 에 그 폴더). 만들 수 없으면(git 저장소가 아니거나, 저장소 여럿을 묶은 폴더, 브랜치 위가 아님) 409.
+
+### 분리 폴더 (`/v1/worktrees`)
+
+폴더가 겹칠 때만 데몬이 만드는 git worktree. 자리는 `<제품 폴더>/.xita/worktrees/<id>`, 브랜치는 `xita/<id>`, 목록은 `$XITA_HOME/worktrees.json`. 저장소의 `info/exclude` 에 적어 변경으로 보이지 않게 한다. git 에 없는 빌드 파일은 `local.properties` 와 `<제품 폴더>/.xita/worktree-files`(한 줄에 상대 경로 하나)에 적은 것을 복사한다. 받는 요청은 `/v1/runs` 와 같은 규칙이다.
+
+- `GET /v1/worktrees` → `{worktrees: [{id, title, product, branch, into, path, created_ms, commits, dirty, error, merging, working}]}`. `error` 는 마지막 합치기가 멈춘 이유.
+- `POST /v1/worktrees/{id}/merge` → `{merging: true}` 로 바로 돌아오고 뒤에서 한다: 남은 변경 커밋(제목 = 할 일 이름) → `into` 의 최신 커밋 위로 옮기기 → `[verification]` 검증 명령(없으면 자동 감지, 그것도 없으면 건너뜀) → `into` 에 빨리감기 → 터미널·폴더·브랜치 정리, 거기서 일한 세션은 제품 폴더로 되돌림. 충돌·검증 실패·원래 폴더의 겹치는 변경·원래 폴더에서 도는 작업이 있으면 멈추고 `error` 에 남긴다. 원래 폴더는 바뀌지 않는다. 푸시하지 않는다.
+- `POST /v1/worktrees/{id}/discard` → `{last_commit}`. 합치지 않은 변경까지 지운다(화면이 먼저 확인받는다).
+- 도는 작업이 있거나 이미 합치는 중이면 409.
 
 ### 기획 위저드 (`/v1/plans`)
 

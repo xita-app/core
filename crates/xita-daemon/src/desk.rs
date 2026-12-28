@@ -13,6 +13,7 @@
 //!  * 영향 범위: 새 경로 `/v1/desk*`, 새 파일 `monitor/desk.json`. 옛 `GET /v1/portfolio/advice` 와 자가 관리의 조언→할 일은
 //!  *   보고함에서 정했거나 처리 중인 제안을 뺀다. 삭제는 `state.json` 의 `dismissed` 에도 넣어 옛 화면에서도 사라진다. */
 
+mod check;
 mod exec;
 
 pub(crate) use exec::unattended_turn;
@@ -1360,6 +1361,199 @@ mod tests {
             .find(|v| v["type"] == "user/message")
             .and_then(|v| v["text"].as_str().and_then(|t| t.lines().next()).map(str::to_string))
             .unwrap_or_default()
+    }
+
+    /// 저장소가 겹칠 때의 처리: 분리 폴더에서 바로 하고, 바뀐 것이 없으면 치우고, 있으면 합치기를 남은 일로 남긴다 (2026-12-28)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_repo_sends_desk_work_to_a_split_folder() {
+        let root = tmp("busy");
+        let st = app(&root);
+        let answer = "## 결과 (한 줄)\n처리했습니다\n## 남은 일 (사용자 결정 필요)\n없음";
+        let port = mock_llm(answer, Arc::default(), Arc::default()).await;
+        std::fs::create_dir_all(&st.home).unwrap();
+        let cfg = format!(
+            "default_provider = \"mock\"\n\n[[providers]]\nid = \"mock\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodels = [\"m\"]\ntimeout_secs = 10\n\n[retry]\nattempts = 1\nbase_ms = 1\nmax_ms = 1\n"
+        );
+        std::fs::write(st.home.join("config.toml"), cfg).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(o.status.success(), "{args:?} {}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.email", "user@example.com"), ("user.name", "user"), ("core.hooksPath", "/dev/null")] {
+            git(&["config", k, v]);
+        }
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        let mut p = xita_domain::Doc::default();
+        p.set("name", "앱");
+        p.set("repo_path", repo.display().to_string());
+        st.ws.upsert("product", "app", p).unwrap();
+        let cwd_of = |sid: &str| std::fs::read_to_string(st.home.join("sessions").join(sid).join("cwd")).unwrap();
+        let ex = exec::Exec::new(root.clone(), exec::session_job(st.clone()));
+        let run = |id: &'static str, ship: bool| {
+            update(&root, |d| {
+                apply(d, id, Some(&item(id, Some("app"))), Step::Queue, "owner", AT)?;
+                d.advice.get_mut(id).unwrap().ship = ship;
+                Ok(())
+            })
+            .unwrap();
+            ex.enqueue("app", id);
+        };
+        let status = |id: &str| load(&root).advice[id].status.clone();
+
+        // 비었으면 전처럼 원래 저장소에서, 정할 것이 없으니 스스로 닫힌다
+        run("f1", false);
+        wait_until("빈 저장소", || status("f1") == "done").await;
+        let first = load(&root).advice["f1"].session.clone().unwrap();
+        assert_eq!(cwd_of(&first), repo.display().to_string());
+        assert!(crate::worktree::load(&st.home).is_empty());
+
+        // 쓰는 중이면 기다리지 않고 분리 폴더에서. 바뀐 것이 없으면 치우고 세션은 원래 폴더로 되돌린다
+        let held = crate::runs::claim_folder(&st, &repo, "다른 작업").unwrap();
+        run("f2", false);
+        wait_until("분리 폴더 처리", || status("f2") == "done").await;
+        let e = load(&root).advice["f2"].clone();
+        let log = std::fs::read_to_string(
+            st.home.join("sessions").join(e.session.as_deref().unwrap()).join("session.v1.jsonl"),
+        )
+        .unwrap();
+        assert!(log.contains("/.xita/worktrees/f2") && log.contains("git worktree"), "분리 폴더에서 일했다");
+        assert!(cwd_of(e.session.as_deref().unwrap()).ends_with("/repo"), "세션은 제품 폴더로 돌아온다");
+        assert!(crate::worktree::load(&st.home).is_empty() && !repo.join(".xita/worktrees/f2").exists());
+
+        // 안 합친 변경이 있으면 거기서 잇고, 보고는 합치기를 남은 일로 남긴다
+        let s = crate::worktree::create(&st.home, &repo, "f3", "제안", "app", "").unwrap();
+        std::fs::write(s.cwd.join("b.txt"), "new\n").unwrap();
+        run("f3", false);
+        wait_until("합치기 남음", || status("f3") == "reported").await;
+        let text = load(&root).advice["f3"].report.clone().unwrap().text;
+        assert!(text.contains("## 남은 일 (합치기)") && text.contains("xita/f3"), "{text}");
+        assert!(s.cwd.join("b.txt").is_file());
+
+        // 그 상태로 배포까지 승인하면 변경이 빠진 채 나가지 않게 멈춘다
+        run("f3", true);
+        wait_until("배포 멈춤", || load(&root).advice["f3"].report.as_ref().is_some_and(|r| !r.ok)).await;
+        let text = load(&root).advice["f3"].report.clone().unwrap().text;
+        assert!(text.contains("먼저 합친 뒤"), "{text}");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 검수: 재현된 문제는 만든 세션으로 돌아가 고쳐지고, 끝까지 남으면 내보내지 않는다. 끄면 하지 않는다 (2026-12-28)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_review_sends_real_problems_back_and_holds_the_release() {
+        let root = tmp("review");
+        let st = app(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(o.status.success(), "{args:?} {}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.email", "user@example.com"), ("user.name", "user"), ("core.hooksPath", "/dev/null")] {
+            git(&["config", k, v]);
+        }
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+
+        // 모델 흉내: 만들면 a.txt 를 바꾸고, 돌려받으면 고친다. 검수는 고쳐질 때까지 재현을 적는다 (stubborn 이면 계속)
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let stubborn = Arc::new(AtomicBool::new(false));
+        let (log, hard, file) = (asked.clone(), stubborn.clone(), repo.join("a.txt"));
+        let handler = move |Json(body): Json<Value>| {
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            let user = msgs.iter().rev().find(|m| m["role"] == "user").and_then(|m| m["content"].as_str());
+            let user = user.unwrap_or_default().to_string();
+            log.lock().unwrap().push(user.clone());
+            // 쓸 때마다 다른 내용 (직전 커밋과 같아지면 변경이 없는 것이 된다)
+            let turn = xita_domain::store::uniq_suffix();
+            let report = |t: &str| format!("## 결과 (한 줄)\n{t}\n## 남은 일 (사용자 결정 필요)\n없음");
+            let answer = if user.starts_with("검수: ") {
+                let good = std::fs::read_to_string(&file).unwrap().contains("fixed") && !hard.load(Ordering::SeqCst);
+                let bad = "{\"title\":\"빈 줄에서 죽음\",\"file\":\"a.txt:1\",\"why\":\"w\",\"repro\":\"cat a.txt\"}";
+                format!("```json\n{{\"verdict\":\"x\",\"findings\":[{}]}}\n```", if good { "" } else { bad })
+            } else if user.starts_with("검수에서") {
+                std::fs::write(&file, format!("fixed {turn}\n")).unwrap();
+                report("고쳤습니다")
+            } else {
+                std::fs::write(&file, format!("broken {turn}\n")).unwrap();
+                report("처음 만들었습니다")
+            };
+            async move {
+                let chunk = json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": answer}}]});
+                let stop = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(l, Router::new().route("/v1/chat/completions", post(handler))).await;
+        });
+        std::fs::create_dir_all(&st.home).unwrap();
+        let cfg = format!(
+            "default_provider = \"mock\"\n\n[[providers]]\nid = \"mock\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodels = [\"m\"]\ntimeout_secs = 10\n\n[retry]\nattempts = 1\nbase_ms = 1\nmax_ms = 1\n"
+        );
+        std::fs::write(st.home.join("config.toml"), cfg).unwrap();
+        let mut p = xita_domain::Doc::default();
+        p.set("name", "앱");
+        p.set("repo_path", repo.display().to_string());
+        st.ws.upsert("product", "app", p).unwrap();
+        let ex = exec::Exec::new(root.clone(), exec::session_job(st.clone()));
+        let run = |id: &'static str, ship: bool| {
+            update(&root, |d| {
+                apply(d, id, Some(&item(id, Some("app"))), Step::Queue, "owner", AT)?;
+                d.advice.get_mut(id).unwrap().ship = ship;
+                Ok(())
+            })
+            .unwrap();
+            ex.enqueue("app", id);
+        };
+        let entry = |id: &str| load(&root).advice[id].clone();
+        let count = |head: &str| asked.lock().unwrap().iter().filter(|t| t.starts_with(head)).count();
+
+        // 불합격 → 고침 → 합격. 보고는 고친 뒤의 것이고 정할 것이 없으니 스스로 닫힌다
+        run("r1", false);
+        wait_until("검수 뒤 닫힘", || entry("r1").status == "done").await;
+        let text = entry("r1").report.unwrap().text;
+        assert!(text.contains("고쳤습니다") && !text.contains("처음 만들었습니다"), "{text}");
+        assert!(text.contains("## 검수") && text.contains("1번 고침"), "{text}");
+        assert_eq!((count("검수: "), count("검수에서")), (2, 1));
+        let seen = asked.lock().unwrap().iter().find(|t| t.starts_with("검수: ")).cloned().unwrap();
+        assert!(
+            seen.contains("+broken") && !seen.contains("처음 만들었습니다"),
+            "변경은 주고 만든 쪽 말은 주지 않는다"
+        );
+
+        // 끝까지 남으면 두 번만 돌려보내고, 승인했어도 내보내지 않는다
+        git(&["commit", "-qam", "second"]);
+        stubborn.store(true, Ordering::SeqCst);
+        asked.lock().unwrap().clear();
+        run("r2", true);
+        wait_until("검수에서 멈춤", || entry("r2").status == "reported").await;
+        let r = entry("r2").report.unwrap();
+        assert!(!r.ok && r.text.contains("## 남은 일 (검수)") && r.text.contains("내보내지 않았습니다"), "{}", r.text);
+        assert!(!r.text.contains("## 내보낸 것"));
+        assert_eq!((count("검수: "), count("검수에서")), (3, 2));
+
+        // 끄면 전과 같다
+        crate::portfolio::models::apply(&st.home, &json!({"section": "review", "enabled": false})).unwrap();
+        git(&["commit", "-q", "--allow-empty", "-am", "third"]);
+        asked.lock().unwrap().clear();
+        run("r3", false);
+        wait_until("검수 없이 닫힘", || entry("r3").status == "done").await;
+        assert_eq!(count("검수: "), 0);
+        assert!(!entry("r3").report.unwrap().text.contains("## 검수"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 실제 세션·턴 경로 (가짜 모델 서버): 묻기 첫 턴, 논의 세션을 이은 즉시 처리, 새 세션 즉시 처리

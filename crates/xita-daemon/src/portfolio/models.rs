@@ -36,6 +36,11 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("discover", "새 제품 발굴", "트렌드·스토어·경쟁 조사에서 새 제품 아이디어"),
     ("planning", "기획 위저드", "새 제품 기획 대화"),
     ("marketing", "마케팅 콘텐츠", "제품 마케팅 탭의 콘텐츠 만들기 — 채널별 글·이미지·영상 초안"),
+    (
+        "review",
+        "검수",
+        "보고함에서 맡긴 작업이 코드를 바꾸면, 새 세션이 요청과 변경만 보고 확인하고 재현되는 문제를 되돌려 보냅니다",
+    ),
     ("triage", "정리 담당", "조사원들의 제안을 모아 겹치는 것을 합치고, 이미 있는 할 일과 겹치면 뺀다"),
 ];
 
@@ -92,6 +97,11 @@ const RECOMMEND: &[(&str, &[&str], &str)] = &[
         "marketing",
         &["claude-sonnet-5-5", "claude-opus-5-5", "glm-5.3", "qwen3.8-max"],
         "문장의 질과 사실 확인이 결과를 좌우하고 렌더 도구를 여러 번 부르는 긴 작업이라 상위급, 비용을 생각해 중상위부터",
+    ),
+    (
+        "review",
+        &["claude-opus-5-5", "glm-5.3", "qwen3.8-max", "deepseek-v4-pro", "claude-sonnet-5-5"],
+        "가벼운 모델은 틀린 것도 확인했다고 하기 쉬워 최상위급. 만든 모델과 다른 계열이 좋다",
     ),
     (
         "triage",
@@ -152,6 +162,23 @@ fn recommend(cfg: Option<&config::Config>, section: &str) -> (Option<String>, &'
     });
     (pick, why)
 }
+
+/// 모델 계열 (`claude-opus-5-5` → `claude`, `qwen3.8-max` → `qwen`)
+fn family(model: &str) -> String {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    name.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase()
+}
+
+/// 섹션 선호 순서에서 `made` 와 계열이 다른 연결된 모델
+pub fn other_family(cfg: &config::Config, section: &str, made: &str) -> Option<(String, String)> {
+    let (_, prefs, _) = RECOMMEND.iter().find(|(id, ..)| *id == section)?;
+    prefs.iter().filter(|m| family(m) != family(made)).find_map(|m| {
+        cfg.providers.iter().find(|p| p.models.iter().any(|x| x == m)).map(|p| (p.id.clone(), (*m).to_string()))
+    })
+}
+
+/// 자동 조사와 상관없이 도는 섹션 — 자동 조사를 꺼도 켜져 있고, 스위치로 따로 끈다. (id, 모델을 안 골랐을 때의 말)
+const STANDALONE: &[(&str, &str)] = &[("review", "자동 (만든 모델과 다른 계열)")];
 
 /* 섹션 켜기·끄기, 자동 조사 전체 끄기 (새)
  * 변경 전 정책: 자가 관리의 섹션은 모두 늘 돌았다. 전체를 끄려면 config.toml `[portfolio] autopilot = false` 를 직접 고쳐야 했고,
@@ -370,6 +397,7 @@ fn models_json(home: &Path) -> Value {
             let (recommended, why) = recommend(cfg.as_ref(), id);
             json!({"id": id, "label": label, "hint": hint, "value": s.models.get(*id).cloned().unwrap_or_default(),
                    "recommended": recommended, "why": why, "toggle": !ALWAYS_ON.contains(id),
+                   "follow": STANDALONE.iter().find(|(i, _)| i == id).map(|(_, f)| *f),
                    "effort": s.efforts.get(*id).cloned().unwrap_or_default(),
                    "enabled": !s.sections_off.iter().any(|x| x == id)})
         })

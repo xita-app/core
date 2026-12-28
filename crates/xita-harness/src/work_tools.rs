@@ -130,9 +130,17 @@ fn written(w: Written) -> Value {
     })
 }
 
+/* 분리 폴더에서 한 일의 변경 모으기 (변경, 2026-12-28)
+ * 변경 전 정책: 할 일의 작업 폴더는 늘 제품의 repo_path 였다.
+ * 변경 후 정책: 데몬이 분리 폴더에서 시작한 할 일이면 `run_dir` 에 적힌 그 폴더를 쓴다. 비었거나 폴더가 없으면 전과 같다.
+ * 변경 이유: 분리 폴더의 변경이 작업 결과에 빠지거나 원래 폴더의 다른 변경이 섞이지 않게 (사용자 요청 2026-12-28).
+ * 영향 범위: xita_work_start 의 기준 커밋과 xita_work_finish 의 변경 기록. `run_dir` 이 없는 할 일은 그대로다. */
 /// 할 일의 작업 폴더 (제품에 적힌 repo_path). 없거나 실제로 없는 폴더면 None — diff 를 모으지 않는다 (C7)
 fn work_dir(ws: &Workspace, id: &str) -> Option<std::path::PathBuf> {
     let item = ws.read("change", id).ok()??;
+    if let Some(dir) = item.get_str("run_dir").map(std::path::PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
+        return Some(dir);
+    }
     let p = item.get_str("product")?;
     let prod = ws.read("product", p).ok()??;
     let dir = records::real_path(prod.get_str("repo_path")?)?;

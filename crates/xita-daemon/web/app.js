@@ -2306,6 +2306,31 @@ async function loadRuns() {
     state.runs = []
     state.runsError = e.message
   }
+  // 분리 폴더 (옛 데몬에는 없다)
+  state.worktrees = await get('/v1/worktrees').then((r) => r.worktrees || []).catch(() => [])
+}
+
+/* 합칠 작업 (새, 2026-12-28)
+ * 변경 전 정책: 같은 저장소에서 작업이 돌면 새 작업은 시작하지 못했다.
+ * 변경 후 정책: 겹치면 데몬이 분리 폴더에서 시작한다. 그 변경을 원래 브랜치에 넣는 '합치기'와 '버리기'를 작업 보드 위에 둔다.
+ *   합치기는 데몬이 뒤에서 커밋·검증까지 하고, 멈추면 이유가 줄에 남는다. 버리기는 확인받는다.
+ * 변경 이유: 합치기는 사람이 누를 때만 한다 (사용자 결정 2026-12-28).
+ * 영향 범위: 작업 보드 위의 묶음 하나. 분리 폴더가 없으면 보이지 않는다. 데스크탑 작업 보드와 같은 문구를 쓴다. */
+function worktreesCard(filter) {
+  const list = (state.worktrees || []).filter((w) => !filter || w.product === filter)
+  if (!list.length) return ''
+  return `<div class="card section"><div class="card-head"><h3>합칠 작업</h3><span class="muted small">${list.length}개 · 분리 폴더에서 한 일은 합쳐야 원래 폴더에 들어갑니다</span></div>
+    <div class="list">${list.map((w) => {
+    const busy = w.merging || w.working
+    const empty = !w.commits && !w.dirty
+    const now = w.merging ? '검증하고 합치는 중…' : w.working ? '작업 중 · 끝나면 합칠 수 있습니다' : empty ? '바뀐 것 없음' : [w.commits ? `커밋 ${w.commits}개` : '', w.dirty ? `커밋 전 파일 ${w.dirty}개` : ''].filter(Boolean).join(' · ')
+    const data = `data-id="${esc(w.id)}" data-name="${esc(w.title || w.id)}" data-into="${esc(w.into)}"`
+    return `<div class="list-row"><div class="main"><div class="title">${esc(w.title || w.id)}</div>
+        <div class="meta">${[productName(w.product), now, `${w.branch} → ${w.into}`].filter(Boolean).map(esc).join(' · ')}</div>
+        ${w.error ? `<div class="meta down">합치지 못했습니다: ${esc(w.error)}</div>` : ''}</div>
+      <button class="btn sm primary" data-act="wt-merge" ${data} ${busy || empty ? 'disabled' : ''}>합치기</button>
+      <button class="btn ghost sm danger" data-act="wt-discard" ${data} ${busy ? 'disabled' : ''}>버리기</button></div>`
+  }).join('')}</div></div>`
 }
 
 let boardTimer = null
@@ -2378,6 +2403,7 @@ function boardCard(c, st) {
     <div class="title link" data-act="task" data-id="${esc(c.id)}">${esc(c.name)}</div>
     <div class="row small" style="gap:6px;margin-top:6px"><span class="muted ellipsis">${esc(productName(c.product))}</span><span class="spacer"></span>
       ${runAttention(c) ? `<span class="${c.fields.run_attention === 'failed' ? 'down' : 'warn'}">▲ ${runAttention(c)}</span>` : ''}
+      ${r?.split ? '<span class="muted" title="다른 작업이 폴더를 쓰고 있어 따로 만든 폴더에서 합니다. 끝나면 위에서 합칩니다">분리 폴더</span>' : ''}
       ${r ? `<span class="${r.exited ? (r.state === 'failed' ? 'down' : 'muted') : 'up'}">● ${runLabel}</span>` : ''}</div>
     ${r?.model ? `<div class="faint small mono ellipsis" style="margin-top:2px">${esc(r.model)}${r.effort ? ` · effort ${esc(r.effort)}` : ''}</div>` : ''}
     ${modifiedLabel(c.updated_at) ? `<div class="faint small" style="margin-top:2px"${stamp(c.updated_at) ? ` title="마지막 수정 ${esc(stamp(c.updated_at))}"` : ''}>${esc(modifiedLabel(c.updated_at))}</div>` : ''}
@@ -2405,6 +2431,7 @@ function boardPage(filter) {
     <select data-act="board-filter"><option value="">모든 제품</option>${ps.map((p) => `<option value="${esc(p.id)}"${p.id === filter ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
   </div>
   ${state.runsError ? `<div class="card empty small">작업 터미널을 불러오지 못했습니다 · ${esc(state.runsError)}</div>` : ''}
+  ${worktreesCard(filter)}
   <div class="board">${BOARD_COLS.map(col).join('')}</div>`
 }
 
@@ -3132,7 +3159,7 @@ function sectionModelsCard(sm, providers) {
   if (!sm || sm.error || !sm.sections) return ''
   // 공용 선택기 (2026-12-24) — 섹션 모델은 xita connect 목록, Aside 는 데몬이 주는 Aside 목록(평면) + 직접 입력
   const groups = modelGroups({ providers })
-  const opts = (cur, rec) => modelOptions({ groups, value: cur, defaultLabel: '분석 모델 따름', recommended: rec })
+  const opts = (cur, rec, follow) => modelOptions({ groups, value: cur, defaultLabel: follow || '분석 모델 따름', recommended: rec })
   const recLine = (rec, cur, why) => rec
     ? `<div class="rec${rec === cur ? ' on' : ''}">${rec === cur ? '추천 모델 사용 중' : `추천: ${esc(rec)}`}${why ? ` — ${esc(why)}` : ''}</div>`
     : why ? `<div class="meta">추천: ${esc(why)} (연결된 모델 중 맞는 것이 없음)</div>` : ''
@@ -3149,11 +3176,13 @@ function sectionModelsCard(sm, providers) {
       <div class="meta">${auto ? `자가 관리가 아래 섹션들을 주기적으로 돌립니다. 고르지 않은 일은 분석 모델(${esc(sm.base || '기본 선택')})을 따르고, 실패하면 모델 대체 순서로 넘어갑니다.` : '꺼져 있습니다 — 섹션은 모두 쉬고, 스토어 기준 출시·버전 맞추기만 계속합니다.'}</div></div>
       <input type="checkbox" class="switch" data-act="auto-research" aria-label="자동 조사" ${auto ? 'checked' : ''}></div>
     ${sm.sections.map((x) => {
-      const on = x.enabled !== false && (auto || !x.toggle)
+      // follow 가 있는 섹션(검수)은 자동 조사와 상관없이 돈다 (2026-12-28)
+      const free = auto || !!x.follow
+      const on = x.enabled !== false && (free || !x.toggle)
       return `<div class="list-row sec-row"><div class="main"${on ? '' : ' style="opacity:.5"'}><div class="title">${esc(x.label)}</div><div class="meta">${esc(x.hint || '')}</div>${recLine(x.recommended, x.value || '', x.why)}</div>
-      <div class="sec-ctrl${sm.efforts ? ' sec-ctrl-aside' : ''}"><select name="sec:${esc(x.id)}" data-cur="${esc(x.value || '')}">${opts(x.value || '', x.recommended)}</select>
+      <div class="sec-ctrl${sm.efforts ? ' sec-ctrl-aside' : ''}"><select name="sec:${esc(x.id)}" data-cur="${esc(x.value || '')}">${opts(x.value || '', x.recommended, x.follow)}</select>
       ${sm.efforts ? `<select name="eff:${esc(x.id)}" data-cur="${esc(x.effort || '')}" aria-label="${esc(x.label)} 생각 깊이">${effortOptions({ efforts: sm.efforts, value: x.effort || '', defaultLabel: '생각 깊이: 기본' })}</select>` : ''}
-      ${x.toggle ? `<input type="checkbox" class="switch" data-act="sec-on" data-id="${esc(x.id)}" aria-label="${esc(x.label)}" ${x.enabled !== false ? 'checked' : ''} ${auto ? '' : 'disabled'}>` : '<span class="switch-gap"></span>'}</div></div>`
+      ${x.toggle ? `<input type="checkbox" class="switch" data-act="sec-on" data-id="${esc(x.id)}" aria-label="${esc(x.label)}" ${x.enabled !== false ? 'checked' : ''} ${free ? '' : 'disabled'}>` : '<span class="switch-gap"></span>'}</div></div>`
     }).join('')}
       <div class="list-row"><div class="main"><div class="title">웹 조사는 Aside 로</div>
         <div class="meta">${a.installed ? '경쟁 제품·새 제품 조사 때 Aside 브라우저 에이전트가 스토어·웹사이트·리뷰를 직접 열어 봅니다 (읽기만, 제품마다 몇 분).' : 'aside CLI 가 없습니다 — 없으면 스토어 검색만 씁니다.'}</div></div>
@@ -9032,6 +9061,21 @@ const actions = {
     await loadRuns()
     render()
   },
+  async 'wt-merge'(el) {
+    const { id, name, into } = el.dataset
+    if (!confirm(`'${name}' 을 ${into} 에 합칠까요?\n커밋하지 않은 변경은 함께 커밋하고, 검증이 통과하면 올립니다.`)) return
+    await post(`/v1/worktrees/${enc(id)}/merge`)
+    toast('검증하고 합치는 중입니다 · 멈추면 이유가 여기에 남습니다', 'ok')
+    await loadRuns()
+    render()
+  },
+  async 'wt-discard'(el) {
+    if (!confirm(`'${el.dataset.name}' 의 분리 폴더를 버릴까요?\n합치지 않은 변경과 커밋이 모두 사라집니다.`)) return
+    await post(`/v1/worktrees/${enc(el.dataset.id)}/discard`)
+    toast('버렸습니다', 'ok')
+    await loadRuns()
+    render()
+  },
   async 'prov-models'(el) {
     const r = await post(`/v1/providers/${enc(el.dataset.id)}/models`)
     toast(`모델 ${r.models?.length ?? 0}개를 받았습니다`, 'ok')
@@ -9129,7 +9173,7 @@ const forms = {
       instruction: f.elements.instruction.value.trim(),
     })
     closeModal()
-    toast(r.existing ? '이미 돌고 있는 작업 터미널을 엽니다' : '작업을 시작했습니다', 'ok')
+    toast(r.existing ? '이미 돌고 있는 작업 터미널을 엽니다' : r.run.split ? '다른 작업이 폴더를 쓰고 있어 분리 폴더에서 시작했습니다' : '작업을 시작했습니다', 'ok')
     await loadRuns()
     render()
     await openRunTerminal(r.run.id, item('changes', f.dataset.id)?.name || '작업 터미널')

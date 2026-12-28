@@ -132,6 +132,117 @@ fn busy_in_folder<'a>(mut live: impl Iterator<Item = (&'a Path, &'a str)>, cwd: 
     live.find(|(p, _)| same_folder(p, cwd)).map(|(_, change)| change)
 }
 
+/* 보고함 처리와 작업 터미널이 같은 폴더에서 겹치지 않게 (새, 2026-12-28)
+ * 변경 전 정책: 폴더 겹침은 작업 터미널끼리만 막았다. 보고함 즉시 처리는 이 목록을 보지도 알리지도 않아, 작업 터미널이 일하는
+ *   저장소에서 동시에 돌 수 있었고 두 에이전트의 변경과 커밋이 섞일 수 있었다.
+ * 변경 후 정책: 보고함 처리는 시작할 때 폴더를 잡고(`claim_folder`) 끝나면 놓는다. 잡혀 있는 동안 그 폴더의 작업 시작은 작업
+ *   터미널끼리 겹칠 때와 같은 409 다. 반대로 작업 터미널이 턴을 돌리는 중이면 보고함 처리가 폴더를 잡지 못한다. 할 일을 마치고
+ *   열려만 있는 터미널(세션이 턴 사이에 쉼)은 겹침으로 보지 않는다 — 닫지 않은 터미널이 보고함을 계속 막지 않게.
+ * 변경 이유: 같은 저장소의 작업이 서로 섞이지 않게 (사용자 요청 2026-12-28).
+ * 영향 범위: 제품 저장소에서 도는 보고함 처리와 `POST /v1/runs`·데몬 시작 때 이어 띄우기. 겹치지 않으면 전과 같다. */
+static CLAIMS: Mutex<Vec<(u64, PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// 잡아 둔 폴더. 놓이면(drop) 풀린다
+#[derive(Debug)]
+pub struct FolderClaim(u64);
+
+impl Drop for FolderClaim {
+    fn drop(&mut self) {
+        CLAIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(n, ..)| *n != self.0);
+    }
+}
+
+/// 작업 터미널이 아닌 작업이 이 폴더를 잡고 있으면 그 이름
+fn claimed(cwd: &Path) -> Option<String> {
+    let list = CLAIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    list.iter().find(|(_, p, _)| same_folder(p, cwd)).map(|(.., who)| who.clone())
+}
+
+/// 폴더를 잡는다. 다른 작업이 쓰는 중이면 그 작업(할 일 id 또는 이름)을 돌려준다.
+/// `runs` 잠금 안에서 확인하고 적어, 같은 순간의 작업 시작과 둘 다 통과하지 않는다
+pub fn claim_folder(st: &Shared, cwd: &Path, who: &str) -> Result<FolderClaim, String> {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let map = runs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(busy) = working(st, &map, cwd).or_else(|| claimed(cwd)) {
+        return Err(busy);
+    }
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    CLAIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((n, cwd.to_path_buf(), who.to_string()));
+    Ok(FolderClaim(n))
+}
+
+/// 그 폴더에서 지금 일하는(쉬지 않는) 작업 터미널의 할 일 id
+fn working(st: &Shared, map: &HashMap<String, Run>, cwd: &Path) -> Option<String> {
+    map.values().find(|r| !r.term.exited() && same_folder(&r.cwd, cwd) && !resting(st, r)).map(|r| r.change.clone())
+}
+
+/// 그 폴더에서 도는 작업 (작업 터미널이나 폴더를 잡은 작업)
+pub fn working_in(st: &Shared, cwd: &Path) -> Option<String> {
+    let map = runs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    working(st, &map, cwd).or_else(|| claimed(cwd))
+}
+
+/// 그 폴더의 작업 터미널을 닫고 목록에서 뺀다 (폴더를 지우기 전)
+pub fn close_in(st: &Shared, cwd: &Path) {
+    let mut map = runs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|_, r| {
+        let here = same_folder(&r.cwd, cwd);
+        if here {
+            r.term.hang_up();
+        }
+        !here
+    });
+    save(&st.home, &map);
+}
+
+/// 분리 폴더에서 일하는 에이전트에게 덧붙이는 말
+const SPLIT_NOTE: &str = "You are in a separate git worktree on its own branch because another task is using the main folder. Work only inside this folder. Do not merge, push, switch branches or touch the main folder: the owner merges with a button.";
+
+/* 작업 폴더 고르기 (새, 2026-12-28)
+ * 변경 전 정책: 요청한 폴더에 도는 작업이 있으면 409 로 거절했다.
+ * 변경 후 정책: 그때만 분리 폴더를 만들어 거기서 시작한다. 이 할 일의 안 합친 분리 폴더가 있으면 원래 폴더가 비었어도 거기서
+ *   잇는다(하던 변경이 거기 있다). 만들 수 없으면(git 저장소가 아님 등) 요청한 폴더를 그대로 돌려주어 전처럼 거절된다.
+ * 변경 이유: 같은 제품의 작업을 기다리지 않고 섞이지 않게 (사용자 요청 2026-12-28).
+ * 영향 범위: `POST /v1/runs` 의 작업 폴더. 겹치지 않고 분리 폴더도 없으면 요청한 폴더 그대로다. */
+async fn place(st: &Shared, r: &StartReq, cwd: PathBuf) -> (PathBuf, bool) {
+    if let Some(s) = crate::worktree::find(&st.home, &r.change).filter(|s| same_folder(&s.repo, &cwd)) {
+        return (s.cwd, true);
+    }
+    {
+        let map = runs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let alive = || map.values().filter(|x| !x.term.exited());
+        let taken = busy_in_folder(alive().map(|x| (x.cwd.as_path(), x.change.as_str())), &cwd).is_some();
+        if alive().any(|x| x.change == r.change) || alive().count() >= MAX_RUNS || !(taken || claimed(&cwd).is_some()) {
+            return (cwd, false);
+        }
+    }
+    let title = st.ws.read("change", &r.change).ok().flatten();
+    let title = title.as_ref().and_then(|d| d.get_str("name")).unwrap_or(&r.change).to_string();
+    let (home, repo, id, product) = (st.home.clone(), cwd.clone(), r.change.clone(), r.product.clone());
+    let make = move || crate::worktree::create(&home, &repo, &id, &title, &product, &id);
+    let made = tokio::task::spawn_blocking(make).await;
+    match made.map_err(|e| e.to_string()).and_then(|x| x) {
+        Ok(s) => (s.cwd, true),
+        Err(e) => {
+            eprintln!("xitad: no separate folder for {}: {e}", r.change);
+            (cwd, false)
+        }
+    }
+}
+
+/// 살아 있지만 턴 사이에 쉬는 xita 작업 터미널인가. 이 실행이 시작된 뒤 쓴 기록이 없으면(지난 세션의 기록) 일하는 중으로 본다
+fn resting(st: &Shared, r: &Run) -> bool {
+    if !r.command.is_empty() {
+        return false;
+    }
+    let Some(sid) = agent_session(st, &r.change) else { return false };
+    let touched = session_log(&st.home, &sid)
+        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|d| d.as_millis() as u64 >= r.started_ms);
+    touched && session_idle(&st.home, &sid)
+}
+
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/v1/runs", get(list).post(start))
@@ -148,7 +259,7 @@ pub fn routes() -> Router<Shared> {
  * 변경 이유: 에이전트가 작업 중인 터미널을 언제든 앱과 웹에서 보고, 웹에서도 작업을 요청할 수 있어야 한다 (소유자 요청 2026-11-03).
  * 영향 범위: `/v1/runs*`. xita 웹을 끄면 다른 기기는 다시 막힌다. 토큰이 곧 셸 권한이라는 점은 `/v1/dev` 와 같다.
  */
-fn allowed(st: &Shared, addr: &SocketAddr) -> ApiResult<()> {
+pub(crate) fn allowed(st: &Shared, addr: &SocketAddr) -> ApiResult<()> {
     if addr.ip().is_loopback() || crate::web::enabled(&st.home) {
         Ok(())
     } else {
@@ -195,6 +306,7 @@ fn row(id: &str, r: &Run) -> Value {
     json!({
         "id": id, "change": r.change, "product": r.product, "cwd": r.cwd,
         "provider": r.provider, "model": r.model, "effort": r.effort, "agent": r.agent,
+        "split": r.cwd.to_string_lossy().contains("/.xita/worktrees/"),
         "started_ms": r.started_ms, "exited": r.term.exited(), "resumed": r.resumed,
         "state": state(&r.term),
         "exit_code": exit.and_then(|e| e.code), "exit_signal": exit.and_then(|e| e.signal),
@@ -339,7 +451,7 @@ fn command(r: &StartReq, resume: &Resume) -> Result<Command, String> {
 async fn start(
     State(st): State<Shared>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Json(r): Json<StartReq>,
+    Json(mut r): Json<StartReq>,
 ) -> ApiResult<Json<Value>> {
     allowed(&st, &addr)?;
     if !plain(&r.change) {
@@ -351,6 +463,12 @@ async fn start(
     let cwd = PathBuf::from(shellexpand_home(&r.cwd));
     if !cwd.is_absolute() || !cwd.is_dir() {
         return Err(err(StatusCode::BAD_REQUEST, format!("{}: not a directory", cwd.display())));
+    }
+    // 잘못된 요청이면 폴더를 만들기 전에 거절한다
+    command(&r, &Resume::Fresh).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let (cwd, split) = place(&st, &r, cwd).await;
+    if split {
+        r.instruction = format!("{} {SPLIT_NOTE}", r.instruction).trim().to_string();
     }
     let mut cmd = command(&r, &Resume::Fresh).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     // 잠금을 잡은 채 확인하고 띄워 같은 할 일이 두 번 뜨지 않게
@@ -371,7 +489,7 @@ async fn start(
      * 영향 범위: POST /v1/runs 로 새로 띄울 때와 데몬이 이어 띄울 때(resume). 같은 할 일을 다시 누르는 것은
      *   지금처럼 기존 실행을 돌려준다. */
     let live = || map.values().filter(|x| !x.term.exited()).map(|x| (x.cwd.as_path(), x.change.as_str()));
-    if let Some(busy) = busy_in_folder(live(), &cwd) {
+    if let Some(busy) = busy_in_folder(live(), &cwd).map(str::to_string).or_else(|| claimed(&cwd)) {
         return Err(err(
             StatusCode::CONFLICT,
             format!("another work session is already running in this folder ({busy})"),
@@ -384,6 +502,7 @@ async fn start(
     cmd.env(RUN_ENV, &id);
     let term =
         devtools::spawn_command(cmd, &cwd, r.cols, r.rows).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let at = cwd.clone();
     let run = Run {
         change: r.change.clone(),
         product: r.product.clone(),
@@ -404,6 +523,9 @@ async fn start(
     save(&st.home, &map);
     // 사람이 새로 시작했으니 지난 실행의 신호·재시도 횟수를 지운다
     clear_marks(&st, &r.change);
+    if split {
+        crate::worktree::mark(&st, &r.change, Some(&at));
+    }
     Ok(Json(json!({"ok": true, "existing": false, "run": out})))
 }
 
@@ -640,11 +762,9 @@ fn resume_allowed(st: &Shared, change: &str) -> bool {
     true
 }
 
-/// 그 세션이 턴 사이에 쉬고 있었나 (기록의 마지막 이벤트가 턴 끝). 기록을 못 읽으면 false — 끊긴 것으로 본다
-fn session_idle(home: &std::path::Path, sid: &str) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let dir = home.join("sessions").join(sid);
-    let file = std::fs::read_dir(&dir)
+/// 세션 기록 파일 (`session.vN.jsonl` 중 가장 새 버전)
+fn session_log(home: &std::path::Path, sid: &str) -> Option<PathBuf> {
+    std::fs::read_dir(home.join("sessions").join(sid))
         .into_iter()
         .flatten()
         .flatten()
@@ -652,8 +772,13 @@ fn session_idle(home: &std::path::Path, sid: &str) -> bool {
         .filter(|p| {
             p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("session.v") && n.ends_with(".jsonl"))
         })
-        .max();
-    let Some(mut f) = file.and_then(|p| std::fs::File::open(p).ok()) else { return false };
+        .max()
+}
+
+/// 그 세션이 턴 사이에 쉬고 있었나 (기록의 마지막 이벤트가 턴 끝). 기록을 못 읽으면 false — 끊긴 것으로 본다
+fn session_idle(home: &std::path::Path, sid: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(mut f) = session_log(home, sid).and_then(|p| std::fs::File::open(p).ok()) else { return false };
     // 마지막 줄만 보면 되므로 끝의 64KB 만 읽는다
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     if f.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).is_err() {
@@ -710,7 +835,7 @@ fn resume(st: &Shared) {
          * 변경 이유: 폴더 제한을 복원 경로에서도 지키되 원래 작업을 잃지 않게 한다 (분석 C6 후속).
          * 영향 범위: 데몬 시작 시 복원뿐. 재시도 횟수를 세기 전에 걸러 안 띄울 실행이 횟수를 쓰지 않는다. */
         let live = map.values().filter(|x| !x.term.exited()).map(|x| (x.cwd.as_path(), x.change.as_str()));
-        if let Some(busy) = busy_in_folder(live, &s.cwd) {
+        if let Some(busy) = busy_in_folder(live, &s.cwd).map(str::to_string).or_else(|| claimed(&s.cwd)) {
             eprintln!(
                 "xitad: work run {} ({}) shares its folder with resumed work {}; not resumed (start it again to continue its session)",
                 s.id, s.change, busy
@@ -803,6 +928,116 @@ mod tests {
         assert_eq!(busy_in_folder(live.iter().copied(), &b), Some("second"));
         assert_eq!(busy_in_folder(live.iter().copied(), &root.join("repoC")), None, "빈 폴더는 막지 않는다");
         assert_eq!(busy_in_folder(std::iter::empty(), &a), None, "살아 있는 실행이 없으면 막지 않는다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 보고함 처리와 작업 터미널이 같은 폴더를 함께 쓰지 않는다. 쉬는 터미널은 막지 않는다 (2026-12-28)
+    #[tokio::test]
+    async fn desk_work_and_work_runs_share_one_folder_rule() {
+        let (st, root) = app("claim");
+        let (repo, other) = (root.join("repo"), root.join("other"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let begin = |id: &str, dir: &Path| {
+            let r = req(json!({"change": id, "product": "app", "cwd": dir, "command": "sleep 30"}));
+            start(State(st.clone()), ConnectInfo(addr), Json(r))
+        };
+        let (a, b) =
+            (format!("a-{}", xita_domain::store::uniq_suffix()), format!("b-{}", xita_domain::store::uniq_suffix()));
+
+        // 보고함이 잡은 동안 같은 폴더의 작업 시작은 409, 다른 폴더는 된다
+        let held = claim_folder(&st, &repo, "보고함 처리").unwrap();
+        assert_eq!(claim_folder(&st, &repo.join("."), "둘째").unwrap_err(), "보고함 처리");
+        let e = begin(&a, &repo).await.unwrap_err();
+        assert_eq!(e.0, StatusCode::CONFLICT);
+        assert_eq!(e.1.0["error"], "another work session is already running in this folder (보고함 처리)");
+        drop(claim_folder(&st, &other, "다른 폴더").unwrap());
+        // 놓으면 바로 시작된다. 도는 터미널이 있으면 보고함이 못 잡는다
+        drop(held);
+        change(&st, &a, "BUILD");
+        assert_eq!(begin(&a, &repo).await.unwrap().0["existing"], false);
+        assert_eq!(claim_folder(&st, &repo, "보고함 처리").unwrap_err(), a);
+        assert!(begin(&b, &repo).await.is_err(), "작업 터미널끼리의 규칙은 그대로");
+
+        // xita 터미널: 턴이 도는 중이면 막고, 턴이 끝나 쉬면 막지 않는다. 시작 전의 기록은 믿지 않는다
+        let dir = st.home.join("sessions").join("s1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("session.v1.jsonl");
+        let mut d = st.ws.read("change", &a).unwrap().unwrap();
+        d.set("agent_session", "s1");
+        st.ws.upsert("change", &a, d).unwrap();
+        let set = |f: &dyn Fn(&mut Run)| runs().lock().unwrap().values_mut().filter(|r| r.change == a).for_each(f);
+        set(&|r| r.command.clear());
+        std::fs::write(&log, "{\"type\":\"turn/start\"}\n").unwrap();
+        set(&|r| r.started_ms = 0);
+        assert!(claim_folder(&st, &repo, "보고함 처리").is_err(), "턴이 도는 중");
+        std::fs::write(&log, "{\"type\":\"turn/end\"}\n").unwrap();
+        drop(claim_folder(&st, &repo, "보고함 처리").expect("쉬는 터미널"));
+        set(&|r| r.started_ms = u64::MAX);
+        assert!(claim_folder(&st, &repo, "보고함 처리").is_err(), "지난 세션의 기록");
+        runs().lock().unwrap().retain(|_, r| {
+            let mine = r.change == a;
+            if mine {
+                r.term.hang_up();
+            }
+            !mine
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 겹칠 때만 분리 폴더에서 시작하고, 합치면 원래 폴더에 올라가며 터미널·폴더·표시가 정리된다 (2026-12-28)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overlapping_start_gets_its_own_folder_and_merges_back() {
+        let (st, root) = app("split");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(o.status.success(), "{args:?} {}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.email", "user@example.com"), ("user.name", "user"), ("core.hooksPath", "/dev/null")] {
+            git(&["config", k, v]);
+        }
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let begin = |id: &str| {
+            let r = req(json!({"change": id, "product": "app", "cwd": repo, "command": "sleep 30"}));
+            start(State(st.clone()), ConnectInfo(addr), Json(r))
+        };
+        let (a, b) =
+            (format!("a-{}", xita_domain::store::uniq_suffix()), format!("b-{}", xita_domain::store::uniq_suffix()));
+        change(&st, &a, "BUILD");
+        change(&st, &b, "BUILD");
+        let one = begin(&a).await.unwrap().0;
+        assert_eq!(
+            (one["run"]["cwd"].as_str(), &one["run"]["split"]),
+            (repo.to_str(), &json!(false)),
+            "비었으면 원래 폴더"
+        );
+        assert!(field(&st, &a, "run_dir").is_none());
+        let two = begin(&b).await.unwrap().0;
+        let dir = PathBuf::from(two["run"]["cwd"].as_str().unwrap());
+        assert_eq!(two["run"]["split"], true);
+        assert!(dir.join("a.txt").is_file() && dir.to_string_lossy().contains("/.xita/worktrees/"));
+        assert_eq!(field(&st, &b, "run_dir").as_deref(), dir.to_str());
+        assert_eq!(begin(&b).await.unwrap().0["existing"], true, "다시 눌러도 같은 실행");
+
+        std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+        let s = crate::worktree::find(&st.home, &b).unwrap();
+        let (st2, s2) = (st.clone(), s.clone());
+        let merge = move || crate::worktree::merge(&st2, &s2);
+        let e = tokio::task::spawn_blocking(merge.clone()).await.unwrap().unwrap_err();
+        assert!(e.contains(&a), "원래 폴더에서 일하는 중이면 올리지 않는다: {e}");
+        assert!(!repo.join("b.txt").exists());
+        close_in(&st, &repo);
+        tokio::task::spawn_blocking(merge).await.unwrap().unwrap();
+        assert!(repo.join("b.txt").is_file() && !s.root.exists());
+        assert!(field(&st, &b, "run_dir").is_none());
+        assert!(!runs().lock().unwrap().values().any(|r| r.change == a || r.change == b), "터미널도 닫힌다");
         let _ = std::fs::remove_dir_all(&root);
     }
 

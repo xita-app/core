@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use xita_harness::permissions::Mode;
 use xita_loop::Cancel;
 
+use super::check;
 use super::{Desk, Entry, STOPPED_TEXT, Step, apply, attach_session, load, now, update};
 use crate::portfolio::{activity, deploy, listing, repo};
 use crate::{Live, Open, Shared, TurnEnd};
@@ -804,6 +805,84 @@ pub fn session_job(st: Shared) -> Job {
     })
 }
 
+/// 저장소를 다시 확인하는 간격과 기다리는 한도
+const FOLDER_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+const FOLDER_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// 저장소에서 일하는 다른 작업이 끝나기를 기다려 폴더를 잡는다. 비어 있으면 바로 잡는다
+async fn wait_folder(st: &Shared, dir: &std::path::Path, cancel: &Cancel) -> Result<crate::runs::FolderClaim, String> {
+    let until = tokio::time::Instant::now() + FOLDER_WAIT;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(STOPPED_TEXT.into());
+        }
+        let busy = match crate::runs::claim_folder(st, dir, "보고함 처리") {
+            Ok(claim) => return Ok(claim),
+            Err(busy) => busy,
+        };
+        if tokio::time::Instant::now() >= until {
+            return Err(format!(
+                "시작하지 못했습니다. 같은 저장소에서 다른 작업({busy})이 {}분 넘게 돌고 있습니다. 그 작업이 끝난 뒤 다시 처리해 주세요.",
+                FOLDER_WAIT.as_secs() / 60
+            ));
+        }
+        tokio::select! {
+            () = tokio::time::sleep(FOLDER_POLL) => {}
+            () = cancel.cancelled() => {}
+        }
+    }
+}
+
+/// 분리 폴더에서 하는 처리에 덧붙이는 규칙
+const SPLIT_RULES: &str = "\n\n지금 작업 폴더는 원래 저장소가 아니라 따로 만든 git worktree 이고 브랜치도 따로입니다. 이 폴더 안에서만 일하고, \
+    합치기·푸시·브랜치 바꾸기는 하지 마세요. 합치기는 사용자가 버튼으로 합니다.";
+
+/* 처리할 폴더 고르기 (새, 2026-12-28)
+ * 변경 전 정책: 저장소에서 다른 작업이 돌면 끝날 때까지 기다렸다.
+ * 변경 후 정책: 저장소가 비었으면 전처럼 거기서 한다. 쓰는 중이면 분리 폴더를 만들어 바로 시작한다. 이 제안의 안 합친 분리 폴더가
+ *   있으면 거기서 잇는다. 배포까지 승인한 처리와 논의 세션을 잇는 처리는 원래 저장소에서만 하므로 차례를 기다린다. 배포까지
+ *   승인했는데 안 합친 변경이 있으면, 그 변경이 빠진 채 나가지 않게 시작하지 않고 먼저 합치라고 알린다.
+ * 변경 이유: 같은 제품의 작업을 섞이지 않게 동시에 하고, 배포는 원래 폴더에서만 한다 (사용자 결정 2026-12-28).
+ * 영향 범위: 저장소가 겹칠 때의 보고함 처리. 분리 폴더를 만들 수 없으면(git 저장소가 아님 등) 기다린다. */
+async fn folder(
+    st: &Shared,
+    repo: &std::path::Path,
+    id: &str,
+    e: &Entry,
+    cancel: &Cancel,
+) -> Result<(crate::runs::FolderClaim, Option<crate::worktree::Split>), String> {
+    use crate::worktree;
+    let mine = std::iter::once(id).chain(e.with.iter().map(String::as_str)).find_map(|i| worktree::find(&st.home, i));
+    if let Some(s) = mine {
+        if e.ship {
+            return Err(format!(
+                "시작하지 않았습니다. 이 제안의 변경이 아직 분리 폴더({})에 있어, 배포하면 빠집니다. 작업 보드에서 먼저 합친 뒤 다시 승인해 주세요.",
+                s.branch
+            ));
+        }
+        return Ok((wait_folder(st, &s.cwd, cancel).await?, Some(s)));
+    }
+    if let Ok(claim) = crate::runs::claim_folder(st, repo, "보고함 처리") {
+        return Ok((claim, None));
+    }
+    if !e.ship && e.session.is_none() {
+        let text = |k: &str| e.item[k].as_str().unwrap_or_default().to_string();
+        let change = e.change.clone().unwrap_or_else(|| text("change"));
+        let (home, dir, key, title, product) =
+            (st.home.clone(), repo.to_path_buf(), id.to_string(), text("title"), text("product"));
+        let made =
+            tokio::task::spawn_blocking(move || worktree::create(&home, &dir, &key, title.trim(), &product, &change));
+        match made.await.map_err(|e| e.to_string()).and_then(|x| x) {
+            Ok(s) => {
+                worktree::mark(st, &s.change, Some(&s.cwd));
+                return Ok((wait_folder(st, &s.cwd, cancel).await?, Some(s)));
+            }
+            Err(e) => eprintln!("xitad desk: no separate folder for {id}: {e}"),
+        }
+    }
+    Ok((wait_folder(st, repo, cancel).await?, None))
+}
+
 /* 즉시 처리 턴 (새)
  * 변경 전 정책: 없음 (새 기능).
  * 변경 후 정책: 논의 세션이 있으면 그 세션을 이어 쓰고(열리지 않으면 새로), 없으면 제품 저장소에서 새 세션(auto)을 연다.
@@ -815,11 +894,22 @@ pub fn session_job(st: Shared) -> Job {
  */
 async fn process(st: Shared, id: String, e: Entry, cancel: Cancel) -> Outcome {
     let root = st.ws.root().to_path_buf();
-    let c = context(&st, &e.item);
-    let cont = e
-        .session
-        .as_deref()
-        .and_then(|sid| st.open(&Open { id: Some(sid.to_string()), ..Default::default() }, true).ok());
+    let mut c = context(&st, &e.item);
+    // 처리와 내보내기가 끝날 때까지 폴더를 잡아 둔다 (runs::claim_folder)
+    let (_folder, split) = match c.repo.as_deref() {
+        Some(dir) => match folder(&st, dir, &id, &e, &cancel).await {
+            Ok((claim, split)) => (Some(claim), split),
+            Err(text) => return Outcome { ok: false, text, session: e.session },
+        },
+        None => (None, None),
+    };
+    if let Some(s) = &split {
+        c.cwd = s.cwd.clone();
+        c.repo = Some(s.cwd.clone());
+    }
+    let cont = e.session.as_deref().and_then(|sid| {
+        st.open(&Open { id: Some(sid.to_string()), cwd: Some(c.cwd.clone()), ..Default::default() }, true).ok()
+    });
     let continued = cont.is_some();
     let opened = match cont {
         Some(x) => Ok(x),
@@ -840,27 +930,118 @@ async fn process(st: Shared, id: String, e: Entry, cancel: Cancel) -> Outcome {
     };
     attach_session(&root, &id, &sid);
     let (product, name, repo) = prompt_parts(&c);
-    let input = if e.with.is_empty() {
+    let mut input = if e.with.is_empty() {
         process_prompt(Some(&id), product, name, repo.as_deref(), &e.item, continued, e.ship)
     } else {
         let ids: Vec<String> = std::iter::once(&id).chain(&e.with).cloned().collect();
         batch_prompt(product, name, repo.as_deref(), &ids, &load(&root), e.ship)
     };
+    if split.is_some() {
+        input.push_str(SPLIT_RULES);
+    }
+    let before = match c.repo.clone() {
+        Some(dir) => {
+            let home = st.home.clone();
+            tokio::task::spawn_blocking(move || check::before(&home, &dir)).await.ok().flatten().map(Arc::new)
+        }
+        None => None,
+    };
     hold(&live);
     let end = hands_off_turn(&st, &live, input, ORIGIN, &cancel).await;
+    // 실패한 턴의 글은 오류 문구다: 앞의 답과 섞지 않는다
+    let (mut text, mut wanted) = if end.ok { report_of(&end.answers, &end.text) } else { split_ship(&end.text) };
+    let mut ok = end.ok;
+    let mut checked = None;
+    if let (true, Some(b)) = (end.ok && !cancel.is_cancelled(), before) {
+        let title = e.item["title"].as_str().unwrap_or_default().trim().to_string();
+        let request = if e.with.is_empty() {
+            facts(None, product, name, repo.as_deref(), &e.item)
+        } else {
+            let d = load(&root);
+            let all = std::iter::once(&id).chain(&e.with).filter_map(|i| d.advice.get(i));
+            all.map(|x| {
+                let t = x.item["title"].as_str().unwrap_or_default();
+                format!("### {t}\n{}\n", facts(None, product, name, repo.as_deref(), &x.item))
+            })
+            .collect()
+        };
+        checked = inspect(&st, &live, (&title, &request), &b, e.ship, (&mut text, &mut wanted), &cancel).await;
+    }
     release(&live);
     reap(&st, &sid, &live);
-    // 실패한 턴의 글은 오류 문구다: 앞의 답과 섞지 않는다
-    let (mut text, wanted) = if end.ok { report_of(&end.answers, &end.text) } else { split_ship(&end.text) };
-    let mut ok = end.ok;
+    if let Some((v, note)) = checked {
+        text = format!("{text}\n\n{note}");
+        // 재현된 문제가 남은 변경은 내보내지 않는다
+        if e.ship && matches!(v, check::Verdict::Fail { .. }) {
+            ok = false;
+            text.push_str("\n- 고치거나 그대로 둘지 정한 뒤 다시 승인해 주세요. 이번에는 내보내지 않았습니다");
+        }
+    }
     // 소유자가 끝까지 승인한 처리만, 턴이 성공했을 때만 올린다
-    if let (true, true, Some(p)) = (e.ship, end.ok && !cancel.is_cancelled(), product)
+    if let (true, true, Some(p)) = (e.ship, ok && !cancel.is_cancelled(), product)
         && let Some((shipped, note)) = hand_over(&st, p, &id, wanted, &cancel).await
     {
         ok = shipped;
         text = format!("{text}\n\n{note}");
     }
+    if let Some(s) = split {
+        let (st2, s2) = (st.clone(), s.clone());
+        let empty = tokio::task::spawn_blocking(move || crate::worktree::clear_if_empty(&st2, &s2)).await;
+        if !empty.unwrap_or(false) {
+            text = format!(
+                "{text}\n\n## 남은 일 (합치기)\n- 다른 작업이 저장소를 쓰고 있어 분리 폴더({})에서 했습니다. 작업 보드에서 합치기를 눌러야 {} 브랜치에 들어갑니다.",
+                s.branch, s.into
+            );
+        }
+    }
     Outcome { ok, text, session: Some(sid) }
+}
+
+/// 바뀐 것을 검수하고, 재현된 문제는 만든 세션에 돌려보내 고친다 (check.rs). 바뀐 것이 없으면 None.
+/// 고치면 보고와 올릴 것을 새 보고로 바꾼다
+async fn inspect(
+    st: &Shared,
+    live: &Arc<Live>,
+    (title, request): (&str, &str),
+    b: &Arc<check::Before>,
+    ship: bool,
+    (text, wanted): (&mut String, &mut Option<Ship>),
+    cancel: &Cancel,
+) -> Option<(check::Verdict, String)> {
+    let look = |b: Arc<check::Before>| tokio::task::spawn_blocking(move || b.changed().map(|e| (e, check::mark(&b))));
+    let made = {
+        let r = live.runner.lock().await;
+        (r.sel.provider.clone(), r.sel.model.clone())
+    };
+    let (mut fixed, mut touched) = (0, false);
+    loop {
+        let Some((e, mark)) = look(b.clone()).await.ok().flatten() else {
+            // 고치면서 변경을 모두 되돌렸으면 그 사실을 남긴다
+            let v = check::Verdict::Unread("지적을 고친 뒤 남은 변경이 없습니다".into());
+            return (fixed > 0).then(|| (v.clone(), check::note(&v, fixed, touched)));
+        };
+        let v = check::review(st, title, request, b, &e, &made, cancel).await;
+        let b2 = b.clone();
+        let after = tokio::task::spawn_blocking(move || check::mark(&b2)).await.ok().flatten();
+        touched |= after != mark;
+        let check::Verdict::Fail { found, .. } = &v else {
+            return Some((v.clone(), check::note(&v, fixed, touched)));
+        };
+        if fixed >= check::MAX_FIX || cancel.is_cancelled() {
+            return Some((v.clone(), check::note(&v, fixed, touched)));
+        }
+        let end = hands_off_turn(st, live, check::fix_prompt(found, ship), ORIGIN, cancel).await;
+        if !end.ok {
+            return Some((v.clone(), check::note(&v, fixed, touched)));
+        }
+        fixed += 1;
+        let (t, w) = report_of(&end.answers, &end.text);
+        *text = t;
+        // 새 보고에 ship 블록이 아예 없으면 처음에 적은 것을 쓴다 (모두 false 로 적었으면 취소)
+        if w.is_some() || end.answers.iter().chain([&end.text]).any(|a| take_ship(a).1.is_some()) {
+            *wanted = w;
+        }
+    }
 }
 
 /* 보고함 밖의 무인 턴 (새, 2026-12-24)

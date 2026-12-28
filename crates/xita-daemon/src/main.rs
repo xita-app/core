@@ -44,6 +44,7 @@ mod update_channel;
 mod usage;
 mod web;
 mod worker;
+mod worktree;
 mod ws;
 
 #[derive(Parser)]
@@ -472,6 +473,7 @@ fn router(state: Shared) -> Router {
         .merge(portfolio::integrations::routes())
         .merge(providers::routes())
         .merge(runs::routes())
+        .merge(worktree::routes())
         .merge(devtools::routes())
         .merge(web::routes())
         .merge(update_channel::routes())

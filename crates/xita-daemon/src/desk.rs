@@ -316,6 +316,7 @@ fn respond(root: &Path, id: &str, item: &Value) -> Value {
         Some(e) => card_of(&d, id, e),
         None => card(id, item, None),
     };
+    let c = xita_domain::desk::with_detail(&xita_domain::store::Workspace::open(root), c);
     json!({"ok": true, "session": c["session"], "change": c["change"], "card": c})
 }
 

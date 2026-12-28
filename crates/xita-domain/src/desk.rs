@@ -583,6 +583,40 @@ pub fn card(id: &str, item: &Value, e: Option<&Entry>) -> Value {
     })
 }
 
+/* 새 제품 제안의 상세 내용 (새, 2026-12-28)
+ * 변경 전 정책: 새 제품 제안 카드에는 문제 문장을 160자로 자른 근거만 실렸다. 우리 각도·수익 모델·지금인 이유·출처는 메모에만 있어
+ *   카드에서 상세를 눌러도 더 나오는 것이 없었다.
+ * 변경 후 정책: 제품 없는 제안에 이어진 제품 아이디어 메모가 있으면 그 본문을 카드의 `detail`(markdown)로 싣는다. 보여 줄 때마다
+ *   메모에서 읽고 desk.json 에는 저장하지 않는다. 메모가 없으면 싣지 않는다.
+ * 변경 이유: 보고함에서 새 제품 제안의 내용을 다 읽고 정하게 (사용자 요청 2026-12-28).
+ * 영향 범위: `/v1/desk*` 가 돌려주는 카드의 새 칸 `detail`. 이미 미루거나 논의 중인 새 제품 제안에도 붙는다. 제품이 있는 제안은 그대로다. */
+pub fn idea_detail(ws: &Workspace, item: &Value) -> Option<String> {
+    if item["product"].as_str().is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    // 새 제안 카드에는 `change` 가 없다. 아이디어 메모의 id 는 제목으로 정해진다
+    let by_title = item["title"].as_str().map(|t| format!("idea-{}", advice_id(None, t)));
+    let doc = item["change"]
+        .as_str()
+        .map(str::to_string)
+        .into_iter()
+        .chain(by_title)
+        .filter_map(|id| ws.read("workbench", &id).ok().flatten())
+        .find(|d| d.get_str("kind") == Some("product-idea"))?;
+    // 첫 제목은 카드 제목과 같아 뺀다
+    let body = doc.body.trim();
+    let body = if body.starts_with("# ") { body.split_once('\n').map_or("", |(_, rest)| rest) } else { body };
+    Some(body.trim().to_string()).filter(|b| !b.is_empty())
+}
+
+/// 카드에 상세 내용을 붙인다 (있을 때만)
+pub fn with_detail(ws: &Workspace, mut card: Value) -> Value {
+    if let Some(text) = idea_detail(ws, &card) {
+        card["detail"] = json!(text);
+    }
+    card
+}
+
 /// 자동 정리 기록의 안정된 열쇠 (at·kind·target·name)
 pub fn record_key(r: &Value) -> String {
     let f = |k: &str| match &r[k] {
@@ -962,6 +996,11 @@ pub fn overview_from(root: &Path, d: &Desk, today: i64, now_secs: u64) -> Value 
     past.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
     let past: Vec<Value> = past.into_iter().take(PAST_MAX).map(|(id, e)| card_of(d, id, e)).collect();
 
+    let ws = Workspace::open(root);
+    let detailed = |list: Vec<Value>| -> Vec<Value> { list.into_iter().map(|c| with_detail(&ws, c)).collect() };
+    let (decide, backlog) = (detailed(decide), detailed(backlog));
+    let (working, reports, past) = (detailed(working), detailed(reports), detailed(past));
+
     json!({
         "ok": true,
         "counts": {"decide": waiting, "working": working.len(), "reports": reports.len()},
@@ -1179,5 +1218,45 @@ pub fn act_local(
         Some(e) => card(id, &e.item, Some(e)),
         None => card(id, &item, None),
     };
+    let c = with_detail(ws, c);
     Ok(json!({"ok": true, "session": c["session"], "change": c["change"], "card": c}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 새 제품 제안은 메모 본문을 상세로 싣고, 미룬 뒤에도 남으며, 메모가 없으면 싣지 않는다
+    #[test]
+    fn product_ideas_carry_the_whole_memo() {
+        let root = std::env::temp_dir().join(format!("xita-desk-detail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("monitor")).unwrap();
+        let ws = Workspace::open(&root);
+        let memo = format!("idea-{}", advice_id(None, "새 앱"));
+        let mut d = crate::doc::Doc::default();
+        d.set("name", "새 앱");
+        d.set("kind", "product-idea");
+        d.body = "# 새 앱\n\n**문제**: 불편하다\n\n**우리 각도**: 쉽게 한다\n".into();
+        ws.upsert("workbench", &memo, d).unwrap();
+        let row = |target: &str, name: &str| json!({"at": now_iso(), "kind": "idea", "target": target, "name": name, "reason": "불편하…", "by": "m"});
+        std::fs::write(root.join("monitor/autopilot.jsonl"), format!("{}\n", row(&memo, "새 앱"))).unwrap();
+
+        let v = overview_raw(&root, today_local(), now_secs());
+        let want = "**문제**: 불편하다\n\n**우리 각도**: 쉽게 한다";
+        assert_eq!(v["decide"][0]["detail"], want, "{v}");
+
+        let id = v["decide"][0]["id"].as_str().unwrap().to_string();
+        let out = act_local(&ws, &id, "later", None, None, None, "owner").unwrap();
+        assert_eq!(out["card"]["detail"], want, "동작 뒤 카드에도 남는다");
+        assert_eq!(overview_raw(&root, today_local(), now_secs())["past"][0]["detail"], want);
+        assert!(
+            !std::fs::read_to_string(root.join("monitor/desk.json")).unwrap().contains("우리 각도"),
+            "사본은 두지 않는다"
+        );
+
+        assert_eq!(idea_detail(&ws, &json!({"title": "메모 없는 앱"})), None);
+        assert_eq!(idea_detail(&ws, &json!({"title": "새 앱", "product": "app"})), None, "제품이 있는 제안은 그대로");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

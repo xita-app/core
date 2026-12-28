@@ -972,10 +972,17 @@ function deskCard(c, where = deskWhere(c)) {
       + (c.change ? `<button type="button" class="btn sm" data-act="desk-change" data-id="${esc(c.change)}" data-product="${esc(c.product || '')}">${deskIsMemo(c, c.change) ? '메모 열기' : '할 일 열기'}</button>` : '')
       + b('reopen', '다시 꺼내기', 'btn ghost sm')
   }
-  const why = c.why || c.action
-    ? deskFold(`w:${c.id}`, c.why ? `<span class="desk-why">${esc(c.why)}</span>` : '<span class="small muted">할 일 보기</span>',
-      c.action ? `<div class="desk-act" style="white-space:pre-wrap"><span class="muted">할 일 · </span>${esc(c.action)}</div>` : '')
-    : ''
+  /* 카드의 상세 내용 (변경, 2026-12-28)
+   * 변경 전 정책: 근거가 있으면 늘 접기로 그렸다. 할 일이 없는 새 제품 제안은 접기 안이 비어, 눌러도 아무것도 나오지 않았다.
+   * 변경 후 정책: 상세(`detail`)가 있으면 근거 아래 '상세 내용 보기'로 전문을 펼친다. 펼칠 내용이 없으면 근거를 그냥 글로 보인다.
+   * 변경 이유: 새 제품 제안의 내용을 다 읽고 정하게 (사용자 요청 2026-12-28).
+   * 영향 범위: xita 웹 보고함 카드. 할 일이 있는 제안의 접기는 그대로다. xita 데스크탑 DeskCardView 와 같은 내용. */
+  const whyText = c.why ? `<span class="desk-why">${esc(c.why)}</span>` : ''
+  const why = (c.action
+    ? deskFold(`w:${c.id}`, whyText || '<span class="small muted">할 일 보기</span>',
+      `<div class="desk-act" style="white-space:pre-wrap"><span class="muted">할 일 · </span>${esc(c.action)}</div>`)
+    : whyText && `<div>${whyText}</div>`)
+    + (c.detail ? deskFold(`d:${c.id}`, '<span class="small">상세 내용 보기</span>', `<div class="msg assistant desk-md">${renderMd(c.detail, { preview: false })}</div>`) : '')
   const gain = c.expected && where !== 'working'
     ? `<div class="small desk-gain"><span class="muted">기대 효과 · </span>${esc(c.expected)}${c.metric ? ` <span class="muted">(볼 지표: ${esc(c.metric)})</span>` : ''}</div>` : ''
   const panel = where !== 'working' && state.deskPanel === c.id ? deskDeletePanel(c) : ''

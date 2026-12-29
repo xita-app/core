@@ -12,6 +12,7 @@
 
 pub mod adaptive;
 pub mod attach;
+pub mod check_probe;
 pub mod commands;
 pub mod compact;
 pub mod config;

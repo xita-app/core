@@ -537,7 +537,11 @@ impl Shell {
         }
         let secs = args["timeout_secs"].as_u64().unwrap_or(SHELL_TIMEOUT).clamp(1, SHELL_TIMEOUT_MAX);
         let mut cmd = tokio::process::Command::new("/bin/bash");
-        cmd.arg("-c").arg(command).current_dir(self.roots.cwd());
+        let background = args["background"].as_bool().unwrap_or(false);
+        // 검증 명령이 들어 있으면 그 명령의 종료 코드를 따로 기록하게 감싼 명령을 돌린다 (출력·종료 코드는 같다, check_probe.rs)
+        let probed =
+            (!background).then(|| crate::verify::take_instrumented(&self.bench.verify_state, command)).flatten();
+        cmd.arg("-c").arg(probed.as_deref().unwrap_or(command)).current_dir(self.roots.cwd());
         for (k, _) in std::env::vars_os() {
             if secret_env(&k.to_string_lossy()) {
                 cmd.env_remove(&k);
@@ -546,7 +550,7 @@ impl Shell {
         if let Some(sid) = &self.session_id {
             cmd.env("XITA_SESSION_ID", sid);
         }
-        if args["background"].as_bool().unwrap_or(false) {
+        if background {
             let (id, pid) = self.bench.jobs.spawn(cmd, command)?;
             return Ok(format!(
                 "exit code 0\nstarted background job {id}{}: {command}\nRead its output with job_output (id {id}); stop it with job_kill.",

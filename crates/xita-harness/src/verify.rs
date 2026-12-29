@@ -7,12 +7,13 @@
 //! 부작용 최소화 설계:
 //! - **경로별 프로젝트 바인딩**: `[[verification.projects]]` 로 저장소마다 다른 검증 명령·게이트를 적용.
 //! - **`ignore_paths` 필터**: 문서·계획 등 무시 경로만 바뀐 턴은 지문 변화로 보지 않아 불필요한 차단을 방지.
-//! - **고속 지문**: `HEAD` + `git status --porcelain=v1 -z` 로 잡힌 변경 파일만 스트리밍 SHA-256 해싱.
-//! - **무해한 접두어 정규화**: 연속 공백 및 `cd <작업루트> && <check>` 만 동일 명령으로 인정(우회 체이닝 차단).
+//! - **내용 지문**: `HEAD` 의 파일 목록에 커밋하지 않은 변경을 덧씌워 계산한다. 검증한 내용을 그대로 커밋해도 같다.
+//! - **검증 명령만의 종료 코드**: 옵션을 붙이거나 다른 명령과 묶어도 `check_probe` 가 검증 명령 자신의 결과를 기록한다.
+//!   테스트 범위를 줄이는 옵션·인자가 붙은 실행은 인정하지 않는다.
 //!
 //! ## Model Experience
-//! - What the model sees: 미실행·실패·stale 상태로 턴을 끝내려 할 때만 각 체크의 상태와 정확한 실행 명령이
-//!   사용자 메시지로 돌아온다. 조건을 충족한 턴에는 아무것도 보이지 않는다.
+//! - What the model sees: 미실행·실패·stale 상태로 턴을 끝내려 할 때만 각 체크의 상태와 정확한 실행 명령,
+//!   앞 보고를 되풀이하지 말라는 말이 사용자 메시지로 돌아온다. 조건을 충족한 턴에는 아무것도 보이지 않는다.
 //! - Token effect: 정상 검증된 턴은 0 토큰. 차단 시에만 짧은 교정 메시지 1건.
 //! - KV Cache effect: 정상 턴에는 없음.
 
@@ -28,6 +29,7 @@ use xita_llm::{BoxFuture, ToolCall};
 use xita_loop::{Hook, PreTool};
 use xita_tools::ToolOutput;
 
+use crate::check_probe;
 use crate::config::{VerificationGate, VerificationSection};
 use crate::sha256::{self, Sha256};
 use crate::workbench::Workbench;
@@ -263,7 +265,7 @@ fn detect_primary_test_command(root: &Path) -> Option<String> {
     None
 }
 
-/// 고속 Git 워크스페이스 SHA-256 지문.
+/// 고속 Git 워크스페이스 SHA-256 지문. 커밋도 변화로 본다 (보고함 검수가 처리 전후를 비교할 때 쓴다).
 /// `HEAD` 커밋 해시 + `git status --porcelain=v1 -z` 로 잡힌 dirty/untracked 파일 중 `ignore_paths` 밖의
 /// 파일만 경로순으로 스트리밍 해싱한다.
 pub fn workspace_fingerprint(cwd: &Path, ignore_paths: &[String]) -> Evidence {
@@ -328,6 +330,163 @@ pub fn workspace_fingerprint(cwd: &Path, ignore_paths: &[String]) -> Evidence {
         }
     }
     Evidence::Captured { fingerprint: hasher.finalize_hex() }
+}
+
+/// 작업 폴더의 내용: 무시 경로를 뺀 파일마다 `종류 blob`
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    fingerprint: String,
+    files: BTreeMap<String, String>,
+}
+
+fn git_out(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git").args(args).current_dir(root).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(format!("git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// 커밋 여부와 상관없이 내용만으로 정해지는 스냅숏. 같은 내용을 커밋하거나 스테이징해도 같다.
+fn content_snapshot(cwd: &Path, ignore_paths: &[String]) -> Result<Snapshot, String> {
+    let root = git_root(cwd).ok_or("not a git workspace")?;
+    let mut files = BTreeMap::new();
+    if git_head(&root).is_some() {
+        let tree = git_out(&root, &["ls-tree", "-r", "-z", "HEAD"])?;
+        for entry in String::from_utf8_lossy(&tree).split('\0') {
+            // `<mode> <type> <blob>\t<path>`
+            let Some((meta, path)) = entry.split_once('\t') else { continue };
+            let mut m = meta.split(' ');
+            let (mode, blob) = (m.next().unwrap_or_default(), m.nth(1).unwrap_or_default());
+            files.insert(path.to_string(), format!("{mode} {blob}"));
+        }
+    }
+    let status = git_out(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let mut dirty = parse_porcelain_z(&status);
+    dirty.retain(|p| !is_ignored_path(p, ignore_paths));
+    dirty.sort();
+    dirty.dedup();
+    let mut regular = Vec::new();
+    for rel in dirty {
+        let full = root.join(&rel);
+        match fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                files.remove(&rel);
+            }
+            Err(e) => return Err(format!("stat failed for {rel}: {e}")),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let to = fs::read_link(&full).map_err(|e| format!("readlink failed for {rel}: {e}"))?;
+                files.insert(rel, format!("120000 {}", link_blob(&root, &to)?));
+            }
+            Ok(meta) if meta.is_file() => {
+                let mode = if exec_bits(&meta) & 0o100 != 0 { "100755" } else { "100644" };
+                regular.push((rel, mode));
+            }
+            Ok(_) => return Err(format!("unsupported entry in workspace: {rel}")),
+        }
+    }
+    for chunk in regular.chunks(200) {
+        let mut args = vec!["hash-object", "--"];
+        args.extend(chunk.iter().map(|(p, _)| p.as_str()));
+        let out = git_out(&root, &args)?;
+        let out = String::from_utf8_lossy(&out);
+        let blobs: Vec<&str> = out.lines().collect();
+        if blobs.len() != chunk.len() {
+            return Err("git hash-object returned an unexpected number of results".into());
+        }
+        for ((rel, mode), blob) in chunk.iter().zip(blobs) {
+            files.insert(rel.clone(), format!("{mode} {blob}"));
+        }
+    }
+    files.retain(|p, _| !is_ignored_path(p, ignore_paths));
+    let mut hasher = Sha256::new();
+    hasher.update(b"content:");
+    for (path, blob) in &files {
+        hasher.update(format!("{blob}\t{path}\0").as_bytes());
+    }
+    Ok(Snapshot { fingerprint: hasher.finalize_hex(), files })
+}
+
+/// 심볼릭 링크가 커밋됐을 때의 blob id (내용 = 가리키는 경로)
+fn link_blob(root: &Path, to: &Path) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(to.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn content_evidence(cwd: &Path, ignore_paths: &[String]) -> Evidence {
+    match content_snapshot(cwd, ignore_paths) {
+        Ok(s) => Evidence::Captured { fingerprint: s.fingerprint },
+        Err(reason) => Evidence::Unavailable { reason },
+    }
+}
+
+/// 검증이 본 내용. 같은 명령 안에서 고치고 테스트했으면, 고친 때가 테스트 시작 전일 때만 고친 뒤의 내용을 검증한 것으로 본다.
+fn checked_content(
+    cwd: &Path,
+    before: &Result<Snapshot, String>,
+    after: &Result<Snapshot, String>,
+    started: Option<SystemTime>,
+) -> Evidence {
+    let (before, after) = match (before, after) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(reason), _) | (_, Err(reason)) => return Evidence::Unavailable { reason: reason.clone() },
+    };
+    let root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let settled = before
+        .files
+        .keys()
+        .chain(after.files.keys())
+        .filter(|p| before.files.get(*p) != after.files.get(*p))
+        .all(|p| started.is_some_and(|t| changed_before(&root.join(p), t)));
+    if settled {
+        Evidence::Captured { fingerprint: after.fingerprint.clone() }
+    } else {
+        Evidence::Unavailable { reason: "workspace changed while the check ran".into() }
+    }
+}
+
+/// 파일이 `at` 전에 마지막으로 바뀌었나. 지운 파일은 남아 있는 가장 가까운 폴더로 본다.
+fn changed_before(path: &Path, at: SystemTime) -> bool {
+    let mut p = path.to_path_buf();
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            return changed_at(&meta).is_some_and(|t| t < at);
+        }
+        if !p.pop() {
+            return false;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn changed_at(meta: &fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    Some(UNIX_EPOCH + std::time::Duration::new(secs, u32::try_from(meta.ctime_nsec()).ok()?))
+}
+
+#[cfg(not(unix))]
+fn changed_at(meta: &fs::Metadata) -> Option<SystemTime> {
+    meta.modified().ok()
+}
+
+/// 작업 폴더이거나 그 저장소의 맨 위인가
+fn same_place(dir: &Path, cwd: &Path) -> bool {
+    let dir = canonical_or_self(dir);
+    dir == canonical_or_self(cwd) || git_root(cwd).is_some_and(|r| dir == canonical_or_self(&r))
 }
 
 fn parse_porcelain_z(bytes: &[u8]) -> Vec<String> {
@@ -463,7 +622,7 @@ pub fn evaluate_checks(
                     && matches!(r.evidence, Evidence::Captured { .. })
             })
         });
-    let current_fp = if needs_fp { Some(workspace_fingerprint(cwd, &eff.ignore_paths)) } else { None };
+    let current_fp = if needs_fp { Some(content_evidence(cwd, &eff.ignore_paths)) } else { None };
 
     eff.checks
         .iter()
@@ -474,6 +633,7 @@ pub fn evaluate_checks(
                 Some(r) if r.status == ReceiptStatus::Started => {
                     CheckState::Failed("started but no completion recorded".into())
                 }
+                Some(Receipt { exit_code: None, .. }) => CheckState::Failed("did not finish".into()),
                 Some(r) if r.exit_code != Some(0) => {
                     CheckState::Failed(format!("exit code {}", r.exit_code.unwrap_or(-1)))
                 }
@@ -497,9 +657,10 @@ pub fn evaluate_checks(
 }
 
 struct PendingCheck {
-    name: String,
-    command: String,
-    before: Evidence,
+    names: Vec<String>,
+    /// 검증 명령 자신의 종료 코드를 남기는 기록 (없으면 도구 결과의 종료 코드를 쓴다)
+    probe: Option<PathBuf>,
+    before: Result<Snapshot, String>,
     started_at_ms: u64,
 }
 
@@ -508,6 +669,13 @@ pub struct GateState {
     start_evidence: Option<Evidence>,
     blocked_in_turn: u32,
     pending: HashMap<String, PendingCheck>,
+    /// 모델이 보낸 명령 → 검증 명령의 종료 코드를 기록하게 감싼 명령
+    instrumented: HashMap<String, String>,
+}
+
+/// `shell` 도구가 실제로 실행할 명령. 검증 명령이 없으면 None (보낸 그대로 실행)
+pub fn take_instrumented(state: &Mutex<GateState>, command: &str) -> Option<String> {
+    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).instrumented.remove(command)
 }
 
 /// 턴 진입 시 공유 게이트 상태에 시작 지문을 기록하고 턴 차단 카운터를 초기화한다.
@@ -517,11 +685,12 @@ pub fn begin_turn_state(state: &Mutex<GateState>, sec: &VerificationSection, cwd
         return;
     }
     let start =
-        if eff.gate == VerificationGate::Changed { Some(workspace_fingerprint(cwd, &eff.ignore_paths)) } else { None };
+        if eff.gate == VerificationGate::Changed { Some(content_evidence(cwd, &eff.ignore_paths)) } else { None };
     let mut g = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     g.start_evidence = start;
     g.blocked_in_turn = 0;
     g.pending.clear();
+    g.instrumented.clear();
 }
 
 /// 턴 완료 시 영수증·워크스페이스 지문을 검사하는 하네스 훅.
@@ -545,7 +714,7 @@ impl VerificationHook {
             return;
         }
         let start = if self.eff.gate == VerificationGate::Changed {
-            Some(workspace_fingerprint(&self.cwd, &self.eff.ignore_paths))
+            Some(content_evidence(&self.cwd, &self.eff.ignore_paths))
         } else {
             None
         };
@@ -553,6 +722,7 @@ impl VerificationHook {
         g.start_evidence = start;
         g.blocked_in_turn = 0;
         g.pending.clear();
+        g.instrumented.clear();
     }
 
     fn has_unsettled_bg(&self) -> bool {
@@ -569,6 +739,13 @@ impl VerificationHook {
  *   변경이 발생한 경우(`changed`: 1회) 또는 항상(`required`: 통과까지) 미실행·실패·stale 체크를 차단한다.
  * 변경 이유: 실제 실행 로그와 워크스페이스 지문 기반 완료 게이트로 미검증 완료 보고를 방지하기 위함.
  * 영향 범위: `[verification] gate != "off"` 로 설정된 프로젝트의 메인 에이전트 턴. `off`(기본)에서는 무동작.
+ *
+ * 변경 전 정책(2026-12-29 이전): 등록된 명령과 글자까지 같은 실행만 인정했고, 검증 뒤 커밋만 해도 stale 로 봤다. 막은 뒤에는
+ *   앞 보고를 어떻게 할지 말하지 않았다.
+ * 변경 후 정책: 옵션을 붙이거나 파이프·`&&`·`;` 로 묶은 전체 테스트도 인정하되, 도구 결과가 아니라 검증 명령 자신의 종료 코드로
+ *   판정한다(`check_probe`). 지문은 커밋 여부와 무관한 내용 기준이다. 막을 때 이미 전달된 보고를 되풀이하지 말라고 알린다.
+ * 변경 이유: 테스트를 돌렸는데도 not_run 으로 막혀 모델이 다시 불리고, 같은 보고가 두 번 나갔다.
+ * 영향 범위: gate 가 켜진 턴의 `shell` 실행과 종료 판정. 일부만 돌린 테스트·백그라운드 실행·다른 폴더의 실행은 전처럼 인정하지 않는다.
  */
 impl Hook for VerificationHook {
     fn pre_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, PreTool> {
@@ -585,31 +762,25 @@ impl Hook for VerificationHook {
             let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
                 return PreTool::Allow;
             };
-            let Some((name, configured_cmd)) = match_check(cmd, &self.cwd, &self.eff.checks) else {
-                return PreTool::Allow;
-            };
-            let before = workspace_fingerprint(&self.cwd, &self.eff.ignore_paths);
-            let started_at_ms = now_ms();
-            let mut receipts = load_receipts(&self.session_dir);
-            receipts.insert(
-                name.to_string(),
-                Receipt {
-                    name: name.to_string(),
-                    command: configured_cmd.to_string(),
-                    cwd: canonical_or_self(&self.cwd).to_string_lossy().into_owned(),
-                    status: ReceiptStatus::Started,
-                    exit_code: None,
-                    evidence: before.clone(),
-                    started_at_ms,
-                    finished_at_ms: None,
-                },
-            );
-            let _ = save_receipts(&self.session_dir, &receipts);
+            let root = git_root(&self.cwd).unwrap_or_else(|| self.cwd.clone());
+            let found = check_probe::find(cmd, &check_probe::accepted(&root, &self.eff.checks));
+            let mut names: Vec<String> = found.iter().map(|f| f.name.clone()).collect();
+            names.sort();
+            names.dedup();
+            let probe = (!found.is_empty()).then(|| check_probe::new_base(&self.session_dir));
+            // 여러 명령을 이어 적은 체크는 감쌀 수 없어 명령 전체가 같을 때만 인정한다
+            if names.is_empty() {
+                match match_check(cmd, &self.cwd, &self.eff.checks) {
+                    Some((name, _)) => names.push(name.to_string()),
+                    None => return PreTool::Allow,
+                }
+            }
+            let before = content_snapshot(&self.cwd, &self.eff.ignore_paths);
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.pending.insert(
-                call.id.clone(),
-                PendingCheck { name: name.to_string(), command: configured_cmd.to_string(), before, started_at_ms },
-            );
+            if let Some(base) = &probe {
+                g.instrumented.insert(cmd.to_string(), check_probe::instrument(cmd, &found, base));
+            }
+            g.pending.insert(call.id.clone(), PendingCheck { names, probe, before, started_at_ms: now_ms() });
             PreTool::Allow
         })
     }
@@ -623,32 +794,32 @@ impl Hook for VerificationHook {
             let Some(pending) = pending else {
                 return output;
             };
-            let after = workspace_fingerprint(&self.cwd, &self.eff.ignore_paths);
-            let evidence = match (&pending.before, &after) {
-                (Evidence::Captured { fingerprint: a }, Evidence::Captured { fingerprint: b }) if a == b => after,
-                (Evidence::Captured { .. }, Evidence::Captured { .. }) => {
-                    Evidence::Unavailable { reason: "workspace changed while the check ran".into() }
-                }
-                (Evidence::Unavailable { reason }, _) | (_, Evidence::Unavailable { reason }) => {
-                    Evidence::Unavailable { reason: reason.clone() }
-                }
-            };
-            let exit_code = extract_exit_code(&output);
-            let finished_at_ms = now_ms().max(pending.started_at_ms);
+            let after = content_snapshot(&self.cwd, &self.eff.ignore_paths);
             let mut receipts = load_receipts(&self.session_dir);
-            receipts.insert(
-                pending.name.clone(),
-                Receipt {
-                    name: pending.name,
-                    command: pending.command,
+            for name in pending.names {
+                let (exit_code, started) = match &pending.probe {
+                    Some(base) => match check_probe::take(base, &name) {
+                        // 다른 폴더에서 돌린 테스트는 이 저장소의 검증이 아니다
+                        Some(ran) if ran.pwd.as_ref().is_none_or(|p| same_place(p, &self.cwd)) => {
+                            (ran.exit_code, Some(ran.started))
+                        }
+                        _ => continue,
+                    },
+                    None => (Some(extract_exit_code(&output)), None),
+                };
+                let Some(command) = self.eff.checks.get(&name) else { continue };
+                let receipt = Receipt {
+                    name: name.clone(),
+                    command: command.clone(),
                     cwd: canonical_or_self(&self.cwd).to_string_lossy().into_owned(),
                     status: ReceiptStatus::Finished,
-                    exit_code: Some(exit_code),
-                    evidence,
+                    exit_code,
+                    evidence: checked_content(&self.cwd, &pending.before, &after, started),
                     started_at_ms: pending.started_at_ms,
-                    finished_at_ms: Some(finished_at_ms),
-                },
-            );
+                    finished_at_ms: Some(now_ms().max(pending.started_at_ms)),
+                };
+                receipts.insert(name, receipt);
+            }
             let _ = save_receipts(&self.session_dir, &receipts);
             output
         })
@@ -675,8 +846,7 @@ impl Hook for VerificationHook {
                 let Some(Evidence::Captured { fingerprint: start_fp }) = start_ev else {
                     return None;
                 };
-                let Evidence::Captured { fingerprint: cur_fp } =
-                    workspace_fingerprint(&self.cwd, &self.eff.ignore_paths)
+                let Evidence::Captured { fingerprint: cur_fp } = content_evidence(&self.cwd, &self.eff.ignore_paths)
                 else {
                     return None;
                 };
@@ -698,6 +868,10 @@ impl Hook for VerificationHook {
         })
     }
 }
+
+/// 턴 종료를 막을 때 붙이는 말: 앞 보고는 이미 사용자 화면에 있다
+const NO_REPEAT: &str = "Your previous message was already delivered to the user. Do not repeat it. When you are done, add only what \
+     is new or different (for example the check result or a correction) in one or two short sentences.";
 
 fn format_gate_message(gate: VerificationGate, failing: &[&CheckSummary]) -> String {
     let mut lines = vec![match gate {
@@ -721,6 +895,7 @@ fn format_gate_message(gate: VerificationGate, failing: &[&CheckSummary]) -> Str
     } else {
         lines.push("Run each listed command exactly as configured until all checks pass.".into());
     }
+    lines.push(NO_REPEAT.into());
     lines.join("\n")
 }
 
@@ -807,6 +982,8 @@ mod tests {
         run(&["config", "user.name", "tester"]);
         fs::write(dir.join("src.rs"), "fn main() {}\n").unwrap();
         fs::write(dir.join("README.md"), "# doc\n").unwrap();
+        // 검증 명령 대역: fail 파일이 있으면 실패한다
+        fs::write(dir.join("check.sh"), "echo checked; [ ! -e fail ] || exit 3\n").unwrap();
         run(&["add", "."]);
         run(&["commit", "-q", "-m", "init"]);
         dir
@@ -852,15 +1029,8 @@ mod tests {
         fs::create_dir_all(&sess_dir).unwrap();
         let bench = Arc::new(Workbench::new(&sess_dir));
 
-        let mut checks = BTreeMap::new();
-        checks.insert("test".into(), "cargo test".into());
-        let eff = EffectiveVerification {
-            gate: VerificationGate::Changed,
-            checks,
-            ignore_paths: vec!["*.md".into(), ".sess-tmp/**".into()],
-            auto_detected: false,
-        };
-        let hook = VerificationHook::new(repo.clone(), sess_dir.clone(), eff.clone(), bench);
+        let eff = eff_with("sh check.sh");
+        let hook = VerificationHook::new(repo.clone(), sess_dir.clone(), eff.clone(), bench.clone());
 
         // 1. 변경 없는 턴 → 통과
         hook.begin_turn();
@@ -876,9 +1046,7 @@ mod tests {
         // 3. 새 턴에서 검증 실행 → 통과
         hook.begin_turn();
         fs::write(repo.join("src.rs"), "fn main() { let _ = 2; }\n").unwrap();
-        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: r#"{"command":"cargo test"}"#.into() };
-        assert!(matches!(hook.pre_tool(&call).await, PreTool::Allow));
-        let _ = hook.post_tool(&call, ToolOutput::ok("ok")).await;
+        run_shell(&hook, &bench, &repo, "sh check.sh").await;
         assert!(hook.on_stop(false, "done").await.is_none(), "신선한 통과 영수증이 있으면 통과");
 
         // 4. 통과 후 파일 재수정 → 영수증이 stale 로 전환되어 다시 차단
@@ -886,7 +1054,98 @@ mod tests {
         fs::write(repo.join("src.rs"), "fn main() { let _ = 3; }\n").unwrap();
         let stale_block = hook.on_stop(false, "done").await.expect("재수정 후 stale 차단");
         assert!(stale_block.contains("stale"));
+        assert!(stale_block.contains("Do not repeat it"), "앞 보고를 되풀이하지 않게 한다");
 
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    fn eff_with(check: &str) -> EffectiveVerification {
+        EffectiveVerification {
+            gate: VerificationGate::Changed,
+            checks: BTreeMap::from([("test".to_string(), check.to_string())]),
+            ignore_paths: vec!["*.md".into(), ".sess-tmp/**".into()],
+            auto_detected: false,
+        }
+    }
+
+    /// 루프처럼 훅 → 진짜 shell 도구 → 훅 순서로 돌린다
+    async fn run_shell(hook: &VerificationHook, bench: &Arc<Workbench>, repo: &Path, command: &str) -> String {
+        use xita_tools::Tool;
+        let shell = crate::fs_tools::Shell {
+            roots: crate::fs_tools::Roots::new(repo.to_path_buf(), &[]),
+            bench: bench.clone(),
+            session_id: None,
+        };
+        let args = serde_json::json!({ "command": command });
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: args.to_string() };
+        assert!(matches!(hook.pre_tool(&call).await, PreTool::Allow));
+        let output = shell.execute(args).await;
+        hook.post_tool(&call, output).await.content
+    }
+
+    /// (고친 뒤 실행한 명령, 막는 사유. None = 통과)
+    #[tokio::test]
+    async fn gate_judges_the_check_itself_not_the_whole_command() {
+        for (command, want) in [
+            ("sh check.sh -q 2>&1 | tail -1", None),
+            ("sh check.sh > .sess-tmp/out.log; tail -1 .sess-tmp/out.log", None),
+            ("sh check.sh && git add -A && git commit -qm done", None),
+            ("echo '// 3' >> src.rs; sh check.sh", None),
+            ("rm extra.rs && sh check.sh", None),
+            ("sh check.sh; echo '// 3' >> src.rs", Some("stale")),
+            ("echo broken > fail; sh check.sh | tail -1", Some("failed (exit code 3)")),
+            ("echo broken > fail; sh check.sh || true", Some("failed (exit code 3)")),
+            ("sh check.sh --filter one", Some("not_run")),
+            ("echo sh check.sh", Some("not_run")),
+            ("false && sh check.sh", Some("not_run")),
+            ("mkdir -p sub && cp check.sh sub && cd sub && sh check.sh", Some("not_run")),
+        ] {
+            let repo = init_git_repo("judge");
+            let sess_dir = repo.join(".sess-tmp");
+            fs::create_dir_all(&sess_dir).unwrap();
+            fs::write(repo.join(".git/info/exclude"), ".sess-tmp/\n").unwrap();
+            fs::write(repo.join("extra.rs"), "").unwrap();
+            let bench = Arc::new(Workbench::new(&sess_dir));
+            let hook = VerificationHook::new(repo.clone(), sess_dir.clone(), eff_with("sh check.sh"), bench.clone());
+            hook.begin_turn();
+            fs::write(repo.join("src.rs"), "fn main() { let _ = 2; }\n").unwrap();
+            let output = run_shell(&hook, &bench, &repo, command).await;
+            assert!(!output.contains("__xita_rc"), "감싼 흔적이 결과에 보이지 않는다: {output}");
+            let got = hook.on_stop(false, "done").await;
+            match want {
+                None => assert_eq!(got, None, "{command}"),
+                Some(w) => assert!(got.as_deref().is_some_and(|g| g.contains(w)), "{command}: {got:?}"),
+            }
+            let left = fs::read_dir(&sess_dir).unwrap().flatten();
+            let left: Vec<_> = left.filter(|e| e.file_name().to_string_lossy().starts_with("check-")).collect();
+            assert!(left.is_empty(), "{command}: 기록 파일이 남았다");
+            let _ = fs::remove_dir_all(&repo);
+        }
+    }
+
+    #[test]
+    fn content_snapshot_is_the_same_before_and_after_commit() {
+        let repo = init_git_repo("content");
+        let git =
+            |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        let ignore = vec!["*.md".to_string()];
+        let shot = || content_snapshot(&repo, &ignore).unwrap().fingerprint;
+        let start = shot();
+        fs::write(repo.join("src.rs"), "fn main() { let _ = 1; }\n").unwrap();
+        fs::write(repo.join("새 파일.rs"), "x\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("src.rs", repo.join("link.rs")).unwrap();
+        fs::remove_file(repo.join("check.sh")).unwrap();
+        let edited = shot();
+        assert_ne!(start, edited);
+        git(&["add", "-A"]);
+        assert_eq!(edited, shot(), "스테이징해도 같다");
+        git(&["commit", "-qm", "same content"]);
+        assert_eq!(edited, shot(), "커밋해도 같다");
+        fs::write(repo.join("README.md"), "# changed\n").unwrap();
+        assert_eq!(edited, shot(), "무시 경로는 보지 않는다");
+        fs::write(repo.join("src.rs"), "fn main() {}\n").unwrap();
+        assert_ne!(edited, shot());
         let _ = fs::remove_dir_all(&repo);
     }
 

@@ -1625,8 +1625,8 @@ impl Hook for WorkContinueHook {
             }
             let id = self.linked_build()?;
             Some(crate::tr!(
-                "작업 {id}이(가) 아직 BUILD 상태다. 계획된 남은 단계를 중간에 멈추지 말고 한 턴에서 끝까지 진행한 뒤 검증하고 xita_work_finish로 마감하라. 소유자의 결정·권한·정보가 꼭 필요해 멈추는 경우라면 그 사유를 분명히 보고하라.",
-                "Work item {id} is still BUILD. Do not stop between planned steps: carry the remaining steps through to the end in this turn, verify, then close with xita_work_finish. If you must stop because you genuinely need the owner's decision, permission, or information, report that reason plainly."
+                "작업 {id}이(가) 아직 BUILD 상태다. 계획된 남은 단계를 중간에 멈추지 말고 한 턴에서 끝까지 진행한 뒤 검증하고 xita_work_finish로 마감하라. 소유자의 결정·권한·정보가 꼭 필요해 멈추는 경우라면 그 사유를 분명히 보고하라. 앞에서 한 보고는 이미 전달됐으니 되풀이하지 말고 새로 한 일만 적어라.",
+                "Work item {id} is still BUILD. Do not stop between planned steps: carry the remaining steps through to the end in this turn, verify, then close with xita_work_finish. If you must stop because you genuinely need the owner's decision, permission, or information, report that reason plainly. Your previous message was already delivered: do not repeat it, add only what is new."
             ))
         })
     }

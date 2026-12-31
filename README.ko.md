@@ -94,7 +94,7 @@ xita run -m "$MODEL" -e "$EFFORT" "..."
 | `/language [ko \| en]` | 화면 언어 전환 |
 | `/clear`, `/help`, `/exit` | 화면 지우기 · 도움말 · 종료 |
 
-- **단축키**: `Enter` 보내기 · `Shift+Enter` / `Alt+Enter` / `Ctrl+J` 줄바꿈 · `↑↓` 입력 기록 · `→` 다음 메시지 제안 채우기 · `Shift+Tab` 권한 모드 · `Ctrl+V` 클립보드 그림 · `Ctrl+O` 도구 결과 전체 펴기/접기 · `Esc` 멈춤 · `Ctrl+D` 종료. `!`로 시작하면 셸 명령을 바로 실행해 다음 턴에 전달합니다.
+- **단축키**: `Enter` 보내기 · `Shift+Enter` / `Alt+Enter` / `Ctrl+J` 줄바꿈 · `↑↓` 줄 이동·입력 기록 · `→` 다음 메시지 제안 채우기 · `Shift+Tab` 권한 모드 · `Ctrl+V` 클립보드 그림 · `Ctrl+O` 도구 결과 전체 펴기/접기 · `Esc` 멈춤 · `Ctrl+D` 종료. `!`로 시작하면 셸 명령을 바로 실행해 다음 턴에 전달합니다.
 - **Steer & Queue**: 응답 중에 `Enter`를 누르면 현재 턴의 다음 단계에 끼워 넣고(steer), `Tab`을 누르면 응답 종료 후 새 턴으로 보냅니다(queue). xita 웹·xita 데스크탑 채팅도 동일합니다.
 - **대화형 카드**: 도구 승인 카드에 이 세션/항상 허용의 실제 적용 범위를 표시하며, 질문 카드(`ask_user`)는 방향키·숫자 선택, 직접 입력, `c` 키 복사를 지원합니다.
 - **인라인 그래픽**: Kitty-graphics 지원 터미널(Kitty, Ghostty, WezTerm 등)에서는 `mermaid`·`svg` 블록을 인라인 그림으로 렌더링하고, 그 외 터미널에서는 텍스트로 깔끔하게 대체합니다.

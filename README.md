@@ -94,7 +94,7 @@ Type `/` to open the command palette with live filtering.
 | `/language [ko \| en]` | Switch UI language |
 | `/clear`, `/help`, `/exit` | Clear view, help, exit |
 
-- **Keybindings**: `Enter` send · `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline · `↑↓` history · `→` accept next-message suggestion · `Shift+Tab` mode · `Ctrl+V` paste clipboard image · `Ctrl+O` expand/collapse all tool results · `Esc` stop turn · `Ctrl+D` exit. Prefix input with `!` to run a shell command directly and share its output with the next turn.
+- **Keybindings**: `Enter` send · `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline · `↑↓` move by line/history · `→` accept next-message suggestion · `Shift+Tab` mode · `Ctrl+V` paste clipboard image · `Ctrl+O` expand/collapse all tool results · `Esc` stop turn · `Ctrl+D` exit. Prefix input with `!` to run a shell command directly and share its output with the next turn.
 - **Steer & Queue**: While a turn is streaming, press `Enter` to steer into the next step of the current turn, or `Tab` to queue as the next turn (same in xita web and xita desktop).
 - **Interactive Cards**: Approval cards show the exact scope of session/permanent allowances; question cards (`ask_user`) support arrow/number selection, custom text input, and `c` to copy.
 - **Inline Graphics**: Renders fenced `mermaid` and `svg` blocks inline on Kitty-graphics terminals (Kitty, Ghostty, WezTerm, etc.), with clean text fallbacks elsewhere.

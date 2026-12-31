@@ -392,8 +392,8 @@ pub const EFFORT_ARGS: &[&str] = &["none", "low", "medium", "high", "xhigh", "ma
 
 pub fn keys() -> &'static str {
     crate::i18n::t(
-        "키: Enter 보내기 · Alt+Enter/Ctrl+J 줄바꿈 · ↑↓ 입력 기록 · → 제안 채우기 · Shift+Tab 모드 · Ctrl+V 그림 붙이기 · @경로 첨부 · !명령 셸 실행 · 휠/PageUp·PageDown 대화 스크롤 · Esc 멈춤 · Ctrl+D 끝내기 · / 명령",
-        "Keys: Enter send · Alt+Enter/Ctrl+J newline · ↑↓ history · → use suggestion · Shift+Tab mode · Ctrl+V paste image · @path attach · !command run in the shell · wheel/PageUp·PageDown scroll · Esc stop · Ctrl+D quit · / commands",
+        "키: Enter 보내기 · Shift+Enter/Alt+Enter/Ctrl+J 줄바꿈 · ↑↓ 줄 이동·입력 기록 · → 제안 채우기 · Shift+Tab 모드 · Ctrl+V 그림 붙이기 · @경로 첨부 · !명령 셸 실행 · 휠/PageUp·PageDown 대화 스크롤 · Esc 멈춤 · Ctrl+D 끝내기 · / 명령",
+        "Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · ↑↓ move by line/history · → use suggestion · Shift+Tab mode · Ctrl+V paste image · @path attach · !command run in the shell · wheel/PageUp·PageDown scroll · Esc stop · Ctrl+D quit · / commands",
     )
 }
 

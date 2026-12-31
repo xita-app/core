@@ -254,6 +254,11 @@ struct App {
     streaming: Option<Kind>,
     input: Vec<char>,
     cursor: usize,
+    /// ↑↓ 로 줄을 옮긴 뒤의 커서 자리와 지키려는 칸 (커서가 그 자리에 있을 때만 쓴다)
+    goal_col: Option<(usize, usize)>,
+    /// 마지막으로 그린 입력창의 글자 폭과 맨 위에 보인 줄
+    input_width: usize,
+    input_top: usize,
     history: Vec<String>,
     hist_pos: Option<usize>,
     /// 기록을 처음 ↑ 로 거슬러 올라갈 때 맡아 둔 쓰던 입력 (↓ 로 끝까지 내려오면 되돌린다)
@@ -401,6 +406,9 @@ impl App {
             streaming: None,
             input: vec![],
             cursor: 0,
+            goal_col: None,
+            input_width: usize::MAX,
+            input_top: 0,
             history: vec![],
             hist_pos: None,
             draft: None,
@@ -657,7 +665,7 @@ async fn show(app: &mut App, backend: Backend) -> Result<(), xita_harness::Error
      * 변경 이유: CLI 에서 Shift+Enter 로 개행 (소유자 요청 2026-11-02).
      * 영향 범위: TUI 키 입력. Terminal.app 처럼 지원하지 않는 터미널은 전과 같다 (Ctrl+J·Option+Enter 로 개행).
      */
-    execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)).ok();
+    execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KEYBOARD_FLAGS)).ok();
     // ```svg 그림: 환경 변수로 kitty graphics(유니코드 자리표시) 지원을 보고 켠다. 질의·응답 대기는 하지 않는다
     crate::graphics::start();
     // 원래 탭 제목을 터미널 제목 스택에 넣어 두고 끝날 때 되돌린다 (xterm CSI 22/23 t)
@@ -963,7 +971,14 @@ fn repaint(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
  *   명령 목록·선택기·승인 창이 열리고 닫히거나 바뀔 때, 입력이 바뀔 때도 같다 (목록이 덮었던 한글 자리에 얼룩이 남았다).
  * 영향 범위: TUI 그리기. 글자가 한 줄 안에서만 늘어나는 스트리밍은 그대로 diff 로 그린다.
  */
+/* 키보드 확장 유지
+ * 변경 전 정책: 키보드 확장(Shift+Enter 구분)은 화면을 열 때 한 번만 요청했다.
+ * 변경 후 정책: 그릴 때마다 같은 값을 다시 알린다 (`CSI = 값 ; 1 u`, 쌓이지 않고 지금 값을 정한다). 쉬는 중에도 1초마다 그린다.
+ * 변경 이유: 터미널이 도중에 요청을 잊으면(원격 화면을 다시 붙일 때 등) Shift+Enter 가 xita 가 읽지 못하는
+ *   신호(`CSI 27;2;13~`)로 와서 개행도 전송도 되지 않았다.
+ * 영향 범위: TUI 가 떠 있는 동안의 키 입력. 확장을 모르는 터미널은 무시한다. 커서가 움직여도 되게 그리기 전에 쓴다. */
 fn redraw(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+    use ratatui::crossterm::style::Print;
     use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
     // `@` 완성 후보: 폴더가 바뀌었을 때만 읽는다 (팝업 크기가 overlay_key 에 들어가므로 그 전에)
     refresh_at_dir(app);
@@ -974,7 +989,7 @@ fn redraw(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> 
     let max_top = total.saturating_sub(h);
     let top = app.scroll_top.filter(|t| *t < max_top).unwrap_or(max_top);
     let view = (top, total, body.width, body.height, overlay_key(app));
-    execute!(std::io::stdout(), BeginSynchronizedUpdate)?;
+    execute!(std::io::stdout(), BeginSynchronizedUpdate, Print(format!("\x1b[={};1u", KEYBOARD_FLAGS.bits())))?;
     if view != app.last_view {
         app.last_view = view;
         repaint(terminal)?;
@@ -1408,6 +1423,9 @@ fn when_at_off(ms: u64, _now: u64, off: i64) -> String {
     let (y, m, d) = civil_from_days(local.div_euclid(86_400));
     format!("{y:04}-{m:02}-{d:02} {hm}")
 }
+
+/// 터미널에 켜 달라고 하는 키보드 확장 (모호한 키 구분만)
+const KEYBOARD_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
 /// 연달아 이만큼 실패하면 (약 5초) 터미널이 사라진 것으로 보고 끝낸다
 const MAX_IO_FAILS: u32 = 50;
@@ -2991,8 +3009,8 @@ fn on_key(app: &mut App, k: KeyEvent, runner: &Arc<Backend>, tx: &mpsc::Unbounde
         KeyCode::End => app.cursor = line_end(app),
         KeyCode::PageUp => scroll_body(app, -half_page(app)),
         KeyCode::PageDown => scroll_body(app, half_page(app)),
-        KeyCode::Up if !app.input.contains(&'\n') => history(app, -1),
-        KeyCode::Down if !app.input.contains(&'\n') => history(app, 1),
+        KeyCode::Up => move_line(app, -1),
+        KeyCode::Down => move_line(app, 1),
         _ => {}
     }
 }
@@ -3010,13 +3028,32 @@ fn line_end(app: &App) -> usize {
     app.input[app.cursor..].iter().position(|&c| c == '\n').map_or(app.input.len(), |i| app.cursor + i)
 }
 
+/* 여러 줄 입력의 ↑↓
+ * 변경 전 정책: 입력에 개행이 있으면 ↑↓ 가 아무 일도 하지 않았다. 여러 줄짜리 기록을 불러오면 다음 기록으로도 못 갔다.
+ * 변경 후 정책: 화면에 보이는 줄(개행·폭에 접힌 줄) 단위로 커서를 옮기고, 맨 윗줄의 ↑ 와 맨 아랫줄의 ↓ 만 입력 기록으로 간다.
+ *   짧은 줄을 지나도 처음 칸을 지킨다.
+ * 변경 이유: 개행이 든 글에서 커서를 윗줄로 옮길 수 없었다.
+ * 영향 범위: TUI 입력창의 ↑↓. 한 줄 입력은 전처럼 바로 기록으로 간다. */
+fn move_line(app: &mut App, dir: i32) {
+    let (row, col) = cursor_pos(&app.input, app.cursor, app.input_width);
+    let goal = app.goal_col.filter(|(at, _)| *at == app.cursor).map_or(col, |(_, goal)| goal);
+    let target = if dir < 0 { row.checked_sub(1) } else { Some(row + 1) };
+    match target.and_then(|row| cursor_at(&app.input, row, goal, app.input_width)) {
+        Some(at) => {
+            app.cursor = at;
+            app.goal_col = Some((at, goal));
+        }
+        None => history(app, dir),
+    }
+}
+
 /*
  * 변경 전 정책: ↑ 로 기록을 불러오면 쓰던 입력(글자·첨부)이 버려졌고, ↓ 로 끝까지 내려오면 빈 입력이 됐다.
  *   기록을 보지 않을 때 ↓ 를 눌러도 입력이 지워졌다.
  * 변경 후 정책: 처음 ↑ 를 누를 때 쓰던 입력·커서·첨부(그림·파일·붙여넣기)를 맡아 두고, ↓ 로 끝까지 내려오면
  *   그대로 되돌린다. 기록을 보지 않을 때 ↓ 는 아무것도 하지 않는다. 기록 항목을 보내면 맡아 둔 입력은 버린다.
  * 변경 이유: 기록을 훑어봐도 쓰던 글이 사라지지 않게.
- * 영향 범위: TUI 입력창의 ↑↓ (한 줄 입력·명령 팝업이 없을 때). Esc·Ctrl+C 로 비우기는 그대로.
+ * 영향 범위: TUI 입력창의 ↑↓ (맨 윗줄·아랫줄일 때, 명령 팝업이 없을 때). Esc·Ctrl+C 로 비우기는 그대로.
  */
 fn history(app: &mut App, dir: i32) {
     if app.history.is_empty() {
@@ -4520,8 +4557,15 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         .title(Line::from(vec![Span::styled("─".repeat(SIDE.saturating_sub(1)), border), Span::raw(title)]));
     let inner = block.inner(input);
     let inner = Rect { x: inner.x + SIDE as u16, width: inner.width.saturating_sub(SIDE as u16 * 2), ..inner };
-    let rows = wrap_chars(&app.input, inner.width.saturating_sub(2) as usize);
-    let first = rows.len().saturating_sub(inner.height as usize);
+    /* 변경 전 정책: 입력이 창보다 길면 늘 끝 줄들만 보였다. 커서가 위로 가면 화면 밖이라 보이지 않았다.
+     * 변경 후 정책: 커서가 있는 줄이 늘 보이게 따라간다. 끝에서 쓰는 동안은 전처럼 끝 줄들이 보인다.
+     * 변경 이유: ↑↓ 로 긴 입력의 윗줄을 고칠 수 있게.
+     * 영향 범위: TUI 입력창에서 창 높이(8줄)를 넘는 입력. */
+    app.input_width = inner.width.saturating_sub(2) as usize;
+    let rows = wrap_chars(&app.input, app.input_width);
+    let (cr, cc) = cursor_pos(&app.input, app.cursor, app.input_width);
+    app.input_top = input_top(app.input_top, cr, rows.len(), inner.height as usize);
+    let first = app.input_top;
     let suggestion = app.suggestion.as_ref().filter(|_| app.input.is_empty() && app.busy.is_none());
     let input_view: Vec<Line> = if let Some(sug) = suggestion {
         vec![Line::from(vec![
@@ -4558,7 +4602,6 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     };
     f.render_widget(block, input);
     f.render_widget(Paragraph::new(input_view), inner);
-    let (cr, cc) = cursor_pos(&app.input, app.cursor, inner.width.saturating_sub(2) as usize);
     if app.picker.is_none() && app.prompt.is_none() && cr >= first {
         f.set_cursor_position(Position::new(inner.x + 2 + cc as u16, inner.y + (cr - first) as u16));
     }
@@ -5367,6 +5410,38 @@ fn cursor_pos(chars: &[char], cursor: usize, width: usize) -> (usize, usize) {
         col += cw;
     }
     if col >= width { (row + 1, 0) } else { (row, col) }
+}
+
+/// [`cursor_pos`] 의 반대: 그 줄에서 `col` 을 넘지 않는 가장 오른쪽 자리. 그 줄이 없으면 None
+fn cursor_at(chars: &[char], row: usize, col: usize, width: usize) -> Option<usize> {
+    let width = width.max(1);
+    let (mut r, mut c, mut found) = (0, 0, None);
+    for i in 0..=chars.len() {
+        let at = if c >= width { (r + 1, 0) } else { (r, c) };
+        if at.0 > row {
+            break;
+        }
+        if at.0 == row && at.1 <= col {
+            found = Some(i);
+        }
+        match chars.get(i) {
+            Some('\n') => (r, c) = (r + 1, 0),
+            Some(ch) => {
+                let cw = ch.width().unwrap_or(0);
+                if c + cw > width {
+                    (r, c) = (r + 1, 0);
+                }
+                c += cw;
+            }
+            None => {}
+        }
+    }
+    found
+}
+
+/// 입력창에 보일 첫 줄: 보던 자리를 지키다가 커서가 벗어날 때만 따라간다
+fn input_top(top: usize, cursor_row: usize, rows: usize, height: usize) -> usize {
+    top.min(cursor_row).max((cursor_row + 1).saturating_sub(height)).min(rows.saturating_sub(height))
 }
 
 #[cfg(test)]
@@ -6642,6 +6717,91 @@ mod tests {
         let chars: Vec<char> = "가나다\nx".chars().collect();
         assert_eq!(cursor_pos(&chars, 2, 4), (1, 0), "폭 4 에서 '가나' 뒤는 다음 줄 처음");
         assert_eq!(cursor_pos(&chars, 5, 4), (2, 1));
+    }
+
+    #[test]
+    fn cursor_at_is_the_inverse_of_cursor_pos() {
+        let chars: Vec<char> = "가나다라\n\nabc".chars().collect();
+        for (row, col, want) in [(0, 9, 1), (0, 2, 1), (0, 3, 1), (1, 0, 2), (1, 2, 3), (2, 5, 5), (3, 1, 7), (3, 9, 9)]
+        {
+            let at = cursor_at(&chars, row, col, 4).unwrap();
+            assert_eq!(at, want, "줄 {row} 칸 {col}");
+            assert_eq!(cursor_pos(&chars, at, 4).0, row, "고른 자리는 늘 그 줄에 있다");
+        }
+        assert_eq!(cursor_at(&chars, 4, 0, 4), None, "없는 줄");
+    }
+
+    #[test]
+    fn arrows_move_between_input_lines_then_reach_history() {
+        let home = std::env::temp_dir();
+        let mut app = App::new(home.clone());
+        let runner = Arc::new(Backend::Setup(xita_harness::config::Layers { home, profile: None, patches: vec![] }));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let press = |app: &mut App, c: KeyCode| {
+            on_terminal_event(app, Event::Key(KeyEvent::new(c, KeyModifiers::NONE)), &runner, &tx);
+        };
+        app.history = vec!["옛 말\n둘째 줄".into(), "한 줄".into()];
+
+        // 짧은 줄을 지나도 처음 칸을 지킨다
+        app.set_input("abcdef\nx\nabcdef");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 8, "짧은 줄은 끝으로");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 6, "긴 줄에서는 처음 칸으로");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.cursor, 15);
+        assert_eq!(app.input_text(), "abcdef\nx\nabcdef", "줄을 옮기는 동안 글은 그대로");
+        // 좌우로 움직이면 그 칸이 새 기준이다
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 0);
+
+        // 맨 윗줄에서 ↑ 는 기록, 여러 줄짜리 기록도 지나갈 수 있고 ↓ 로 쓰던 글이 돌아온다
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input_text(), "한 줄");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input_text(), "옛 말\n둘째 줄");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.input_text(), "한 줄");
+        press(&mut app, KeyCode::Down);
+        assert_eq!((app.input_text().as_str(), app.cursor), ("abcdef\nx\nabcdef", 0));
+
+        // 폭에 접힌 줄도 한 줄로 친다
+        app.set_input("가나다라마");
+        app.input_width = 4;
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 3);
+        assert!(app.hist_pos.is_none(), "접힌 줄이 남았으면 기록으로 가지 않는다");
+    }
+
+    #[test]
+    fn long_input_scrolls_with_the_cursor() {
+        let mut app = App::new(std::env::temp_dir());
+        app.set_input(&(1..=12).map(|i| format!("line{i:02}")).collect::<Vec<_>>().join("\n"));
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
+        let mut screen = |app: &mut App| {
+            t.draw(|f| draw(f, app)).unwrap();
+            let row = t.get_cursor_position().unwrap().y;
+            let buf = t.backend().buffer().clone();
+            let line = |y: u16| (0..60).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+            ((0..24).map(line).collect::<Vec<_>>().join("\n"), line(row))
+        };
+        let (all, at) = screen(&mut app);
+        assert!(all.contains("line05") && !all.contains("line04") && at.contains("line12"), "{all}");
+        for want in (1..12).rev() {
+            move_line(&mut app, -1);
+            let (all, at) = screen(&mut app);
+            assert!(at.contains(&format!("line{want:02}")), "커서 줄이 보여야 한다: {at}\n{all}");
+        }
+        // 윗부분이 보이는 채로 한 줄 내려가면 화면은 그대로다
+        move_line(&mut app, 1);
+        let (all, at) = screen(&mut app);
+        assert!(all.contains("line01") && at.contains("line02"), "{all}");
+        // 짧은 글로 바뀌면 처음부터 보인다
+        app.set_input("짧은 글");
+        assert_eq!(screen(&mut app).1.matches('›').count(), 1);
     }
 
     #[test]

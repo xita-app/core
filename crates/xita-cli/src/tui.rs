@@ -2822,6 +2822,33 @@ fn attach_paste(app: &mut App, text: &str) {
     }
 }
 
+fn image_mark(n: usize) -> String {
+    format!("[Image #{n}]")
+}
+
+fn file_mark(n: usize) -> String {
+    format!("[File #{n}:")
+}
+
+fn paste_mark(n: usize) -> String {
+    format!("[Paste #{n} ")
+}
+
+/*
+ * 변경 전 정책: 입력창 윗선의 첨부 개수는 붙였던 것을 모두 셌다. 표시를 지워도 숫자가 남아 아직 보낼 것처럼 보였다.
+ * 변경 후 정책: 보낼 때와 같은 기준으로, 입력에 표시가 남아 있는 첨부만 센다. 하나도 없으면 개수를 보이지 않는다.
+ * 변경 이유: 지운 첨부는 보내지 않으므로 화면도 그렇게 보여야 한다.
+ * 영향 범위: TUI 입력창 윗선의 글자. 첨부를 보내는 규칙과 대기열은 그대로다.
+ */
+/// `text` 에 표시가 남아 있는 첨부 개수: (그림, 파일, 붙여넣기)
+fn attached(app: &App, text: &str) -> (usize, usize, usize) {
+    (
+        app.attachments.iter().filter(|(n, _)| text.contains(&image_mark(*n))).count(),
+        app.files.iter().filter(|(n, _)| text.contains(&file_mark(*n))).count(),
+        app.pastes.iter().filter(|(n, _)| text.contains(&paste_mark(*n))).count(),
+    )
+}
+
 /*
  * 변경 전 정책: 전송 시 그림만 골라 실었고, 파일·붙여넣기 원문은 입력에 보이는 글자뿐이었다.
  * 변경 후 정책: 표시가 입력에 남아 있는 첨부만 골라 파일은 `<file>` 블록, 접어 둔 붙여넣기는 `<pasted>`
@@ -2833,18 +2860,18 @@ fn attach_paste(app: &mut App, text: &str) {
 fn take_attachments(app: &mut App, text: &str) -> (String, Vec<xita_llm::Image>) {
     let images: Vec<xita_llm::Image> = std::mem::take(&mut app.attachments)
         .into_iter()
-        .filter(|(n, _)| text.contains(&format!("[Image #{n}]")))
+        .filter(|(n, _)| text.contains(&image_mark(*n)))
         .map(|(_, img)| img)
         .collect();
     let mut extra: Vec<String> = std::mem::take(&mut app.files)
         .into_iter()
-        .filter(|(n, _)| text.contains(&format!("[File #{n}:")))
+        .filter(|(n, _)| text.contains(&file_mark(*n)))
         .map(|(_, path)| xita_harness::attach::file_block(&path, &path.display().to_string()))
         .collect();
     extra.extend(
         std::mem::take(&mut app.pastes)
             .into_iter()
-            .filter(|(n, _)| text.contains(&format!("[Paste #{n} ")))
+            .filter(|(n, _)| text.contains(&paste_mark(*n)))
             .map(|(n, p)| format!("<pasted #{n}>\n{p}\n</pasted>")),
     );
     if extra.is_empty() {
@@ -3183,9 +3210,7 @@ fn send_while_busy(app: &mut App, runner: &Arc<Backend>, text: String, queue: bo
         ));
         return;
     }
-    let has_attachment = app.attachments.iter().any(|(n, _)| text.contains(&format!("[Image #{n}]")))
-        || app.files.iter().any(|(n, _)| text.contains(&format!("[File #{n}:")))
-        || app.pastes.iter().any(|(n, _)| text.contains(&format!("[Paste #{n} ")));
+    let has_attachment = attached(app, &text) != (0, 0, 0);
     app.history.push(text.clone());
     app.hist_pos = None;
     app.draft = None;
@@ -4537,14 +4562,16 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
             tr!(" xita · ↩ steer(지금 반영) · Tab queue(끝나면) ", " xita · ↩ steer (now) · Tab queue (after) ")
         }
         None if !app.queued.is_empty() => tr!(" xita · 대기열 {}개 ", " xita · {} queued ", app.queued.len()),
-        None if !(app.attachments.is_empty() && app.files.is_empty() && app.pastes.is_empty()) => tr!(
-            " xita · 그림 {}장 · 파일 {}개 · 붙여넣기 {}개 ",
-            " xita · {} image(s) · {} file(s) · {} paste(s) ",
-            app.attachments.len(),
-            app.files.len(),
-            app.pastes.len()
-        ),
-        None => " xita ".into(),
+        None => match attached(app, &app.input_text()) {
+            (0, 0, 0) => " xita ".into(),
+            (images, files, pastes) => tr!(
+                " xita · 그림 {}장 · 파일 {}개 · 붙여넣기 {}개 ",
+                " xita · {} image(s) · {} file(s) · {} paste(s) ",
+                images,
+                files,
+                pastes
+            ),
+        },
     };
     /* 변경 전 정책: 제목 앞을 공백으로 채워 윗선이 제목 왼쪽에서 끊겨 보였다.
      * 변경 후 정책: 제목 앞도 같은 선(─)으로 이어 그린다 (제목 글자는 입력 줄 `›` 와 같은 칸에서 시작).
@@ -5495,8 +5522,11 @@ mod tests {
         let text = app.input_text();
         assert!(text.contains(&format!("[File #1:{}]", f.file_name().unwrap().to_string_lossy())), "{text}");
         assert!(text.contains("[Paste #1 +2 lines]"), "{text}");
+        assert_eq!(attached(&app, &text), (0, 1, 2));
         // 토큰을 지운 붙여넣기는 빠지고, 남은 토큰의 원문·파일 내용은 메시지 끝에 붙는다
         let shown = text.replace("[Paste #2 +3 lines] ", "");
+        assert_eq!(attached(&app, &shown), (0, 1, 1), "화면의 개수도 보낼 것만 센다");
+        assert_eq!(attached(&app, ""), (0, 0, 0));
         let (full, images) = take_attachments(&mut app, &shown);
         assert!(images.is_empty());
         assert!(full.starts_with(&shown), "{full}");
@@ -5505,6 +5535,25 @@ mod tests {
         assert!(!full.contains("<pasted #2>"), "{full}");
         assert!(app.files.is_empty() && app.pastes.is_empty());
         let _ = std::fs::remove_file(&f);
+    }
+
+    /// 그림 표시를 지우면 입력창 윗선의 개수도 사라진다
+    #[test]
+    fn the_attachment_count_goes_with_its_mark() {
+        let mut app = App::new(std::env::temp_dir());
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut counted = |app: &mut App| {
+            t.draw(|f| draw(f, app)).unwrap();
+            let screen: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+            // 넓은 글자의 둘째 칸에는 아래에 있던 윗선(─)이 남는다
+            let screen = screen.replace([' ', '─'], "");
+            screen.contains("그림1장") || screen.contains("1image(s)")
+        };
+        assert!(!counted(&mut app));
+        attach_image(&mut app, xita_llm::Image { media_type: "image/png".into(), data: String::new() });
+        assert!(counted(&mut app));
+        app.set_input("글만 남김");
+        assert!(!counted(&mut app));
     }
 
     /// 한 줄 붙여넣기: 200자까지는 그대로, 넘으면 접고 원문은 보낼 때 붙는다. 명령을 쓰는 중에는 접지 않는다.

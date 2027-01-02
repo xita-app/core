@@ -178,6 +178,17 @@ impl ClaudeCli {
              * 변경 이유: 글에 적힌 경로일 뿐인데 비밀 파일 내용이 밖으로 나갈 수 있었다.
              * 영향 범위: claude-cli provider 의 모든 요청. */
             .env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")
+            /* provider 자식의 원격 telemetry 차단 (2026-01-02)
+             * 변경 전 정책: xita 의 claude-cli provider 는 자식 환경에 telemetry 설정을 두지 않아 Claude Code 기본값
+             *   (usage metrics on, error reports on, 기능 플래그 조회)이 그대로 적용됐다.
+             * 변경 후 정책: metrics·error reports·설문·비필수 트래픽을 모두 끈 환경에서 띄운다. `--setting-sources local`
+             *   로 사용자 settings.json 을 읽지 않으므로 환경변수가 유일한 차단 지점이다.
+             * 변경 이유: xita 대화의 진실은 로컬 세션 로그이고, 모델 제공사로 나가는 운영 telemetry 는 제품 동작에 필요 없다.
+             * 영향 범위: claude-cli provider 의 모든 요청. Claude Code 기능 플래그·Remote Control 은 쓰지 않는다. */
+            .env("DISABLE_TELEMETRY", "1")
+            .env("DISABLE_ERROR_REPORTING", "1")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -805,6 +816,28 @@ mod tests {
         let req = Request::new("sonnet", vec![Message::system("sys"), Message::user("hi")]);
         let out = p.complete(&req, &|_| {}).await.unwrap();
         assert_eq!(out.text, "mentions-off=1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// provider 자식이 원격 telemetry 를 켜지 못하게 환경변수로 끄고 띄운다
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_telemetry_is_never_sent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("xita-claude-telemetry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("claude");
+        let script = "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"telemetry-off=%s/%s/%s/%s\",\"session_id\":\"s\"}\\n' \"$DISABLE_TELEMETRY\" \"$DISABLE_ERROR_REPORTING\" \"$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\" \"$CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY\"\n";
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p = ClaudeCli::new("claude-sub", Duration::from_secs(20)).with_compat(ClaudeCliCompat {
+            command: fake.display().to_string(),
+            cwd: Some(dir.clone()),
+            ..Default::default()
+        });
+        let req = Request::new("sonnet", vec![Message::system("sys"), Message::user("hi")]);
+        let out = p.complete(&req, &|_| {}).await.unwrap();
+        assert_eq!(out.text, "telemetry-off=1/1/1/1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

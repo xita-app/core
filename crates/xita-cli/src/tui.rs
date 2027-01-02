@@ -22,7 +22,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use xita_harness::commands::{COMMANDS, CommandResult, EFFORT_ARGS, Line as ViewLine, Pick, PickItem, Status, Summary};
@@ -46,6 +46,8 @@ enum Kind {
     Tool,
     /// 파일 수정 결과 (unified diff 를 색으로)
     Diff,
+    /// 첫 실행 환영 로고 (줄을 그대로 그린다)
+    Banner,
     Notice,
     Error,
 }
@@ -529,6 +531,56 @@ pub const RELOADED_ENV: &str = "XITA_RELOADED";
 /// /update 뒤 다시 뜬 프로세스에 보여 줄 업데이트 결과 한 줄
 pub const UPDATED_ENV: &str = "XITA_UPDATED";
 
+/// 첫 실행 로고를 보여 줬는지 표시하는 파일 (`$XITA_HOME/state/welcome`)
+const WELCOME_MARKER: &str = "state/welcome";
+
+/// 터미널이 넓을 때의 로고
+const LOGO_BIG: [&str; 6] = [
+    "██╗  ██╗██╗████████╗ █████╗",
+    "╚██╗██╔╝██║╚══██╔══╝██╔══██╗",
+    " ╚███╔╝ ██║   ██║   ███████║",
+    " ██╔██╗ ██║   ██║   ██╔══██║",
+    "██╔╝ ██╗██║   ██║   ██║  ██║",
+    "╚═╝  ╚═╝╚═╝   ╚═╝   ╚═╝  ╚═╝",
+];
+
+/// 좁은 터미널에서 쓰는 로고
+const LOGO_SMALL: [&str; 3] = ["╦ ╦╦╔╦╗╔═╗", "╠═╣║ ║ ╠═╣", "╩ ╩╩ ╩ ╩ ╩"];
+
+/// 아주 좁을 때의 로고
+const LOGO_TINY: [&str; 1] = ["XITA"];
+
+fn welcome_seen(home: &Path) -> bool {
+    home.join(WELCOME_MARKER).is_file()
+}
+
+fn mark_welcome_seen(home: &Path) {
+    let path = home.join(WELCOME_MARKER);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, b"1");
+}
+
+fn welcome_text() -> String {
+    let tagline = tr!("· 말로 시키고, 기록은 xita가.", "· say it; xita keeps the record.");
+    format!("{}\n{tagline}", LOGO_BIG.join("\n"))
+}
+
+/// 폭에 맞는 로고 줄과 설명 한 줄
+fn banner_lines(inner: usize) -> Vec<String> {
+    let art: &[&str] = if inner >= 30 {
+        &LOGO_BIG
+    } else if inner >= 14 {
+        &LOGO_SMALL
+    } else {
+        &LOGO_TINY
+    };
+    let mut lines: Vec<String> = art.iter().map(|l| (*l).to_string()).collect();
+    lines.push(tr!("· 말로 시키고, 기록은 xita가.", "· say it; xita keeps the record."));
+    lines
+}
+
 /// `first`: 화면이 뜨자마자 보낼 말 (`xita chat "/work <id>"`, xita 데스크탑의 '에이전트에게 맡기기')
 pub async fn run(
     backend: Backend,
@@ -545,6 +597,10 @@ pub async fn run(
         unsafe { std::env::remove_var(RELOADED_ENV) };
         // /reload 는 같은 인자로 다시 뜨므로 첫 말을 또 보내지 않는다
         app.first = None;
+    }
+    if app.first.is_none() && !reloaded && view.transcript.is_empty() && !welcome_seen(&app.home) {
+        app.push(Kind::Banner, welcome_text());
+        mark_welcome_seen(&app.home);
     }
     let via = if backend.is_remote() { " · xitad" } else { "" };
     app.push(Kind::Notice, tr!("{}{via} · / 를 치면 명령 목록", "{}{via} · type / for commands", view.status_line));
@@ -4982,6 +5038,7 @@ fn group(k: Kind) -> u8 {
         Kind::User => 0,
         Kind::Assistant => 1,
         Kind::Tool | Kind::Diff | Kind::Reasoning | Kind::Error | Kind::Notice => 2,
+        Kind::Banner => 3,
     }
 }
 
@@ -5061,6 +5118,16 @@ fn entry_lines(e: &Entry, width: usize, live: bool) -> Vec<Line<'static>> {
             rows
         }
         Kind::Tool | Kind::Diff => tool_cells(e.kind, text),
+        Kind::Banner => banner_lines(inner)
+            .into_iter()
+            .map(|l| {
+                if l.starts_with('·') {
+                    (render::cells(&l, Style::default().fg(t.muted).add_modifier(Modifier::ITALIC)), 2)
+                } else {
+                    (render::cells(&l, Style::default().fg(t.accent).add_modifier(Modifier::BOLD)), 0)
+                }
+            })
+            .collect(),
         Kind::Notice => {
             let style = if text.starts_with('!') { Style::default().fg(t.yellow) } else { dim };
             text.split('\n').map(|l| (render::cells(l, style), 2)).collect()
@@ -6889,5 +6956,26 @@ mod tests {
         on_terminal_event(&mut app, Event::Paste("\r\n".into()), &runner, &tx);
         assert_eq!(app.input_text(), "a\n\n\n");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn welcome_logo_is_shown_once_per_home() {
+        let home = std::env::temp_dir().join(format!("xita-welcome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(!welcome_seen(&home), "처음에는 안내를 보여 준다");
+        mark_welcome_seen(&home);
+        assert!(welcome_seen(&home), "한 번 보여 준 뒤에는 다시 보여 주지 않는다");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn welcome_art_fits_the_width() {
+        for inner in [76, 30, 20, 14, 10] {
+            let lines = banner_lines(inner);
+            for line in &lines[..lines.len() - 1] {
+                assert!(unicode_width::UnicodeWidthStr::width(line.as_str()) <= inner, "{inner}: {line:?}");
+            }
+        }
     }
 }

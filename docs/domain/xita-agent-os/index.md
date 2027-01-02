@@ -3,9 +3,9 @@
 ## 현황
 
 - **지금**: 베타로 쓰는 중. 터미널·맥 앱·웹에서 말로 시키면 제품 기록과 작업, 배포까지 이어진다.
-- **된 것**: 말로 기록하고 되돌리기, 제품 분석과 보고함 제안, 맡긴 작업의 처리·검수, 겹치는 작업은 분리 폴더에서 하고 버튼으로 합치기, 승인하면 스토어 배포까지.
+- **된 것**: 말로 기록하고 되돌리기, 제품 분석과 보고함 제안, 맡긴 작업의 처리·검수, 검증을 통과해야 턴을 끝내는 게이트, 겹치는 작업은 분리 폴더에서 하고 버튼으로 합치기, 승인하면 스토어 배포까지.
 - **남은 것**: 모바일앱, 민감한 작업은 로컬 모델만 쓰기, 홍보 글 게시.
-- **최근 바뀐 것**: 2026-12-28 작업이 겹치면 분리 폴더에서 하고, 맡긴 작업을 다른 모델이 검수한다.
+- **최근 바뀐 것**: 2027-01-02 검증을 돌렸는데도 막히던 턴을 줄이고, 같은 보고를 두 번 보내지 않으며, 모델 제공사로 보내던 운영 기록을 끈다.
 - **정할 것**: XITA 를 제품으로 팔지, 화면마다 답하는 방식을 어디에 둘지.
 <!-- milestones:start -->
 <!-- milestones:end -->
@@ -23,7 +23,7 @@ flowchart TB
     S3["xita 모바일앱 [미구현]"]:::plan
   end
   subgraph G["xitad (127.0.0.1:4317, LaunchAgent)"]
-    G1["세션·에이전트 루프 + 도구"]:::done
+    G1["세션·에이전트 루프 + 도구 (검증 게이트)"]:::done
     G2["workspace 코어: 기록·journal·리비전"]:::done
     G3["포트폴리오 수집·규칙 신호 (refresh_hours)"]:::done
     G4["맡긴 작업: 처리·분리 폴더·검수·합치기"]:::done
@@ -114,6 +114,8 @@ flowchart LR
 - 첫 바퀴: 설치 직후 "내 프로젝트 보여줘" 한 마디로 현황이 나와야 한다. planner import는 옛 TS 서버에만 있고 옮기지 않았다 `[미구현]` [코드: xita-app/core/AGENTS.md].
 - 할 일 진행 (2026-11-02): xita 데스크탑·xita 웹 '작업 시작' → 모델·effort 고르기 → xitad 가 PTY 에서 `xita chat -p -m -e "/work <id>"` 를 띄운다 → 제품 화면 '만드는 중'·'작업 보드'에서 그 터미널을 앱 안에서 본다. 실행 목록은 `$XITA_HOME/runs.json` 에 남아 데몬이 다시 떠도 할 일의 `agent_session` 으로 이어 간다 [코드: xita-app/core/crates/xita-daemon/src/runs.rs], [코드: xita-app/desktop/Sources/XitaManage/Views/WorkRuns.swift].
 - 겹침·검수·합치기 (2026-12-28): 같은 저장소에서 작업이 돌고 있으면 새 작업은 분리 폴더(git worktree)에서 하고, 원래 브랜치에 넣는 것은 작업 보드의 '합치기' 버튼으로만 한다(커밋 → 최신 위로 옮기기 → 검증 → 빨리감기). 보고함에서 맡긴 작업이 코드를 바꾸면 다른 모델의 새 세션이 요청과 변경만 보고 검수하고, 재현된 문제는 만든 세션에 2번까지 돌려보낸다. 배포는 원래 폴더에서만 한다 [코드: xita-app/core/crates/xita-daemon/src/worktree.rs], [코드: xita-app/core/crates/xita-daemon/src/desk/check.rs].
+- 분리 폴더의 작업 기록 (2027-01-02): 데몬이 분리 폴더에서 시작한 할 일은 그 폴더(`run_dir`)를 기준으로 시작 커밋과 변경을 모은다. `run_dir`이 없으면 제품 폴더를 쓴다 [코드: xita-app/core/crates/xita-harness/src/work_tools.rs].
+- 턴 마감 검증 (2027-01-02): `shell` 로 돈 검증 명령은 `check_probe` 가 그 명령만의 종료 코드를 남긴다. 옵션·파이프·`&&` 로 묶은 전체 테스트도 인정하고, 범위를 줄인 실행·백그라운드·다른 폴더 실행은 인정하지 않는다. 지문은 커밋·스테이징과 무관한 내용 기준이며, 막을 때는 앞 보고를 되풀이하지 말라고 알린다 [코드: xita-app/core/crates/xita-harness/src/verify.rs], [코드: xita-app/core/crates/xita-harness/src/check_probe.rs], [코드: xita-app/core/crates/xita-harness/src/fs_tools.rs].
 - 자가 관리 (2026-11-03): 수집 뒤 데몬이 스스로 출시·버전을 스토어 빌드에 맞추고, 출시된 할 일을 SHIPPED, AI 판정(확신 0.8 이상)으로 끝난·불필요 할 일을 정리, 별점 3 이하 리뷰와 효과 큰 조언을 할 일(IDEA)로 만든다. 모두 journal·`monitor/autopilot.jsonl` 에 남아 되돌릴 수 있다 [코드: xita-app/core/crates/xita-daemon/src/portfolio/autopilot.rs]. 같은 날 확장: 크래시·AI 코드 리뷰 결함 할 일, 주 1회 Play 경쟁 앱 조사(할 일 + 인사이트), 주 1회 GitHub 트렌딩·Show HN 에서 새 제품 아이디어(메모함 → 기획 위저드). 같은 날 2차: 경쟁 조사는 제품 문서(README·docs·planner 기획서)로 제품 성격·플랫폼·기능 검색어를 먼저 정리하고 Google Play·App Store·Mac App Store·웹(Aside 브라우저 에이전트)을 함께 본다. 새 제품은 App Store 한국 차트·Aside 웹 신호를 더한다. AI 일마다 섹션별 모델(`[portfolio.models]`: 할 일 정리·리뷰·코드 리뷰·경쟁 조사·새 제품·기획 위저드·정리 담당)을 고른다. 한 바퀴는 조사원들이 동시에 조사만 하고 정리 담당 하나가 겹치는 제안을 합쳐 한 번에 쓴다 [코드: xita-app/core/crates/xita-daemon/src/portfolio/models.rs].
 - 다시 오는 이유: `refresh_hours`(기본 6시간) 수집 뒤의 조언과 규칙 신호 [코드: xita-app/core/crates/xita-daemon/src/portfolio/advice.rs].
 
@@ -251,7 +253,7 @@ erDiagram
 | Session (계획의 Conversation) | `$XITA_HOME/sessions/<id>/session.v1.jsonl` (append-only). 할 일의 `agent_session`으로 연결 [코드: xita-app/core/crates/xita-session/src/lib.rs] | say | 매 턴 | 대화 원문(수익·키가 섞일 수 있음). 밖으로 보내지 않는다 |
 | Operation (journal + 승인 요청) | journal `.xita/agent-ops.jsonl` (op_id·before·undone) [코드: xita-app/core/crates/xita-domain/src/journal.rs] | propose, monitor | apply, exec, undo | 이전 내용 원문 |
 | Product | `~/.xita-workspace/products` [코드: xita-app/core/crates/xita-domain/src/store.rs] | 기획 확정 | apply | 없음 |
-| Change | `changes` (`agent_session`·`source_url` 포함) [코드: xita-app/core/crates/xita-domain/src/work.rs] | apply | apply, undo | 없음 |
+| Change | `changes` (`agent_session`·`source_url`·`run_dir` 포함) [코드: xita-app/core/crates/xita-domain/src/work.rs] | apply | apply, undo | 없음 |
 | 그 밖의 기록 | `decisions`·`insights`·`milestones`·`releases`·`capabilities`·`readiness`·`workbench`(메모)·`reviews`·`references`·`dispatches`·`patches`·`artifacts` [코드: xita-app/core/crates/xita-domain/src/store.rs] | xita_* 도구, xita 데스크탑 | 같음 | 없음 |
 | Approval (proposal kind ACTION) | `proposals` [코드: xita-app/core/crates/xita-domain/src/approvals.rs] | ask | approve, reject, expire, apply | 결과 메모 |
 | Event | `.xita/events.jsonl` (에이전트는 `eventType`, xita-ws는 `event_type` — 필드명이 둘) [코드: xita-app/core/crates/xita-domain/src/store.rs], [코드: xita-app/core/crates/xita-ws/src/operation.rs] | 모든 변경 | 없음(추가만) | 없음 |
@@ -273,6 +275,8 @@ erDiagram
 | 예외 | 명령이 비밀값이나 로컬 데이터를 바깥으로 보냄 | 보내는 명령이 실제로 싣는 것만 본다. 토큰을 쓰는 API 호출과 로컬 데이터 업로드는 처음 보는 주소일 때만 묻고 허용한 주소를 기억한다. 비밀 파일 내용·DNS 반출·알 수 없는 주소는 매번 묻는다. 확인 카드에 무엇이 어디로 가는지 적고, 이 맥과 내 tailnet 은 묻지 않는다 [코드: xita-app/core/crates/xita-harness/src/leak.rs], [코드: xita-app/core/crates/xita-harness/src/permissions.rs] | 2026-12-26 코드 |
 | 예외 | 대화 글에 적힌 파일 경로를 Claude CLI 가 스스로 읽어 붙임 | 파일 언급 풀기를 끈다. 파일은 비밀값 가림을 거치는 xita 도구로만 읽는다 [코드: xita-app/core/crates/xita-llm/src/claude_cli.rs] | 2026-12-26 코드 |
 | 예외 | 에이전트가 테스트를 지우거나 약하게 만들어 통과시킴 | 지우거나 옮기는 대상이 저장소의 테스트 파일일 때, 테스트를 건너뛰게 바꿀 때, 가드 설정을 끌 때만 신호로 본다. 임시 폴더·빌드 산출물·테스트끼리 옮기기는 아니다. 묻는 모드에서는 멈추고 확인받고, auto 에서는 허용한 뒤 보고하게 한다 [코드: xita-app/core/crates/xita-harness/src/integrity.rs] | 2026-12-26 코드 |
+| 예외 | 검증을 돌렸는데 게이트가 인정하지 않음 (옵션·파이프·묶음 실행) | 검증 명령 부분만 감싸 그 명령 자신의 종료 코드를 기록한다(`check_probe`). 범위를 줄이는 옵션·인자(`--tests`·경로·`-x`)와 백그라운드·다른 폴더 실행은 인정하지 않는다. 내용 지문은 커밋·스테이징과 무관하다 [코드: xita-app/core/crates/xita-harness/src/verify.rs], [코드: xita-app/core/crates/xita-harness/src/check_probe.rs], [코드: xita-app/core/crates/xita-harness/src/fs_tools.rs] | 2027-01-02 테스트 |
+| 예외 | 같은 보고를 두 번 보냄 | 턴 종료를 막거나 BUILD가 남았을 때 "앞 보고는 이미 전달됐다, 새로 한 일만 적으라"를 넣는다 [코드: xita-app/core/crates/xita-harness/src/verify.rs], [코드: xita-app/core/crates/xita-harness/src/work_tools.rs] | 2027-01-02 테스트 |
 | 예외 | 작은 로컬 모델의 tool calling 불안정 | 기록·분류는 로컬, 복잡한 계획은 z.ai, 실패 시 확인 질문 | [확인 필요] PoC |
 | 예외 | 가져온 GitHub·Linear 이슈는 닫혔는데 할 일은 IDEA·PLAN·BUILD·PAUSED | 수집 때 이슈 주소(`source_url`)로 상태를 보고 `issue-closed` 신호. 할 일은 자동으로 고치지 않는다 [코드: xita-app/core/crates/xita-daemon/src/portfolio/integrations.rs] | 2026-11-01 실측(GitHub 공개 이슈). Linear 실호출은 미검증 |
 | 운영 | xita cli 가 시작한 할 일(`xita_work_start`)이 마무리 없이 멈춤 | `agent-stall` 신호 (BUILD 로 4~14일) [코드: xita-app/core/crates/xita-daemon/src/portfolio/advice.rs] | 2026-11-01 실측 |
@@ -286,7 +290,7 @@ erDiagram
 | 규제 | 스토어 업로드·심사 정책 | 에이전트 업로드는 항상 승인, 사람이 시작하는 프로덕션은 제품 id 재입력. 기본 트랙 internal, 프로덕션은 초안(심사 제출은 `submit` 일 때만, 출시 이력 없는 앱은 초안으로 되돌림). 소유자 도구 planner `deploy.py` 와 같다 [코드: xita-app/core/crates/xita-daemon/src/portfolio/deploy.rs] | planner `docs/deploy-setup.md`·`new-app-playbook.md`. 실제 업로드는 미실행 (트랙 조회만 2026-11-03 실측) |
 | 규제 | AdMob 무효 트래픽(본인 클릭·테스트 광고) | 테스트 광고 신호 감지 (`test-ads`) [코드: xita-app/core/crates/xita-daemon/src/portfolio/advice.rs] | [확인 필요] AdMob 정책 |
 | 규제 | 커뮤니티별 홍보 규칙 | 자동 게시 금지, 규칙은 소유자가 입력. 홍보 초안 기능은 옮기지 않았다 `[미구현]` [코드: xita-app/core/AGENTS.md] | [확인 필요] 각 커뮤니티 |
-| 규제 | 외부 LLM으로 보내는 데이터 | 계획: 민감 작업은 로컬 provider만 (민감도 라우팅 `[미구현]`). 지금: 조언에 키·경로·코드를 빼고 보낸다, 세션 로그는 밖으로 안 보낸다 [코드: xita-app/core/AGENTS.md] | [확인 필요] z.ai·opencode 무료 모델 데이터 정책 |
+| 규제 | 외부 LLM으로 보내는 데이터 | 계획: 민감 작업은 로컬 provider만 (민감도 라우팅 `[미구현]`). 지금: 조언에 키·경로·코드를 빼고 보낸다, 세션 로그는 밖으로 안 보낸다. provider CLI 자식의 운영 telemetry(metrics·error reports·기능 플래그)는 끈다 — claude-cli는 spawn env [코드: xita-app/core/AGENTS.md], [코드: xita-app/core/crates/xita-llm/src/claude_cli.rs] | [확인 필요] z.ai·opencode 무료 모델 데이터 정책 |
 
 ## 9. 고유 렌즈
 
@@ -431,11 +435,12 @@ flowchart LR
 
 | 기준 commit | 날짜 | 읽은 소스 |
 | --- | --- | --- |
+| **xita-app/core 54c9ad6 + telemetry 차단 작업분 (미커밋)** | 2027-01-02 | core: crates/xita-cli/src/tui.rs, crates/xita-harness/src/ (check_probe·verify·fs_tools·work_tools·commands·lib), crates/xita-llm/src/claude_cli.rs |
 | xita-app/core 4e23bb6 · xita-app/desktop 8a72599 + 겹침·검수 작업분 (바뀐 파일만, 커밋 전) | 2026-12-28 | core: crates/xita-daemon/src/ (runs·worktree·desk·desk/{exec,check}·portfolio/models·web/app.js), crates/xita-harness/src/ (leak·permissions·integrity·danger·commands·config·work_tools), crates/xita-llm/src/claude_cli.rs, crates/xita-cli/src/tui.rs. desktop: Sources/XitaCoreBridge/Portfolio.swift, Sources/XitaManage/Views/ (WorkRuns·SettingsView) |
 | xita-app/core 305d2eb + 포트폴리오 도구 이식 작업분 (등록정보만, 커밋 전) | 2026-11-06 | core: crates/xita-domain/src/ (listing·records·approvals), crates/xita-daemon/src/ (portfolio/{listing,docs,deploy,autopilot}·planning·approvals·web/app.js), crates/xita-harness/src/work_tools.rs, portfolio/, docs/PORTFOLIO.md, docs/PORTFOLIO_TOOLS_MIGRATION_HANDOFF.md. 이 문서는 옛 xita 저장소에서 이 저장소로 옮겼다 |
 | 77b38e1 (+ 미커밋 변경 62개) | 2026-10-21 | apps/server/app/v4/, apps/server/app/portfolio/, apps/server/start/routes.ts, apps/cli/, rust/xita-core/src/, macos/XitaApp/Package.swift, apps/mobile/src/api/ |
 | xita-app/core e72b39e (9-5 절만) | 2026-11-01 | crates/xita-daemon/src/portfolio/ (advice·integrations·mod), crates/xita-daemon/src/main.rs, crates/xita-harness/src/ (jobs·hooks·work_tools·lib), crates/xita-cli/src/tui.rs |
-| **xita-app/core 97c9459 · xita-app/desktop bdcda75 (2ce7655·3f37c7f 이후 바뀐 파일만, 현행 기준)** | 2026-11-03 | core: crates/xita-daemon/src/ (main(Tailscale 듣기)·web·runs·approvals·planning·providers·devtools·portfolio/{deploy,sales,integrations,mod}·web/app.js), crates/xita-harness/src/ (settings·model_limits·commands·work_tools·secrets·config·lib), crates/xita-cli/src/ (tui·main), docs/PORTFOLIO.md. desktop: Sources/XitaManage/Views/ (WorkRuns·ProductDetailView·ProductWorkspace·SettingsView·TasksView·ChangeDetailView·HomeView), Sources/XitaManage/AppModel.swift, Sources/XitaCoreBridge/Portfolio.swift. 참조: 옛 planner 저장소의 tools/deploy.py, docs/deploy-setup.md |
+| **xita-app/core 97c9459 · xita-app/desktop bdcda75 (2ce7655·3f37c7f 이후 바뀐 파일만)** | 2026-11-03 | core: crates/xita-daemon/src/ (main(Tailscale 듣기)·web·runs·approvals·planning·providers·devtools·portfolio/{deploy,sales,integrations,mod}·web/app.js), crates/xita-harness/src/ (settings·model_limits·commands·work_tools·secrets·config·lib), crates/xita-cli/src/ (tui·main), docs/PORTFOLIO.md. desktop: Sources/XitaManage/Views/ (WorkRuns·ProductDetailView·ProductWorkspace·SettingsView·TasksView·ChangeDetailView·HomeView), Sources/XitaManage/AppModel.swift, Sources/XitaCoreBridge/Portfolio.swift. 참조: 옛 planner 저장소의 tools/deploy.py, docs/deploy-setup.md |
 | xita-app/core 2ce7655 · xita-app/desktop 3f37c7f (전체 동기화) | 2026-11-01 | core: AGENTS.md, Cargo.toml, docs/PORTFOLIO.md, Casks/xita.rb, scripts/release.sh, crates/xita-domain/src/ (store·work·journal), crates/xita-ws/src/ (operation·lifecycle·agent·sync·storage), crates/xita-harness/src/ (config·permissions·kit·memory·hooks·work_tools·tools·connect·secrets·pricing·lib), crates/xita-loop/src/lib.rs, crates/xita-llm/src/, crates/xita-session/src/lib.rs, crates/xita-daemon/src/ (main·ws·web·portfolio/*), crates/xita-cli/src/ (backend·tui·update). desktop: Package.swift, Sources/Xita/Setup.swift, Sources/XitaCoreBridge/. 옛 저장소: apps/mobile/src/api/ |
 
 ## 다음 단계
@@ -508,3 +513,4 @@ flowchart LR
 | 2026-12-28 | 코드 동기화 (core 4e23bb6 · desktop 8a72599): 맨 위를 현황과 됨·계획 색으로 바꿈. 외부 반출 가드(처음 보는 주소만 묻고 기억), 테스트 약화 감지 기준, Claude CLI 파일 자동 첨부 끔을 예외에 추가. 이미 만들어진 승인 요청·배포·모델 대체의 `[미구현]` 을 워크플로우에서 뗌 | 현황, 한눈 지도, 6 예외, 코드 기준, workflow.html (note·Approval·exec·llmfail) |
 | 2026-12-28 | 분석 섹션의 추론 강도를 채팅과 분리(할 일 정리 low, 나머지 medium), 추천 모델은 계열의 최신 버전으로 | 4 숫자 규칙 |
 | 2026-12-28 | 보고함의 새 제품 제안 카드에 메모 본문 전체(`detail`)를 붙여 웹·데스크탑에서 펼쳐 읽는다. 저장하지 않고 줄 때마다 메모에서 읽는다 | 2 핵심 루프(보고함 카드) |
+| 2027-01-02 | 코드 동기화 (core 54c9ad6 + 미커밋): 검증 게이트가 옵션·파이프·묶음 실행도 검증 명령 자체의 종료 코드로 인정하고 내용 지문은 커밋과 무관하게, 막을 때 앞 보고를 되풀이하지 않게, 분리 폴더 변경은 `run_dir` 기준, claude-cli provider는 telemetry off env로 실행 | 현황·한눈 지도, 2 핵심 루프, 데이터 모델(Change `run_dir`), 6~8 표(검증 인정·보고 중복·외부 LLM 데이터), 코드 기준, workflow.html(`llm`·`record` 위험) |
